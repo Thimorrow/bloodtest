@@ -4,9 +4,9 @@ namespace bloodjs
 // its own VM of this interpreter with the usual limits, never in the runner.
 // PLAN_JS reduces it to the settings below. Every option that could change a
 // result and has no counterpart here is reported and fails the run.
-// shortcut: plugins of a Vitest configuration become markers, so a
-// configuration that computes settings from one fails. Load the real plugin
-// when a project needs that. vue_components.blood does so for components.
+// Plugins of a Vitest configuration first become markers. If one of them may
+// change settings or modules, the configuration loads again with the real
+// plugins, and vue_components.blood runs their transforms.
 
 @derive(std.Json)
 struct AliasRule { find: str, flags: str = "", targets: Vec<str>, regex: bool = false }
@@ -45,6 +45,8 @@ priv struct PlanProject {
     global_setup: str = "",
     global_teardown: str = "",
     vue: bool = false,
+    // Plugins without a counterpart here, which run themselves.
+    plugins: Vec<str> = [],
     // The PlanInput that finds this project again.
     components: str = "",
 }
@@ -92,6 +94,9 @@ export const coverageConfigDefaults = { include: ["**"], exclude: [], enabled: f
 export const configDefaults = { include: defaultInclude, exclude: defaultExclude, coverage: coverageConfigDefaults,
   environment: "node", globals: false, watch: false, testTimeout: 5000, hookTimeout: 10000, setupFiles: [] };
 export const normalizePath = path => path;
+export const version = "VITE_VERSION";
+export const defaultClientConditions = ["module", "browser", "development|production"];
+export const defaultServerConditions = ["module", "node", "development|production"];
 export const loadEnv = () => { throw new Error("loadEnv is unsupported"); };
 // What plugins import. TypeScript stays as it is, because the interpreter reads it.
 export const isCSSRequest = id => /\.(css|less|sass|scss|styl|stylus|pcss|postcss|sss)(?:$|\?)/.test(id);
@@ -113,7 +118,7 @@ priv const PLAN_JS: str = r#"
 import fs from "node:fs";
 import nodePath from "node:path";
 import { createRequire } from "node:module";
-import { mergeConfig } from "vitest/config";
+import { mergeConfig, version } from "vitest/config";
 const configs = [];
 const plan = { projects: [], nested: [], empty: false, notes: [], unsupported: [] };
 const add = (list, text) => { if (!list.includes(text)) list.push(text); };
@@ -225,8 +230,37 @@ const happyOptions = (value, path) => {
   for (const key of Object.keys(value)) { const found = happyOptions(value[key], path + "." + key); if (found) return found; }
   return "";
 };
+// Vite's part around the plugins. A hook is a function or an object with a handler.
+const hook = value => typeof value === "function" ? value : value?.handler;
+const hooked = (plugins, name) => {
+  const rank = plugin => ({ pre: 0, post: 2 })[plugin[name].order] ?? 1;
+  return plugins.filter(plugin => hook(plugin[name])).sort((a, b) => rank(a) - rank(b));
+};
+const pluginContext = {
+  meta: { rollupVersion: "4.0.0", ...(parseInt(version) >= 8 && { rolldownVersion: "1.0.0" }) },
+  error(error) { throw typeof error === "string" ? new Error(error) : error; },
+  warn(warning) { console.warn(warning?.message ?? warning); },
+  info() {}, debug() {}, addWatchFile() {},
+};
+// The configuration after the hooks that may change it.
+// shortcut: the environment of a single file does not choose between client and server here.
+const applyPlugins = async (config, root) => {
+  if (!INPUT.component) return config;
+  const call = { command: "serve", mode: "test", isSsrBuild: false, isPreview: false }, rank = { pre: 0, post: 2 };
+  let out = { mode: "test", ...config, root };
+  if (out.resolve?.alias && !Array.isArray(out.resolve.alias)) out.resolve = { ...out.resolve, alias: Object.entries(out.resolve.alias).map(([find, replacement]) => ({ find, replacement })) };
+  const plugins = (await Promise.all([config.plugins].flat(Infinity))).flat(Infinity).filter(plugin => plugin && (typeof plugin.apply === "function" ? plugin.apply(out, call) : plugin.apply !== "build"))
+    .sort((a, b) => (rank[a.enforce] ?? 1) - (rank[b.enforce] ?? 1));
+  for (const plugin of hooked(plugins, "config")) out = mergeConfig(out, await hook(plugin.config).call(pluginContext, out, call));
+  const dom = ["jsdom", "happy-dom"].includes(out.test?.environment);
+  let own = { consumer: dom ? "client" : "server", resolve: { conditions: out.resolve?.conditions } };
+  for (const plugin of hooked(plugins, "configEnvironment"))
+    own = mergeConfig(own, await hook(plugin.configEnvironment).call(pluginContext, dom ? "client" : "ssr", own, { ...call, isSsrTargetWebworker: false }));
+  const conditions = own.resolve?.conditions && [...new Set(own.resolve.conditions.map(name => name === "development|production" ? "development" : name))];
+  return { ...out, plugins, resolve: { ...out.resolve, conditions } };
+};
 const vitest = (config, root, name) => {
-  const test = config.test ?? {}, out = { name, root, dir: "" };
+  const test = config.test ?? {}, out = { name, root, dir: "", plugins: [] };
   const neutral = ["server", "build", "preview", "optimizeDeps", "base", "mode", "css", "cacheDir", "logLevel", "clearScreen",
     "publicDir", "json", "worker", "ssr", "appType", "customLogger", "envDir", "envPrefix", "extends", "root", "test", "plugins",
     "define", "resolve", "esbuild", "oxc", "assetsInclude", "environments", "lint", "fmt", "pack", "run", "staged"];
@@ -249,7 +283,6 @@ const vitest = (config, root, name) => {
   if (test.workspace) refuse("test.workspace");
   if (test.coverage?.enabled) add(plan.notes, "Coverage is not collected");
   let paths = config.resolve?.tsconfigPaths === true, classic = false, features;
-  // Only plugins with no effect on test modules can be left out.
   for (const plugin of [config.plugins].flat(Infinity)) {
     if (!plugin) continue;
     const from = plugin.bloodtestPlugin ?? plugin.name ?? "plugin";
@@ -258,7 +291,8 @@ const vitest = (config, root, name) => {
     if (/^@vitejs\/plugin-react(-swc)?$/.test(from) && !plugin.options?.[0]?.babel && !plugin.options?.[0]?.plugins) {
       if (plugin.options?.[0]?.jsxRuntime === "classic") classic = true;
       else out.jsx = plugin.options?.[0]?.jsxImportSource ?? "react";
-    } else if ((plugin.bloodtestPlugin || ["transform", "load", "resolveId"].some(hook => plugin[hook]))) refuse("plugin " + from);
+    } else if (plugin.bloodtestPlugin && INPUT.component) refuse("plugin " + from);
+    else if (plugin.bloodtestPlugin || ["config", "configEnvironment", "transform", "load", "resolveId"].some(name => plugin[name])) add(out.plugins, from);
   }
   out.dir = test.dir ? nodePath.relative(root, nodePath.resolve(root, test.dir)) : "";
   if (test.include) out.include = list(test.include);
@@ -313,7 +347,7 @@ const vitest = (config, root, name) => {
   out.setup = list(test.setupFiles).map(name => setupFile(root, name));
   return out;
 };
-const vitestPlan = config => {
+const vitestPlan = async config => {
   const filters = command(["--config", "-c", "--root", "-r", "--environment", "--testTimeout", "--test-timeout", "--hookTimeout", "--hook-timeout", "--reporter", "--outputFile", "--pool", "--maxWorkers", "--minWorkers", "--project"],
     ["--run", "--coverage", "--passWithNoTests", "--globals", "--silent", "--watch", "-w", "--ui", "--open", "--no-watch", "--no-color", "--color", "--no-file-parallelism",
      "--fileParallelism", "--isolate", "--no-isolate", "--no-coverage", "--logHeapUsage", "--hideSkippedTests"], ["--coverage.", "--poolOptions.", "--reporter", "--outputFile."])
@@ -327,16 +361,17 @@ const vitestPlan = config => {
   if (!test.projects || INPUT.nested) {
     let name = label(test.name) ?? "";
     if (!name && INPUT.nested) { try { name = JSON.parse(fs.readFileSync(nodePath.join(root, "package.json"), "utf8")).name; } catch {} name ||= nodePath.basename(root); }
+    config = await applyPlugins(config, root);
     configs.push({ config, root });
     plan.projects.push(vitest(config, root, name));
   } else {
     const { projects, name, include, exclude, ...shared } = test;
     const common = { ...config, test: { ...shared, ...(include && { include }), ...(exclude && { exclude }) } };
     vitest({ ...common, plugins: [] }, root, "");
-    projects.forEach((entry, i) => {
+    for (const [i, entry] of projects.entries()) {
       if (typeof entry === "string") {
         const text = entry.replace("<rootDir>", root).replace(/^\.\//, "").replace(/\/$/, "");
-        if (text.startsWith("!")) return refuse("project pattern " + entry);
+        if (text.startsWith("!")) { refuse("project pattern " + entry); continue; }
         const parts = text.split("/");
         let found = [nodePath.isAbsolute(text) ? "/" : root];
         for (const part of parts) {
@@ -354,14 +389,14 @@ const vitestPlan = config => {
       } else {
         const inherit = entry.extends ?? INPUT.major >= 5;
         if (typeof inherit === "string") throw new Error("Unsupported project extends " + inherit);
-        const own = inherit ? mergeConfig(common, entry) : entry;
         const place = nodePath.resolve(root, entry.test?.root ?? entry.root ?? ".");
+        const own = await applyPlugins(inherit ? mergeConfig(common, entry) : entry, place);
         const project = vitest(own, place, String(label(entry.test?.name) ?? i));
         if (!inherit) project.env = env({ ...shared.env, ...entry.test?.env });
         configs.push({ config: own, root: place });
         plan.projects.push(project);
       }
-    });
+    }
   }
   return filters;
 };
@@ -544,7 +579,7 @@ let settings = SOURCE;
 if (typeof settings === "function") settings = settings({ mode: "test", command: "serve", isSsrBuild: false, isPreview: false });
 settings = await settings;
 if (settings === null || typeof settings !== "object") throw new Error("Expected a configuration object");
-plan.filters = INPUT.runner === "jest" ? jestPlan(settings) ?? [] : vitestPlan(settings);
+plan.filters = INPUT.runner === "jest" ? jestPlan(settings) ?? [] : await vitestPlan(settings);
 plan.tz = process.env.TZ;
 return plan;
 };
@@ -557,12 +592,13 @@ run().then(plan => console.log(JSON.stringify(plan)), error => console.log(JSON.
 // Modules without a file. The brackets keep them out of the watched files.
 fn config_module(name: str) -> str { "<$name>.mjs" }
 
-fn Loader.config_source(loader: Loader, path: str) -> Option<str> {
+fn Loader.config_source(loader: Loader, path: str) -> Option<str> needs { std.sys.Fs } {
     if !path.starts_with("<") { return .None }
     if path == config_module("setup") { return .Some(loader.config.prelude.clone()) }
     if path == config_module("vitest/config") {
         let excluded = default_config("", loader.config_major).exclude
-        return .Some(VITE_CONFIG_JS.replace("DEFAULT_EXCLUDE", std.json.encode(excluded)))
+        let vite = installed_version(std.path.parent(loader.program.entry_path) ?? "/", "vite")
+        return .Some(VITE_CONFIG_JS.replace("DEFAULT_EXCLUDE", std.json.encode(excluded)).replace("VITE_VERSION", if vite.is_empty() { "6.0.0" } else { vite }))
     }
     if !path.starts_with("<plugin>") { return .None }
     let parts = path["<plugin>".len()..path.len()].clone().split("\0")
@@ -571,11 +607,12 @@ fn Loader.config_source(loader: Loader, path: str) -> Option<str> {
 }
 
 // While a configuration loads, its framework helpers come from here. The
-// packages of a Vitest configuration are plugins, which never run.
+// packages of a Vitest configuration are plugins. The first pass and the
+// plugins with a counterpart here only need a marker.
 fn Loader.config_import(loader: Loader, parent: str, imp: Binding) -> str {
     if loader.config_major == 0 { return "" }
     if imp.source is "vitest/config" | "vite" { return config_module("vitest/config") }
-    if loader.real_plugin && (parent.contains("/node_modules/") || imp.source == "@vitejs/plugin-vue") { return "" }
+    if loader.real_plugins && !(imp.source is "@vitejs/plugin-react" | "@vitejs/plugin-react-swc" | "vite-tsconfig-paths") { return "" }
     if loader.jest || imp.source.starts_with(".") || imp.source.starts_with("/") || imp.source.starts_with("#") ||
         imp.source.ends_with(".json") || host_module(imp.source) { return "" }
     "<plugin>${imp.source}\0${imp.name}"
@@ -667,6 +704,7 @@ fn Loader.choose_environment(mut loader: Loader, source: str, load: bool) needs 
     loader.program.haste = loader.config.haste.clone()
     loader.program.babel = loader.config.babel.clone()
     loader.program.old_snapshots = loader.config.old_snapshots
+    if !loader.config.jest { loader.program.rules = loader.config.rules.clone() }
     match name {
         "node" => return,
         "jsdom" => {},
@@ -687,14 +725,14 @@ priv fn Loader.small_window(mut loader: Loader, name: str, options: str) needs {
     loader.program.window = true
 }
 
-fn config_machine(input: PlanInput, env: Vec<(str, str)>, tail: str, stack: u64 = stack_units(POOL_STACK_BYTES)) -> (Program, Machine) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+fn config_machine(input: PlanInput, env: Vec<(str, str)>, tail: str, stack: u64) -> (Program, Machine) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let dir = if input.config.is_empty() { input.root.clone() } else { std.path.parent(input.config) ?? "." }
     let leaf = std.path.file_name(input.config) ?? ""
     let source = if leaf.is_empty() { "const SOURCE = {};" }
         else if leaf == "package.json" { "import SETTINGS from \"./package.json\"; const SOURCE = SETTINGS.jest;" }
         else { "import SOURCE from ${std.json.encode("./$leaf")};" }
-    let loader = Loader { config_major: input.major, jest: input.runner == "jest", real_plugin: input.component != 0 }
-    loader.configure_limits(true)
+    let loader = Loader { config_major: input.major, jest: input.runner == "jest", real_plugins: input.component != 0 }
+    loader.configure_limits(true, stack > stack_units(POOL_STACK_BYTES))
     let entry = std.path.join(dir, config_module("bloodtest"))
     loader.program.entry_path = entry.clone()
     let _ = loader.add(entry, "$source const INPUT = ${std.json.encode(input)};\n$PLAN_JS$tail", false)?
@@ -707,29 +745,43 @@ fn config_machine(input: PlanInput, env: Vec<(str, str)>, tail: str, stack: u64 
     (loader.program, vm)
 }
 
-priv fn read_plan(input: PlanInput, mut env: Vec<(str, str)>, mut inputs: Vec<str>) -> Plan needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let (program, vm) = config_machine(input, env, PRINT_PLAN_JS)?
+priv fn read_plan(input: PlanInput, mut env: Vec<(str, str)>, mut inputs: Vec<str>, stack: u64) -> Plan needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let (program, vm) = config_machine(input, env, PRINT_PLAN_JS, stack)?
     for file in program_files(program) { if file != program.entry_path && !inputs.contains(file) { inputs.push(file.clone()) } }
     if vm.logs.is_empty() { fail Issue { line: 0, message: "The configuration never finished loading" } }
     let plan = std.json.decode<Plan>(vm.logs[vm.logs.len() - 1]) ?? fail Issue { line: 0, message: "Invalid configuration result" }
     if plan.failed { fail Issue { line: 0, message: plan.unsupported[0].clone() } }
+    let running: Vec<str> = []
+    for project in plan.projects { for name in project.plugins { if !running.contains(name) { running.push(name.clone()) } } }
+    if input.component == 0 && !running.is_empty() {
+        try { return read_plan(PlanInput { component: 1, ..input.clone() }, mut env, mut inputs, stack)? } catch {
+            e => {
+                plan.unsupported.push("plugin ${std.text.join(running, ", ")}: ${e.description()}")
+                for project in mut plan.projects { project.plugins = [] }
+            },
+        }
+    }
     for i in 0..plan.projects.len() {
-        if plan.projects[i].vue { plan.projects[i].components = std.json.encode(PlanInput { component: i + 1, ..input.clone() }) }
+        if plan.projects[i].vue || !plan.projects[i].plugins.is_empty() { plan.projects[i].components = std.json.encode(PlanInput { component: i + 1, ..input.clone() }) }
     }
     if !plan.tz.is_empty() { env.push(("TZ", plan.tz.clone())) }
     plan
 }
 
 priv fn installed_major(root: str, name: str) -> u64 needs { std.sys.Fs } {
+    let version = installed_version(root, name)
+    std.num.parse_u64(version[0..version.find(".") ?? 0].clone()) ?? 0
+}
+
+priv fn installed_version(root: str, name: str) -> str needs { std.sys.Fs } {
     let dir = root.clone()
     while true {
-        if (package_manifest(std.path.join(dir, "node_modules/$name"), name) ?? return 0) is .Some(manifest) {
-            let version = if manifest.get_view("version") is .Some(value) { value.as_str() ?? "" } else { "" }
-            return std.num.parse_u64(version[0..version.find(".") ?? 0].clone()) ?? 0
+        if (package_manifest(std.path.join(dir, "node_modules/$name"), name) ?? return "") is .Some(manifest) {
+            return if manifest.get_view("version") is .Some(value) { value.as_str() ?? "" } else { "" }
         }
         dir = std.path.parent(dir) ?? break
     }
-    0
+    ""
 }
 
 priv fn config_file(dir: str, stems: Vec<str>, extensions: Vec<str>) -> str needs { std.sys.Fs } {
@@ -777,6 +829,7 @@ priv fn PlanProject.settings(p: PlanProject, jest: bool, major: u64, env: Vec<(s
     cfg.jsx.source = p.jsx.clone()
     cfg.css = p.css
     cfg.components = p.components.clone()
+    cfg.transforms = !p.plugins.is_empty()
     cfg.typecheck = p.typecheck.clone()
     cfg.global_setup = p.global_setup.clone()
     cfg.global_teardown = p.global_teardown.clone()
@@ -808,12 +861,18 @@ priv fn vitest_filter(files: Vec<str>, filters: Vec<str>, cwd: str) -> Vec<str> 
 }
 
 // Apply the configuration that the package's own test command would load.
-pub fn load_project_config() -> BloodConfig needs { std.sys.Fs, std.sys.Clock } {
+// A plugin may start a whole compiler, which needs as much stack as a test.
+pub fn load_project_config() -> BloodConfig needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let started = on_deep_stack(true, { move input => read_project_config(input.1) })
+    match move started { .Ok(thread) => std.sys.Thread.join(move thread), .Err(done) => done }
+}
+
+priv fn read_project_config(stack: u64) -> BloodConfig needs { std.sys.Fs, std.sys.Clock } {
     let command = project_command()
     let jest = command.runner == "jest"
     let result = BloodConfig { config: ViteConfig { jest, globals: jest, process_env: command.env.clone(), vm_modules: command.vm_modules } }
     for note in command.notes { result.notes.push("Not run: $note") }
-    try { result.load_plan(command)? } catch {
+    try { result.load_plan(command, stack)? } catch {
         e => {
             result.projects = []
             result.config.projects = []
@@ -825,7 +884,7 @@ pub fn load_project_config() -> BloodConfig needs { std.sys.Fs, std.sys.Clock } 
     result
 }
 
-priv fn BloodConfig.load_plan(mut result: BloodConfig, command: ProjectCommand) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+priv fn BloodConfig.load_plan(mut result: BloodConfig, command: ProjectCommand, stack: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let jest = command.runner == "jest"
     let cwd = std.sys.Fs.resolve(".") ?? fail Issue { line: 0, message: "Cannot resolve the working directory" }
     let root = cwd.clone()
@@ -846,13 +905,13 @@ priv fn BloodConfig.load_plan(mut result: BloodConfig, command: ProjectCommand) 
     if !config.is_empty() { config = std.sys.Fs.resolve(config) ?? fail Issue { line: 0, message: "Cannot read $config" } }
     if jest && !config.is_empty() { root = std.path.parent(config) ?? root }
     let env = command.env.clone()
-    let plan = read_plan(PlanInput { runner: command.runner.clone(), major, root: root.clone(), config, args: command.args.clone(), nested: false }, mut env, mut result.inputs)?
+    let plan = read_plan(PlanInput { runner: command.runner.clone(), major, root: root.clone(), config, args: command.args.clone(), nested: false }, mut env, mut result.inputs, stack)?
     let projects: Vec<PlanProject> = move plan.projects
     for text in plan.unsupported { result.problems.push("Unsupported $text") }
     for nested in plan.nested {
         let file = if nested.config.is_empty() { runner_config(nested.root, jest)? } else { nested.config.clone() }
         let input = PlanInput { runner: command.runner.clone(), major, root: nested.root.clone(), config: file.clone(), args: command.args.clone(), nested: true }
-        let child = try { read_plan(input, mut env, mut result.inputs)? } catch {
+        let child = try { read_plan(input, mut env, mut result.inputs, stack)? } catch {
             e => { result.problems.push("${if file.is_empty() { nested.root } else { file }}: ${e.description()}"); continue },
         }
         for text in child.unsupported { result.problems.push("[${child.projects[0].name}] Unsupported $text") }

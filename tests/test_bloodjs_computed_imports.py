@@ -142,7 +142,7 @@ class ComputedImports(unittest.TestCase):
         self.write("linked.mjs", "export const ok = true;")
         for spec in ("node:fs", "vitest", "pkg",
                      "https://example.invalid/linked.mjs", "file://other.invalid/linked.mjs",
-                     "./linked.mjs?copy", "./linked.mjs#fragment", "./sub%2Flinked.mjs",
+                     "./linked.mjs?copy#fragment", "./linked.mjs#fragment", "./sub%2Flinked.mjs",
                      "./linked.mjs%00", "./linked.mjs\0", "./linked.mjs%ZZ"):
             with self.subTest(spec=spec):
                 self.write("reject.test.mjs", vitest.HEADER + """

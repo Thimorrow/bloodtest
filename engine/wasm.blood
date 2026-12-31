@@ -1,0 +1,1081 @@
+namespace bloodjs
+
+// WebAssembly: the binary format, its validation and the translation into
+// register code. wasm_run.blood executes it, wasm_js.blood is the JavaScript
+// interface. Version 1 with sign extension, saturating conversion, multiple
+// values, mutable globals, bulk memory and reference types. A module that
+// needs anything else does not compile.
+
+priv const WASM_I32: u8 = 0x7f
+priv const WASM_I64: u8 = 0x7e
+priv const WASM_F32: u8 = 0x7d
+priv const WASM_F64: u8 = 0x7c
+const WASM_FUNCREF: u8 = 0x70
+const WASM_EXTERNREF: u8 = 0x6f
+// The type of an operand in code that never runs.
+priv const WASM_ANY: u8 = 0
+
+const WASM_PAGE: u64 = 65536
+const WASM_PAGES: u64 = 65536
+const WASM_NULL: u64 = std.u64.MAX
+
+struct WasmError { message: str, at: u64 }
+
+struct WasmType { params: Vec<u8> = [], results: Vec<u8> = [] }
+@derive(Copy)
+struct WasmLimits { min: u64 = 0, max: u64 = 0, bounded: bool = false }
+@derive(Copy)
+struct WasmTableType { kind: u8, limits: WasmLimits }
+@derive(Copy)
+struct WasmGlobalType { kind: u8, mutable: bool }
+@derive(Copy, std.Eq)
+enum WasmKind { Func, Table, Memory, Global }
+
+// The index counts within the module's list of the same kind.
+struct WasmImport { module: str, name: str, kind: WasmKind, index: u64 }
+struct WasmExport { name: str, kind: WasmKind, index: u64 }
+
+// One step of a constant expression: an opcode and its operand.
+@derive(Copy)
+struct WasmConst { op: u8, value: u64 = 0 }
+
+@derive(Copy, std.Eq)
+enum WasmMode { Active, Passive, Declared }
+struct WasmElements { mode: WasmMode, table: u64 = 0, offset: Vec<WasmConst> = [], kind: u8 = WASM_FUNCREF, items: Vec<Vec<WasmConst>> = [] }
+struct WasmData { mode: WasmMode, offset: Vec<WasmConst> = [], start: u64, size: u64 }
+struct WasmCustom { name: str, start: u64, size: u64 }
+
+// One function: its entry in the code, its parameters and locals, and all of
+// the registers that it uses.
+@derive(Copy)
+struct WasmBody { entry: u64 = 0, locals: u64 = 0, frame: u64 = 0 }
+
+struct WasmModule {
+    bytes: Vec<u8> = [],
+    // Numbers of vm.wasm.types, so equal types have equal numbers.
+    types: Vec<u64> = [],
+    imports: Vec<WasmImport> = [],
+    exports: Vec<WasmExport> = [],
+    // Imported items come first.
+    funcs: Vec<u64> = [],
+    tables: Vec<WasmTableType> = [],
+    memories: Vec<WasmLimits> = [],
+    globals: Vec<WasmGlobalType> = [],
+    imported_funcs: u64 = 0,
+    imported_tables: u64 = 0,
+    imported_globals: u64 = 0,
+    values: Vec<Vec<WasmConst>> = [],
+    start: Option<u64> = .None,
+    elements: Vec<WasmElements> = [],
+    data: Vec<WasmData> = [],
+    customs: Vec<WasmCustom> = [],
+    bodies: Vec<WasmBody> = [],
+}
+
+// Register code. a and b name registers of the running frame. b can also be
+// IMMEDIATE, then the operand is imm. A jump keeps its target in out, a store
+// its offset. Numbers below 0x100 are the opcodes of the binary format.
+@derive(Copy)
+struct WasmStep { op: u16, out: u32 = 0, a: u32 = 0, b: u32 = 0, imm: u64 = 0 }
+
+const WASM_IMMEDIATE: u32 = 0xffffffff
+const WASM_COPY: u16 = 0x100
+const WASM_JUMP: u16 = 0x101
+const WASM_JUMP_IF: u16 = 0x102
+const WASM_JUMP_UNLESS: u16 = 0x103
+const WASM_SWITCH: u16 = 0x104
+const WASM_RETURN: u16 = 0x105
+const WASM_RETURN_ONE: u16 = 0x106
+const WASM_RETURN_MANY: u16 = 0x107
+const WASM_IS_NULL: u16 = 0x108
+const WASM_FUNC: u16 = 0x109
+// A jump that compares two integers itself, and the same for the opposite.
+const WASM_COMPARE: u16 = 0x200
+const WASM_COMPARE_UNLESS: u16 = 0x300
+// Rare operations on operands in consecutive registers, outside the loop.
+const WASM_SLOW: u16 = 0x400
+
+@derive(Copy, std.Eq)
+priv enum WasmPlace { Register, Local, Constant }
+@derive(Copy)
+priv struct WasmOperand { kind: u8, place: WasmPlace = WasmPlace.Register, value: u64 = 0 }
+
+@derive(Copy, std.Eq)
+priv enum WasmScope { Function, Block, Loop, If, Else }
+priv struct WasmBlock {
+    scope: WasmScope, kind: WasmType, height: u64,
+    // Code after a jump, and a whole block inside such code, never runs.
+    dead: bool, outer_dead: bool,
+    start: u64, patches: Vec<u64> = [], otherwise: Option<u64> = .None,
+}
+
+priv struct WasmCompiler {
+    code: Vec<WasmStep>, types: Vec<WasmType>,
+    locals: Vec<u8> = [], stack: Vec<WasmOperand> = [], blocks: Vec<WasmBlock> = [],
+    frame: u64 = 0,
+    // The last step computes the operand on top of the stack.
+    fresh: bool = false,
+}
+
+fn WasmType.signature(t: WasmType) -> str {
+    let text = ""
+    for item in t.params { text.push("$item ") }
+    text.push(">")
+    for item in t.results { text.push(" $item") }
+    text
+}
+
+fn wasm_kind_name(kind: u8) -> str {
+    match kind { 0x7f => "i32", 0x7e => "i64", 0x7d => "f32", 0x7c => "f64", 0x70 => "funcref", 0x6f => "externref", _ => "any" }
+}
+
+// Reading
+
+priv fn wasm_byte(bytes: [u8], mut at: u64) -> u8 fails { WasmError } {
+    if at >= bytes.len() { fail WasmError { message: "expected 1 byte", at } }
+    at += 1
+    bytes[at - 1]
+}
+
+// LEB128 with at most this many bits. A signed number extends its sign.
+priv fn wasm_number(bytes: [u8], mut at: u64, bits: u64, signed: bool) -> u64 fails { WasmError } {
+    let start = at
+    let value = 0u64
+    let shift = 0u64
+    while true {
+        let c = wasm_byte(bytes, mut at)?.to_u64()
+        let left = bits - shift
+        if left < 7 {
+            // The bits beyond the type repeat its sign or are zero.
+            let rest = c & 127
+            let top = 127 >> (if signed { left - 1 } else { left }) << (if signed { left - 1 } else { left }) & 127
+            if c >= 128 || !(rest & top == 0 || (signed && rest & top == top)) { fail WasmError { message: "invalid LEB128", at: start } }
+        }
+        value |= (c & 127) << shift
+        shift += 7
+        if c < 128 {
+            if signed && shift < 64 && c & 64 != 0 { value |= std.u64.MAX << shift }
+            return value
+        }
+        if shift >= bits { fail WasmError { message: "invalid LEB128", at: start } }
+    }
+    0
+}
+
+@inline(always)
+priv fn wasm_u32(bytes: [u8], mut at: u64) -> u64 fails { WasmError } {
+    if at < bytes.len() && bytes[at] < 128 { at += 1; return bytes[at - 1].to_u64() }
+    wasm_number(bytes, mut at, 32, false)?
+}
+
+// The length of a vector. Each item takes at least one byte.
+priv fn wasm_count(bytes: [u8], mut at: u64) -> u64 fails { WasmError } {
+    let start = at
+    let count = wasm_u32(bytes, mut at)?
+    if count > bytes.len() - at { fail WasmError { message: "length $count is out of bounds", at: start } }
+    count
+}
+
+priv fn wasm_name(bytes: [u8], mut at: u64) -> str fails { WasmError } {
+    let size = wasm_count(bytes, mut at)?
+    let start = at
+    at += size
+    std.bytes.to_str(bytes[start..at]) ?? fail WasmError { message: "invalid UTF-8 string", at: start }
+}
+
+priv fn wasm_value_type(bytes: [u8], mut at: u64) -> u8 fails { WasmError } {
+    let kind = wasm_byte(bytes, mut at)?
+    if kind is 0x7f | 0x7e | 0x7d | 0x7c | 0x70 | 0x6f { return kind }
+    fail WasmError { message: if kind == 0x7b { "SIMD is unsupported in BloodJS" } else { "invalid value type 0x${wasm_hex(kind.to_u64())}" }, at: at - 1 }
+}
+
+priv fn wasm_reference_type(bytes: [u8], mut at: u64) -> u8 fails { WasmError } {
+    let kind = wasm_value_type(bytes, mut at)?
+    if kind is 0x70 | 0x6f { return kind }
+    fail WasmError { message: "expected a reference type", at: at - 1 }
+}
+
+fn wasm_hex(value: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let shift = if value < 256 { 8u64 } else { 32u64 }
+    while shift > 0 {
+        shift -= 4
+        let digit = value >> shift & 15
+        out.push(digits[digit..digit + 1])
+    }
+    out
+}
+
+priv fn wasm_limits(bytes: [u8], mut at: u64, bound: u64, what: str) -> WasmLimits fails { WasmError } {
+    let start = at
+    let flags = wasm_byte(bytes, mut at)?
+    if flags is 2 | 3 { fail WasmError { message: "shared memory is unsupported in BloodJS", at: start } }
+    if flags > 1 { fail WasmError { message: "invalid $what limits flags 0x${wasm_hex(flags.to_u64())}", at: start } }
+    let limits = WasmLimits { min: wasm_u32(bytes, mut at)?, bounded: flags == 1 }
+    if limits.min > bound { fail WasmError { message: "initial $what size (${limits.min}) is larger than implementation limit ($bound)", at: start } }
+    if limits.bounded {
+        limits.max = wasm_u32(bytes, mut at)?
+        if limits.max < limits.min { fail WasmError { message: "maximum $what size (${limits.max}) is lower than the initial (${limits.min})", at: start } }
+        if what == "memory" && limits.max > bound { fail WasmError { message: "maximum memory size (${limits.max} pages) is larger than implementation limit ($bound pages)", at: start } }
+    }
+    limits
+}
+
+priv fn wasm_constant(bytes: [u8], mut at: u64, module: WasmModule, expected: u8, globals: u64, mut declared: Set<u64>) -> Vec<WasmConst> fails { WasmError } {
+    let start = at
+    let steps: Vec<WasmConst> = []
+    let kinds: Vec<u8> = []
+    while true {
+        let place = at
+        let op = wasm_byte(bytes, mut at)?
+        match op {
+            0x0b => break,
+            0x41 => { steps.push(WasmConst { op, value: wasm_number(bytes, mut at, 32, true)? & 0xffffffff }); kinds.push(WASM_I32) },
+            0x42 => { steps.push(WasmConst { op, value: wasm_number(bytes, mut at, 64, true)? }); kinds.push(WASM_I64) },
+            0x43 | 0x44 => {
+                let size = if op == 0x43 { 4u64 } else { 8u64 }
+                if bytes.len() - at < size { fail WasmError { message: "expected $size bytes, fell off end", at } }
+                steps.push(WasmConst { op, value: if size == 4 { std.bytes.load_u32_le(bytes, at).to_u64() } else { std.bytes.load_u64_le(bytes, at) } })
+                at += size
+                kinds.push(if size == 4 { WASM_F32 } else { WASM_F64 })
+            },
+            0x23 => {
+                let index = wasm_u32(bytes, mut at)?
+                if index >= globals { fail WasmError { message: "Invalid global index: $index", at: place + 1 } }
+                if module.globals[index].mutable { fail WasmError { message: "mutable globals cannot be used in constant expressions", at: place + 1 } }
+                steps.push(WasmConst { op, value: index })
+                kinds.push(module.globals[index].kind)
+            },
+            0xd0 => { let kind = wasm_reference_type(bytes, mut at)?; steps.push(WasmConst { op, value: WASM_NULL }); kinds.push(kind) },
+            0xd2 => {
+                let index = wasm_u32(bytes, mut at)?
+                if index >= module.funcs.len() { fail WasmError { message: "function index #$index is out of bounds", at: place + 1 } }
+                let _ = declared.insert(index)
+                steps.push(WasmConst { op, value: index })
+                kinds.push(WASM_FUNCREF)
+            },
+            // Extended constant expressions add, subtract and multiply.
+            0x6a | 0x6b | 0x6c | 0x7c | 0x7d | 0x7e => {
+                let kind = if op < 0x70 { WASM_I32 } else { WASM_I64 }
+                if kinds.len() < 2 || kinds[kinds.len() - 1] != kind || kinds[kinds.len() - 2] != kind { fail WasmError { message: "type error in constant expression", at: place } }
+                kinds.truncate(kinds.len() - 1)
+                steps.push(WasmConst { op })
+            },
+            _ => fail WasmError { message: "opcode 0x${wasm_hex(op.to_u64())} is not allowed in constant expressions", at: place },
+        }
+    }
+    if kinds.len() != 1 || kinds[0] != expected { fail WasmError { message: "type error in constant expression, expected ${wasm_kind_name(expected)}", at: start } }
+    steps
+}
+
+priv fn wasm_table_kind(module: WasmModule, index: u64, at: u64) -> u8 fails { WasmError } {
+    if index >= module.tables.len() { fail WasmError { message: "table index $index out of range", at } }
+    module.tables[index].kind
+}
+
+// Sections
+
+// Compile a module. The code goes to the end of code, the types to types.
+fn wasm_compile(move source: Vec<u8>, mut code: Vec<WasmStep>, mut types: Vec<WasmType>, mut type_ids: Map<str, u64>) -> WasmModule fails { WasmError } {
+    let module = WasmModule {}
+    let bytes = source.view_of()
+    let at = 0u64
+    for part in ["magic word", "version"] {
+        if bytes.len() < at + 4 { fail WasmError { message: "expected 4 bytes, fell off end", at } }
+        let word = std.bytes.load_u32_le(bytes, at)
+        let expected = if at == 0 { 0x6d736100u32 } else { 1u32 }
+        if word != expected {
+            let shown = ["", ""]
+            for i in 0..4 {
+                shown[0].push(" ${wasm_hex((expected >> (i * 8).to_u32() & 255).to_u64())}")
+                shown[1].push(" ${wasm_hex(bytes[at + i].to_u64())}")
+            }
+            fail WasmError { message: "expected $part${shown[0]}, found${shown[1]}", at }
+        }
+        at += 4
+    }
+    let declared = Set.new<u64>()
+    let last = 0u64
+    let bodies = 0u64
+    let counted: Option<u64> = .None
+    while at < bytes.len() {
+        let start = at
+        let id = wasm_byte(bytes, mut at)?.to_u64()
+        let size = wasm_u32(bytes, mut at)?
+        if size > bytes.len() - at { fail WasmError { message: "section (code $id) extends past end of the module (length $size, remaining bytes ${bytes.len() - at})", at } }
+        let end = at + size
+        let section = bytes[0..end]
+        if id == 0 {
+            let name = wasm_name(section, mut at)?
+            module.customs.push(WasmCustom { name, start: at, size: end - at })
+            at = end
+            continue
+        }
+        // The count of data segments comes before the code.
+        let rank = match id { 12 => 10, 10 => 11, 11 => 12, _ => id }
+        if id == 13 { fail WasmError { message: "exception handling is unsupported in BloodJS", at: start } }
+        if id > 13 { fail WasmError { message: "unknown section code #0x${wasm_hex(id)}", at: start } }
+        if rank <= last { fail WasmError { message: "unexpected section", at: start } }
+        last = rank
+        let count = if id == 8 { 1u64 } else if id == 12 { 0u64 } else { wasm_count(section, mut at)? }
+        if id == 12 { counted = .Some(wasm_u32(section, mut at)?) }
+        if id == 10 && count != module.funcs.len() - module.imported_funcs {
+            fail WasmError { message: "function body count $count mismatch (${module.funcs.len() - module.imported_funcs} expected)", at }
+        }
+        if id == 11 && counted is .Some(announced) && announced != count { fail WasmError { message: "number of data segments ($count) does not match the declared count ($announced)", at } }
+        let compiler = WasmCompiler { code: [], types: [] }
+        if id == 10 {
+            compiler.code = std.mem.take(mut code)
+            compiler.types = std.mem.take(mut types)
+            bodies = count
+        }
+        let failure: Option<WasmError> = .None
+        for i in 0..count {
+            try { match id {
+                1 => {
+                    let place = at
+                    let form = wasm_byte(section, mut at)?
+                    if form != 0x60 { fail WasmError { message: "type form 0x${wasm_hex(form.to_u64())} is unsupported in BloodJS", at: place } }
+                    let kind = WasmType {}
+                    for _ in 0..wasm_count(section, mut at)? { kind.params.push(wasm_value_type(section, mut at)?) }
+                    for _ in 0..wasm_count(section, mut at)? { kind.results.push(wasm_value_type(section, mut at)?) }
+                    if kind.params.len() > 1000 || kind.results.len() > 1000 { fail WasmError { message: "too many parameters or results", at: place } }
+                    let key = kind.signature()
+                    module.types.push(type_ids.lookup(key) ?? types.len())
+                    if !type_ids.contains(key) { type_ids.insert(key, types.len()); types.push(kind) }
+                },
+                2 => {
+                    let from = wasm_name(section, mut at)?
+                    let name = wasm_name(section, mut at)?
+                    let place = at
+                    let (kind, index) = match wasm_byte(section, mut at)? {
+                        0 => { module.funcs.push(wasm_type_index(section, mut at, module)?); (WasmKind.Func, module.funcs.len() - 1) },
+                        1 => { module.tables.push(WasmTableType { kind: wasm_reference_type(section, mut at)?, limits: wasm_limits(section, mut at, 10000000, "table")? }); (WasmKind.Table, module.tables.len() - 1) },
+                        2 => { module.memories.push(wasm_limits(section, mut at, WASM_PAGES, "memory")?); (WasmKind.Memory, module.memories.len() - 1) },
+                        3 => { module.globals.push(wasm_global_type(section, mut at)?); (WasmKind.Global, module.globals.len() - 1) },
+                        4 => fail WasmError { message: "exception handling is unsupported in BloodJS", at: place },
+                        other => fail WasmError { message: "unknown import desc code 0x${wasm_hex(other.to_u64())}", at: place },
+                    }
+                    module.imports.push(WasmImport { module: from, name, kind, index })
+                    module.imported_funcs = module.funcs.len()
+                    module.imported_tables = module.tables.len()
+                    module.imported_globals = module.globals.len()
+                },
+                3 => module.funcs.push(wasm_type_index(section, mut at, module)?),
+                4 => module.tables.push(WasmTableType { kind: wasm_reference_type(section, mut at)?, limits: wasm_limits(section, mut at, 10000000, "table")? }),
+                5 => module.memories.push(wasm_limits(section, mut at, WASM_PAGES, "memory")?),
+                6 => {
+                    let kind = wasm_global_type(section, mut at)?
+                    module.values.push(wasm_constant(section, mut at, module, kind.kind, module.globals.len(), mut declared)?)
+                    module.globals.push(kind)
+                },
+                7 => {
+                    let place = at
+                    let name = wasm_name(section, mut at)?
+                    let code = wasm_byte(section, mut at)?
+                    let index = wasm_u32(section, mut at)?
+                    let (kind, size) = match code {
+                        0 => (WasmKind.Func, module.funcs.len()),
+                        1 => (WasmKind.Table, module.tables.len()),
+                        2 => (WasmKind.Memory, module.memories.len()),
+                        3 => (WasmKind.Global, module.globals.len()),
+                        _ => fail WasmError { message: "invalid export kind 0x${wasm_hex(code.to_u64())}", at: place },
+                    }
+                    if index >= size { fail WasmError { message: "export index $index out of bounds ($size entries)", at: place } }
+                    if kind == WasmKind.Func { let _ = declared.insert(index) }
+                    if module.exports.any({ item => item.name == name }) { fail WasmError { message: "Duplicate export name '$name'", at: place } }
+                    module.exports.push(WasmExport { name, kind, index })
+                },
+                8 => {
+                    let place = at
+                    let index = wasm_u32(section, mut at)?
+                    if index >= module.funcs.len() { fail WasmError { message: "start function index $index out of bounds", at: place } }
+                    let kind = types[module.funcs[index]]
+                    if !kind.params.is_empty() || !kind.results.is_empty() { fail WasmError { message: "invalid start function: non-zero parameter or return count", at: place } }
+                    module.start = .Some(index)
+                },
+                9 => module.elements.push(wasm_elements(section, mut at, module, mut declared)?),
+                10 => {
+                    let length = wasm_u32(section, mut at)?
+                    if length > end - at { fail WasmError { message: "expected $length bytes, fell off end", at } }
+                    let body = compiler.body(section[0..at + length], mut at, module, module.imported_funcs + i, declared, counted)?
+                    module.bodies.push(body)
+                },
+                _ => {
+                    let place = at
+                    let flags = wasm_u32(section, mut at)?
+                    if flags > 2 { fail WasmError { message: "invalid data segment flags $flags", at: place } }
+                    let index = if flags == 2 { wasm_u32(section, mut at)? } else { 0u64 }
+                    if flags != 1 && index >= module.memories.len() { fail WasmError { message: "invalid memory index: $index (${module.memories.len()} memories declared)", at: place } }
+                    let offset = if flags == 1 { [] } else { wasm_constant(section, mut at, module, WASM_I32, module.globals.len(), mut declared)? }
+                    let length = wasm_count(section, mut at)?
+                    module.data.push(WasmData { mode: if flags == 1 { WasmMode.Passive } else { WasmMode.Active }, offset, start: at, size: length })
+                    at += length
+                },
+            } } catch { problem => { failure = .Some(problem); break } }
+        }
+        if id == 10 {
+            code = std.mem.take(mut compiler.code)
+            types = std.mem.take(mut compiler.types)
+        }
+        if failure is .Some(problem) { fail problem.clone() }
+        if module.memories.len() > 1 { fail WasmError { message: "multiple memories are unsupported in BloodJS", at: start } }
+        if at != end { fail WasmError { message: "section was shorter than expected size ($size bytes expected, ${size - (end - at)} decoded)", at } }
+    }
+    if bodies != module.funcs.len() - module.imported_funcs { fail WasmError { message: "function count is ${module.funcs.len() - module.imported_funcs}, but code section is absent", at } }
+    if module.data.is_empty() && counted is .Some(announced) && announced != 0 { fail WasmError { message: "data segments count 0 mismatch ($announced expected)", at } }
+    module.bytes = source
+    module
+}
+
+priv fn wasm_type_index(bytes: [u8], mut at: u64, module: WasmModule) -> u64 fails { WasmError } {
+    let place = at
+    let index = wasm_u32(bytes, mut at)?
+    if index >= module.types.len() { fail WasmError { message: "no signature at index $index (${module.types.len()} types)", at: place } }
+    module.types[index]
+}
+
+priv fn wasm_global_type(bytes: [u8], mut at: u64) -> WasmGlobalType fails { WasmError } {
+    let kind = wasm_value_type(bytes, mut at)?
+    let flag = wasm_byte(bytes, mut at)?
+    if flag > 1 { fail WasmError { message: "invalid mutability bit 0x${wasm_hex(flag.to_u64())}", at: at - 1 } }
+    WasmGlobalType { kind, mutable: flag == 1 }
+}
+
+// Bit 0 means no table offset, bit 1 an explicit table or a declaration and
+// bit 2 expressions instead of function indices.
+priv fn wasm_elements(bytes: [u8], mut at: u64, module: WasmModule, mut declared: Set<u64>) -> WasmElements fails { WasmError } {
+    let place = at
+    let flags = wasm_u32(bytes, mut at)?
+    if flags > 7 { fail WasmError { message: "illegal flag value $flags", at: place } }
+    let result = WasmElements { mode: if flags & 1 == 0 { WasmMode.Active } else if flags & 2 == 0 { WasmMode.Passive } else { WasmMode.Declared } }
+    if result.mode == WasmMode.Active {
+        if flags & 2 != 0 { result.table = wasm_u32(bytes, mut at)? }
+        let _ = wasm_table_kind(module, result.table, place)?
+        result.offset = wasm_constant(bytes, mut at, module, WASM_I32, module.globals.len(), mut declared)?
+    }
+    if flags & 3 != 0 {
+        if flags & 4 != 0 { result.kind = wasm_reference_type(bytes, mut at)? }
+        else if wasm_byte(bytes, mut at)? != 0 { fail WasmError { message: "illegal element kind", at: at - 1 } }
+    }
+    if result.mode == WasmMode.Active && module.tables[result.table].kind != result.kind {
+        fail WasmError { message: "Element segment of type ${wasm_kind_name(result.kind)} is not a subtype of referenced table ${result.table}", at: place }
+    }
+    for _ in 0..wasm_count(bytes, mut at)? {
+        if flags & 4 != 0 { result.items.push(wasm_constant(bytes, mut at, module, result.kind, module.globals.len(), mut declared)?); continue }
+        let index = wasm_u32(bytes, mut at)?
+        if index >= module.funcs.len() { fail WasmError { message: "function index #$index is out of bounds", at: at - 1 } }
+        let _ = declared.insert(index)
+        result.items.push([WasmConst { op: 0xd2, value: index }])
+    }
+    result
+}
+
+// Functions
+
+priv fn WasmCompiler.emit(mut c: WasmCompiler, step: WasmStep) {
+    c.fresh = false
+    if !c.blocks[c.blocks.len() - 1].dead { c.code.push(step) }
+}
+
+// The register that belongs to a place on the operand stack.
+priv fn WasmCompiler.register(c: WasmCompiler, height: u64) -> u32 { (c.locals.len() + height).to_u32() }
+
+priv fn WasmCompiler.push(mut c: WasmCompiler, kind: u8, place: WasmPlace = WasmPlace.Register, value: u64 = 0) {
+    c.stack.push(WasmOperand { kind, place, value })
+    c.frame = std.num.max(c.frame, c.locals.len() + c.stack.len())
+}
+
+priv fn WasmCompiler.pop(mut c: WasmCompiler, expected: u8, at: u64) -> WasmOperand fails { WasmError } {
+    let block = c.blocks[c.blocks.len() - 1]
+    if c.stack.len() == block.height {
+        if block.dead { return WasmOperand { kind: WASM_ANY, place: WasmPlace.Constant } }
+        fail WasmError { message: "not enough arguments on the stack", at }
+    }
+    let top = c.stack[c.stack.len() - 1]
+    c.stack.truncate(c.stack.len() - 1)
+    if expected != WASM_ANY && top.kind != WASM_ANY && top.kind != expected {
+        fail WasmError { message: "expected type ${wasm_kind_name(expected)}, found an operand of type ${wasm_kind_name(top.kind)}", at }
+    }
+    top
+}
+
+// Make an operand readable as a register. It has just left this height.
+priv fn WasmCompiler.load(mut c: WasmCompiler, item: WasmOperand, height: u64) -> u32 {
+    match item.place {
+        .Register => c.register(height),
+        .Local => item.value.to_u32(),
+        .Constant => { let out = c.register(height); c.emit(WasmStep { op: 0x41, out, imm: item.value }); out },
+    }
+}
+
+// Bring an operand to the register of its height.
+priv fn WasmCompiler.place(mut c: WasmCompiler, item: WasmOperand, height: u64, target: u64) {
+    let out = c.register(target)
+    match item.place {
+        .Register => if height != target { c.emit(WasmStep { op: WASM_COPY, out, a: c.register(height) }) },
+        .Local => c.emit(WasmStep { op: WASM_COPY, out, a: item.value.to_u32() }),
+        .Constant => c.emit(WasmStep { op: 0x41, out, imm: item.value }),
+    }
+}
+
+// Operands from this height on move to their own registers.
+priv fn WasmCompiler.settle(mut c: WasmCompiler, from: u64) {
+    for i in from..c.stack.len() {
+        let item = c.stack[i]
+        if item.place == WasmPlace.Register { continue }
+        c.place(item, i, i)
+        c.stack[i].place = WasmPlace.Register
+    }
+}
+
+// Operands that name this local need its value from before an assignment.
+priv fn WasmCompiler.release(mut c: WasmCompiler, local: u64) {
+    for i in 0..c.stack.len() {
+        let item = c.stack[i]
+        if item.place != WasmPlace.Local || (local != std.u64.MAX && item.value != local) { continue }
+        c.place(item, i, i)
+        c.stack[i].place = WasmPlace.Register
+    }
+}
+
+priv fn WasmCompiler.pop_all(mut c: WasmCompiler, kinds: Vec<u8>, at: u64) fails { WasmError } {
+    let i = kinds.len()
+    while i > 0 { i -= 1; let _ = c.pop(kinds[i], at)? }
+}
+
+priv fn WasmCompiler.push_all(mut c: WasmCompiler, kinds: Vec<u8>) { for kind in kinds { c.push(kind) } }
+
+// Check the operands that a jump passes on without taking them.
+priv fn WasmCompiler.check_top(mut c: WasmCompiler, kinds: Vec<u8>, at: u64) fails { WasmError } {
+    let block = c.blocks[c.blocks.len() - 1]
+    let have = c.stack.len() - block.height
+    if have < kinds.len() && !block.dead { fail WasmError { message: "expected ${kinds.len()} elements on the stack for branch, found $have", at } }
+    for i in 0..std.num.min(have, kinds.len()) {
+        let item = c.stack[c.stack.len() - 1 - i].kind
+        let expected = kinds[kinds.len() - 1 - i]
+        if item != expected && item != WASM_ANY { fail WasmError { message: "type error in branch: expected ${wasm_kind_name(expected)}, got ${wasm_kind_name(item)}", at } }
+    }
+}
+
+// Code that never runs keeps only its types.
+priv fn WasmCompiler.stop(mut c: WasmCompiler) {
+    let last = c.blocks.len() - 1
+    c.stack.truncate(c.blocks[last].height)
+    c.blocks[last].dead = true
+    c.fresh = false
+}
+
+priv fn WasmBlock.passes(block: WasmBlock) -> u64 {
+    if block.scope == WasmScope.Loop { block.kind.params.len() } else { block.kind.results.len() }
+}
+
+// Whether a jump to this block needs more than the jump itself.
+priv fn WasmCompiler.moves(c: WasmCompiler, target: u64) -> bool {
+    let block = c.blocks[target]
+    let count = block.passes()
+    if c.blocks[c.blocks.len() - 1].dead { return false }
+    if target == 0 { return true }
+    if count == 0 { return false }
+    if c.stack.len() - count != block.height { return true }
+    for i in block.height..c.stack.len() { if c.stack[i].place != WasmPlace.Register { return true } }
+    false
+}
+
+// Leave to a block. The operands stay as they are for the code after a
+// conditional jump.
+priv fn WasmCompiler.jump(mut c: WasmCompiler, target: u64) {
+    if c.blocks[c.blocks.len() - 1].dead { return }
+    let count = c.blocks[target].passes()
+    let first = c.stack.len() - count
+    if target == 0 {
+        if count == 1 {
+            let item = c.stack[first]
+            match item.place {
+                .Constant => c.emit(WasmStep { op: WASM_RETURN_ONE, b: WASM_IMMEDIATE, imm: item.value }),
+                .Local => c.emit(WasmStep { op: WASM_RETURN_ONE, b: item.value.to_u32() }),
+                .Register => c.emit(WasmStep { op: WASM_RETURN_ONE, b: c.register(first) }),
+            }
+            return
+        }
+        for i in 0..count { let item = c.stack[first + i]; c.place(item, first + i, first + i) }
+        c.emit(WasmStep { op: if count == 0 { WASM_RETURN } else { WASM_RETURN_MANY }, out: count.to_u32(), a: c.register(first) })
+        return
+    }
+    let height = c.blocks[target].height
+    for i in 0..count { let item = c.stack[first + i]; c.place(item, first + i, height + i) }
+    c.branch(target, WasmStep { op: WASM_JUMP })
+}
+
+// Emit a jump whose target may still be unknown.
+priv fn WasmCompiler.branch(mut c: WasmCompiler, target: u64, step: WasmStep) {
+    if c.blocks[c.blocks.len() - 1].dead { return }
+    if c.blocks[target].scope == WasmScope.Loop { c.emit(WasmStep { out: c.blocks[target].start.to_u32(), ..step }); return }
+    c.blocks[target].patches.push(c.code.len())
+    c.emit(step)
+}
+
+// Turn the condition on top of the stack into a jump. An integer comparison
+// that has just been emitted becomes part of it.
+priv fn WasmCompiler.condition(mut c: WasmCompiler, unless: bool, at: u64) -> WasmStep fails { WasmError } {
+    let fresh = c.fresh
+    let item = c.pop(WASM_I32, at)?
+    let negate = unless
+    if fresh && item.place == WasmPlace.Register && !c.code.is_empty() {
+        let last = c.code[c.code.len() - 1]
+        // eqz inverts the condition and can follow a comparison.
+        if last.op is 0x45 | 0x50 {
+            c.code.truncate(c.code.len() - 1)
+            c.fresh = false
+            return WasmStep { op: if negate { WASM_JUMP_IF } else { WASM_JUMP_UNLESS }, a: last.a }
+        }
+        if (last.op >= 0x46 && last.op <= 0x4f) || (last.op >= 0x51 && last.op <= 0x5a) {
+            c.code.truncate(c.code.len() - 1)
+            c.fresh = false
+            return WasmStep { op: last.op + (if negate { WASM_COMPARE_UNLESS } else { WASM_COMPARE }), ..last }
+        }
+    }
+    let a = c.load(item, c.stack.len())
+    WasmStep { op: if negate { WASM_JUMP_UNLESS } else { WASM_JUMP_IF }, a }
+}
+
+priv fn WasmCompiler.block_type(c: WasmCompiler, bytes: [u8], mut at: u64, module: WasmModule) -> WasmType fails { WasmError } {
+    let place = at
+    let first = if at < bytes.len() { bytes[at] } else { 0u8 }
+    if first == 0x40 { at += 1; return WasmType {} }
+    if first >= 0x41 && first < 0x80 { return WasmType { results: [wasm_value_type(bytes, mut at)?] } }
+    let index = wasm_number(bytes, mut at, 33, true)?
+    if index >= module.types.len() { fail WasmError { message: "block type index $index is not a signature definition", at: place } }
+    c.types[module.types[index]].clone()
+}
+
+priv fn WasmCompiler.open(mut c: WasmCompiler, scope: WasmScope, move kind: WasmType, at: u64) fails { WasmError } {
+    c.check_top(kind.params, at)?
+    // Only registers survive a block, since its branches differ.
+    c.release(std.u64.MAX)
+    if c.blocks[c.blocks.len() - 1].dead { c.pop_all(kind.params, at)?; c.push_all(kind.params) }
+    let height = c.stack.len() - kind.params.len()
+    c.settle(height)
+    let dead = c.blocks[c.blocks.len() - 1].dead
+    c.fresh = false
+    c.blocks.push(WasmBlock { scope, height, dead, outer_dead: dead, start: c.code.len(), kind })
+}
+
+// The end of a branch. Its results are in the registers of the block.
+priv fn WasmCompiler.close(mut c: WasmCompiler, at: u64) fails { WasmError } {
+    let last = c.blocks.len() - 1
+    let results = c.blocks[last].kind.results.clone()
+    let height = c.blocks[last].height
+    c.check_top(results, at)?
+    let have = c.stack.len() - height
+    if have > results.len() { fail WasmError { message: "expected ${results.len()} elements on the stack for fallthru, found $have", at } }
+    c.settle(height)
+    c.stack.truncate(height)
+}
+
+priv fn WasmCompiler.numeric(mut c: WasmCompiler, op: u8, at: u64) -> bool fails { WasmError } {
+    if op < 0x45 || op > 0xc4 { return false }
+    let (from, to, two) = if op == 0x45 { (WASM_I32, WASM_I32, false) }
+        else if op <= 0x4f { (WASM_I32, WASM_I32, true) }
+        else if op == 0x50 { (WASM_I64, WASM_I32, false) }
+        else if op <= 0x5a { (WASM_I64, WASM_I32, true) }
+        else if op <= 0x60 { (WASM_F32, WASM_I32, true) }
+        else if op <= 0x66 { (WASM_F64, WASM_I32, true) }
+        else if op <= 0x69 { (WASM_I32, WASM_I32, false) }
+        else if op <= 0x78 { (WASM_I32, WASM_I32, true) }
+        else if op <= 0x7b { (WASM_I64, WASM_I64, false) }
+        else if op <= 0x8a { (WASM_I64, WASM_I64, true) }
+        else if op <= 0x91 { (WASM_F32, WASM_F32, false) }
+        else if op <= 0x98 { (WASM_F32, WASM_F32, true) }
+        else if op <= 0x9f { (WASM_F64, WASM_F64, false) }
+        else if op <= 0xa6 { (WASM_F64, WASM_F64, true) }
+        else { match op {
+            0xa7 => (WASM_I64, WASM_I32, false),
+            0xa8 | 0xa9 | 0xbc => (WASM_F32, WASM_I32, false),
+            0xaa | 0xab => (WASM_F64, WASM_I32, false),
+            0xac | 0xad => (WASM_I32, WASM_I64, false),
+            0xae | 0xaf => (WASM_F32, WASM_I64, false),
+            0xb0 | 0xb1 | 0xbd => (WASM_F64, WASM_I64, false),
+            0xb2 | 0xb3 | 0xbe => (WASM_I32, WASM_F32, false),
+            0xb4 | 0xb5 => (WASM_I64, WASM_F32, false),
+            0xb6 => (WASM_F64, WASM_F32, false),
+            0xb7 | 0xb8 => (WASM_I32, WASM_F64, false),
+            0xb9 | 0xba | 0xbf => (WASM_I64, WASM_F64, false),
+            0xbb => (WASM_F32, WASM_F64, false),
+            0xc0 | 0xc1 => (WASM_I32, WASM_I32, false),
+            _ => (WASM_I64, WASM_I64, false),
+        } }
+    // Registers hold bits, so a reinterpretation only changes the type.
+    if op >= 0xbc && op <= 0xbf {
+        let item = c.pop(from, at)?
+        item.kind = to
+        c.stack.push(item)
+        return true
+    }
+    c.operate(op.to_u16(), from, to, two, at)?
+    true
+}
+
+// An operation on one or two operands with one result.
+priv fn WasmCompiler.operate(mut c: WasmCompiler, op: u16, from: u8, to: u8, two: bool, at: u64) fails { WasmError } {
+    let step = WasmStep { op }
+    if two {
+        let right = c.pop(from, at)?
+        if right.place == WasmPlace.Constant { step.b = WASM_IMMEDIATE; step.imm = right.value }
+        else { step.b = c.load(right, c.stack.len()) }
+    }
+    let left = c.pop(from, at)?
+    step.a = c.load(left, c.stack.len())
+    c.result(step, to)
+}
+
+priv fn WasmCompiler.result(mut c: WasmCompiler, step: WasmStep, kind: u8) {
+    c.emit(WasmStep { out: c.register(c.stack.len()), ..step })
+    c.push(kind)
+    c.fresh = !c.blocks[c.blocks.len() - 1].dead
+}
+
+// A rare operation: operands and result use registers from one height on.
+priv fn WasmCompiler.slow(mut c: WasmCompiler, op: u64, kinds: Vec<u8>, result: u8, imm: u64, at: u64) fails { WasmError } {
+    c.check_top(kinds, at)?
+    let have = std.num.min(c.stack.len() - c.blocks[c.blocks.len() - 1].height, kinds.len())
+    c.settle(c.stack.len() - have)
+    c.pop_all(kinds, at)?
+    c.emit(WasmStep { op: WASM_SLOW + op.to_u16(), out: c.register(c.stack.len()), imm })
+    if result != WASM_ANY { c.push(result) }
+}
+
+priv fn WasmCompiler.call(mut c: WasmCompiler, kind: u64, step: WasmStep, at: u64) fails { WasmError } {
+    let signature = c.types[kind].clone()
+    c.check_top(signature.params, at)?
+    let have = std.num.min(c.stack.len() - c.blocks[c.blocks.len() - 1].height, signature.params.len())
+    c.settle(c.stack.len() - have)
+    c.pop_all(signature.params, at)?
+    c.emit(WasmStep { out: c.register(c.stack.len()), ..step })
+    c.push_all(signature.results)
+}
+
+priv fn WasmCompiler.body(mut c: WasmCompiler, bytes: [u8], mut at: u64, module: WasmModule, index: u64, declared: Set<u64>, segments: Option<u64>) -> WasmBody fails { WasmError } {
+    let signature = c.types[module.funcs[index]].clone()
+    c.locals = signature.params.clone()
+    for _ in 0..wasm_count(bytes, mut at)? {
+        let place = at
+        let count = wasm_u32(bytes, mut at)?
+        let kind = wasm_value_type(bytes, mut at)?
+        if c.locals.len() + count > 50000 { fail WasmError { message: "local count too large", at: place } }
+        for _ in 0..count { c.locals.push(kind) }
+    }
+    let entry = c.code.len()
+    c.stack.clear()
+    c.blocks.clear()
+    c.fresh = false
+    c.frame = c.locals.len() + 1
+    c.blocks.push(WasmBlock { scope: WasmScope.Function, kind: WasmType { results: signature.results.clone() }, height: 0, dead: false, outer_dead: false, start: entry })
+    while !c.blocks.is_empty() {
+        let place = at
+        let op = wasm_byte(bytes, mut at)?
+        if c.numeric(op, place)? { continue }
+        let current = c.blocks.len() - 1
+        match op {
+            0x00 => { c.emit(WasmStep { op: 0 }); c.stop() },
+            0x01 => {},
+            0x02 => { let kind = c.block_type(bytes, mut at, module)?; c.open(WasmScope.Block, kind, place)? },
+            0x03 => { let kind = c.block_type(bytes, mut at, module)?; c.open(WasmScope.Loop, kind, place)? },
+            0x04 => {
+                let kind = c.block_type(bytes, mut at, module)?
+                let check = c.condition(true, place)?
+                c.open(WasmScope.If, kind, place)?
+                if !c.blocks[c.blocks.len() - 1].dead {
+                    c.blocks[c.blocks.len() - 1].otherwise = .Some(c.code.len())
+                    c.emit(check)
+                }
+            },
+            0x05 => {
+                if c.blocks[current].scope != WasmScope.If { fail WasmError { message: "else does not match an if", at: place } }
+                c.close(place)?
+                c.branch(current, WasmStep { op: WASM_JUMP })
+                if c.blocks[current].otherwise is .Some(check) { c.code[check].out = c.code.len().to_u32() }
+                c.blocks[current].otherwise = .None
+                c.blocks[current].scope = WasmScope.Else
+                c.blocks[current].dead = c.blocks[current].outer_dead
+                let params = c.blocks[current].kind.params.clone()
+                c.push_all(params)
+                c.fresh = false
+            },
+            0x0b => {
+                c.close(place)?
+                let block = c.blocks[current]
+                if block.scope == WasmScope.If {
+                    if block.kind.params.len() != block.kind.results.len() || (for i in 0..block.kind.params.len() { if block.kind.params[i] != block.kind.results[i] { break true } } else { false }) {
+                        fail WasmError { message: "type error in fallthru of an if without else", at: place }
+                    }
+                }
+                let end = c.code.len().to_u32()
+                if block.otherwise is .Some(check) { c.code[check].out = end }
+                for patch in block.patches { c.code[patch].out = end }
+                let results = block.kind.results.clone()
+                if current == 0 {
+                    // Jumps to the function itself return directly.
+                    if !block.dead { c.push_all(results); c.jump(0) }
+                    c.blocks.clear()
+                    break
+                }
+                c.blocks.truncate(current)
+                c.push_all(results)
+                c.fresh = false
+            },
+            0x0c | 0x0d => {
+                let depth = wasm_u32(bytes, mut at)?
+                if depth > current { fail WasmError { message: "invalid branch depth: $depth", at: place + 1 } }
+                let target = current - depth
+                let block = c.blocks[target]
+                let kinds = if block.scope == WasmScope.Loop { block.kind.params.clone() } else { block.kind.results.clone() }
+                if op == 0x0c { c.check_top(kinds, place)?; c.jump(target); c.stop(); continue }
+                // The condition decides about the operands below it.
+                let step = c.condition(false, place)?
+                c.check_top(kinds, place)?
+                if c.blocks[current].dead {
+                    // The operands take the types of the target.
+                    c.pop_all(kinds, place)?
+                    c.push_all(kinds)
+                } else if !c.moves(target) { c.branch(target, step) } else {
+                    let skip = c.code.len()
+                    c.emit(WasmStep { op: wasm_opposite(step.op), ..step })
+                    c.jump(target)
+                    c.code[skip].out = c.code.len().to_u32()
+                }
+                c.fresh = false
+            },
+            0x0e => {
+                let count = wasm_count(bytes, mut at)?
+                let targets: Vec<u64> = []
+                for _ in 0..count + 1 {
+                    let depth = wasm_u32(bytes, mut at)?
+                    if depth > current { fail WasmError { message: "invalid branch depth: $depth", at: place + 1 } }
+                    targets.push(current - depth)
+                }
+                let item = c.pop(WASM_I32, place)?
+                let a = c.load(item, c.stack.len())
+                let arity = c.blocks[targets[count]].passes()
+                for target in targets {
+                    let block = c.blocks[target]
+                    let kinds = if block.scope == WasmScope.Loop { block.kind.params.clone() } else { block.kind.results.clone() }
+                    if kinds.len() != arity { fail WasmError { message: "br_table: label arity inconsistent with previous $arity", at: place } }
+                    c.check_top(kinds, place)?
+                }
+                if !c.blocks[current].dead {
+                    c.emit(WasmStep { op: WASM_SWITCH, a, imm: count })
+                    // One jump per case. A case that moves operands continues
+                    // behind them.
+                    let table = c.code.len()
+                    let moving = Map.new<u64, u64>()
+                    for target in targets {
+                        if c.moves(target) { c.emit(WasmStep { op: WASM_JUMP }) } else { c.branch(target, WasmStep { op: WASM_JUMP }) }
+                    }
+                    for i in 0..targets.len() {
+                        if !c.moves(targets[i]) { continue }
+                        if !moving.contains(targets[i]) { moving.insert(targets[i], c.code.len()); c.jump(targets[i]) }
+                        c.code[table + i].out = (moving.lookup(targets[i]) ?? 0).to_u32()
+                    }
+                }
+                c.stop()
+            },
+            0x0f => {
+                let kinds = c.blocks[0].kind.results.clone()
+                c.check_top(kinds, place)?
+                c.jump(0)
+                c.stop()
+            },
+            0x10 => {
+                let target = wasm_u32(bytes, mut at)?
+                if target >= module.funcs.len() { fail WasmError { message: "function index #$target is out of bounds", at: place + 1 } }
+                c.call(module.funcs[target], WasmStep { op: 0x10, imm: target }, place)?
+            },
+            0x11 => {
+                let kind = wasm_type_index(bytes, mut at, module)?
+                let table = wasm_u32(bytes, mut at)?
+                if wasm_table_kind(module, table, place)? != WASM_FUNCREF { fail WasmError { message: "call_indirect: immediate table #$table is not of function type", at: place } }
+                let item = c.pop(WASM_I32, place)?
+                let a = c.load(item, c.stack.len())
+                // The arguments never use the register of the index.
+                c.call(kind, WasmStep { op: 0x11, a, imm: table << 32 | kind }, place)?
+            },
+            0x1a => { let _ = c.pop(WASM_ANY, place)?; c.fresh = false },
+            0x1b | 0x1c => {
+                let kind = WASM_ANY
+                if op == 0x1c {
+                    if wasm_u32(bytes, mut at)? != 1 { fail WasmError { message: "invalid number of types for select", at: place + 1 } }
+                    kind = wasm_value_type(bytes, mut at)?
+                }
+                let check = c.pop(WASM_I32, place)?
+                let check_at = c.load(check, c.stack.len())
+                let other = c.pop(kind, place)?
+                let b = c.load(other, c.stack.len())
+                let first = c.pop(if other.kind == WASM_ANY { kind } else { other.kind }, place)?
+                if op == 0x1b {
+                    kind = if first.kind == WASM_ANY { other.kind } else { first.kind }
+                    if kind is 0x70 | 0x6f { fail WasmError { message: "select without type is restricted to number and simd types", at: place } }
+                }
+                let a = c.load(first, c.stack.len())
+                c.result(WasmStep { op: 0x1b, a, b, imm: check_at.to_u64() }, kind)
+            },
+            0x20 => {
+                let local = c.local(bytes, mut at)?
+                let kind = c.locals[local]
+                c.push(kind, WasmPlace.Local, local)
+                c.fresh = false
+            },
+            0x21 | 0x22 => {
+                let local = c.local(bytes, mut at)?
+                let kind = c.locals[local]
+                let fresh = c.fresh
+                let item = c.pop(kind, place)?
+                let shared = for other in c.stack { if other.place == WasmPlace.Local && other.value == local { break true } } else { false }
+                if fresh && item.place == WasmPlace.Register && !shared && !c.code.is_empty() {
+                    // The computation can write to the local itself.
+                    c.code[c.code.len() - 1].out = local.to_u32()
+                } else if !(item.place == WasmPlace.Local && item.value == local) {
+                    c.release(local)
+                    let height = c.stack.len()
+                    match item.place {
+                        .Constant => c.emit(WasmStep { op: 0x41, out: local.to_u32(), imm: item.value }),
+                        .Local => c.emit(WasmStep { op: WASM_COPY, out: local.to_u32(), a: item.value.to_u32() }),
+                        .Register => c.emit(WasmStep { op: WASM_COPY, out: local.to_u32(), a: c.register(height) }),
+                    }
+                }
+                if op == 0x22 { c.push(kind, WasmPlace.Local, local) }
+                c.fresh = false
+            },
+            0x23 | 0x24 => {
+                let index = wasm_u32(bytes, mut at)?
+                if index >= module.globals.len() { fail WasmError { message: "Invalid global index: $index", at: place + 1 } }
+                let kind = module.globals[index]
+                if op == 0x23 { c.result(WasmStep { op: 0x23, imm: index }, kind.kind); continue }
+                if !kind.mutable { fail WasmError { message: "immutable global #$index cannot be assigned", at: place + 1 } }
+                let item = c.pop(kind.kind, place)?
+                let step = WasmStep { op: 0x24, out: index.to_u32() }
+                if item.place == WasmPlace.Constant { step.b = WASM_IMMEDIATE; step.imm = item.value } else { step.b = c.load(item, c.stack.len()) }
+                c.emit(step)
+            },
+            0x25 | 0x26 => {
+                let index = wasm_u32(bytes, mut at)?
+                let kind = wasm_table_kind(module, index, place + 1)?
+                if op == 0x25 { c.slow(0x25, [WASM_I32], kind, index, place)? } else { c.slow(0x26, [WASM_I32, kind], WASM_ANY, index, place)? }
+            },
+            0x3f | 0x40 => {
+                if module.memories.is_empty() { fail WasmError { message: "memory instruction with no memory", at: place } }
+                if wasm_byte(bytes, mut at)? != 0 { fail WasmError { message: "multiple memories are unsupported in BloodJS", at: place } }
+                if op == 0x3f { c.result(WasmStep { op: 0x3f }, WASM_I32) } else { c.slow(0x40, [WASM_I32], WASM_I32, 0, place)? }
+            },
+            0x41 => c.push(WASM_I32, WasmPlace.Constant, wasm_number(bytes, mut at, 32, true)? & 0xffffffff),
+            0x42 => c.push(WASM_I64, WasmPlace.Constant, wasm_number(bytes, mut at, 64, true)?),
+            0x43 | 0x44 => {
+                let size = if op == 0x43 { 4u64 } else { 8u64 }
+                if bytes.len() - at < size { fail WasmError { message: "expected $size bytes, fell off end", at } }
+                if size == 4 { c.push(WASM_F32, WasmPlace.Constant, std.bytes.load_u32_le(bytes, at).to_u64()) }
+                else { c.push(WASM_F64, WasmPlace.Constant, std.bytes.load_u64_le(bytes, at)) }
+                at += size
+            },
+            0xd0 => c.push(wasm_reference_type(bytes, mut at)?, WasmPlace.Constant, WASM_NULL),
+            0xd1 => {
+                let item = c.pop(WASM_ANY, place)?
+                if !(item.kind is 0x70 | 0x6f | 0) { fail WasmError { message: "ref.is_null[0] expected reference type, found ${wasm_kind_name(item.kind)}", at: place } }
+                let a = c.load(item, c.stack.len())
+                c.result(WasmStep { op: WASM_IS_NULL, a }, WASM_I32)
+            },
+            0xd2 => {
+                let target = wasm_u32(bytes, mut at)?
+                if target >= module.funcs.len() { fail WasmError { message: "function index #$target is out of bounds", at: place + 1 } }
+                if !declared.contains(target) { fail WasmError { message: "undeclared reference to function #$target", at: place + 1 } }
+                c.result(WasmStep { op: WASM_FUNC, imm: target }, WASM_FUNCREF)
+            },
+            0xfc => c.extended(bytes, mut at, module, segments, place)?,
+            0xfd => fail WasmError { message: "SIMD is unsupported in BloodJS", at: place },
+            0xfe => fail WasmError { message: "threads are unsupported in BloodJS", at: place },
+            0x12 | 0x13 => fail WasmError { message: "tail calls are unsupported in BloodJS", at: place },
+            0x06 | 0x07 | 0x08 | 0x09 | 0x0a | 0x18 | 0x19 | 0x1f => fail WasmError { message: "exception handling is unsupported in BloodJS", at: place },
+            0x14 | 0x15 | 0xd3 | 0xd4 | 0xd5 | 0xd6 | 0xfb => fail WasmError { message: "typed function references and garbage collection are unsupported in BloodJS", at: place },
+            _ => if op >= 0x28 && op <= 0x3e { c.access(op, bytes, mut at, module, place)? } else { fail WasmError { message: "invalid opcode 0x${wasm_hex(op.to_u64())}", at: place } },
+        }
+    }
+    if at != bytes.len() { fail WasmError { message: "operators remaining after end of function", at } }
+    WasmBody { entry, locals: c.locals.len(), frame: std.num.max(c.frame, signature.results.len()) }
+}
+
+priv fn wasm_opposite(op: u16) -> u16 {
+    if op == WASM_JUMP_IF { WASM_JUMP_UNLESS } else if op == WASM_JUMP_UNLESS { WASM_JUMP_IF }
+    else if op >= WASM_COMPARE_UNLESS { op - WASM_COMPARE_UNLESS + WASM_COMPARE } else { op - WASM_COMPARE + WASM_COMPARE_UNLESS }
+}
+
+priv fn WasmCompiler.local(c: WasmCompiler, bytes: [u8], mut at: u64) -> u64 fails { WasmError } {
+    let place = at
+    let index = wasm_u32(bytes, mut at)?
+    if index >= c.locals.len() { fail WasmError { message: "invalid local index: $index", at: place } }
+    index
+}
+
+// Loads and stores.
+priv fn WasmCompiler.access(mut c: WasmCompiler, op: u8, bytes: [u8], mut at: u64, module: WasmModule, place: u64) fails { WasmError } {
+    let (kind, widest) = match op {
+        0x28 | 0x36 => (WASM_I32, 2u64),
+        0x29 | 0x37 => (WASM_I64, 3u64),
+        0x2a | 0x38 => (WASM_F32, 2u64),
+        0x2b | 0x39 => (WASM_F64, 3u64),
+        0x2c | 0x2d | 0x3a => (WASM_I32, 0u64),
+        0x2e | 0x2f | 0x3b => (WASM_I32, 1u64),
+        0x30 | 0x31 | 0x3c => (WASM_I64, 0u64),
+        0x32 | 0x33 | 0x3d => (WASM_I64, 1u64),
+        _ => (WASM_I64, 2u64),
+    }
+    let align = wasm_u32(bytes, mut at)?
+    if align > widest { fail WasmError { message: "invalid alignment; expected maximum alignment is $widest, actual alignment is $align", at: place + 1 } }
+    if module.memories.is_empty() { fail WasmError { message: "memory index 0 exceeds number of declared memories (0)", at: place + 1 } }
+    let offset = wasm_u32(bytes, mut at)?
+    if op < 0x36 {
+        let base = c.pop(WASM_I32, place)?
+        let a = c.load(base, c.stack.len())
+        c.result(WasmStep { op: op.to_u16(), a, imm: offset }, kind)
+        return
+    }
+    let value = c.pop(kind, place)?
+    let step = WasmStep { op: op.to_u16(), out: offset.to_u32() }
+    if value.place == WasmPlace.Constant { step.b = WASM_IMMEDIATE; step.imm = value.value } else { step.b = c.load(value, c.stack.len()) }
+    let base = c.pop(WASM_I32, place)?
+    step.a = c.load(base, c.stack.len())
+    c.emit(step)
+}
+
+// Saturating conversions and bulk operations.
+priv fn WasmCompiler.extended(mut c: WasmCompiler, bytes: [u8], mut at: u64, module: WasmModule, segments: Option<u64>, place: u64) fails { WasmError } {
+    let op = wasm_u32(bytes, mut at)?
+    if op < 8 {
+        // Between the opcodes of the binary format, 0xe0 to 0xe7 are free.
+        let from = if op & 2 == 0 { WASM_F32 } else { WASM_F64 }
+        c.operate(0xe0 + op.to_u16(), from, if op < 4 { WASM_I32 } else { WASM_I64 }, false, place)?
+        return
+    }
+    if op > 17 { fail WasmError { message: "invalid numeric opcode 0xfc${wasm_hex(op)}", at: place } }
+    let first = if op == 11 { 0u64 } else { wasm_u32(bytes, mut at)? }
+    let second = if op is 8 | 10 | 11 | 12 | 14 { wasm_u32(bytes, mut at)? } else { 0u64 }
+    if op is 8 | 10 | 11 {
+        if module.memories.is_empty() { fail WasmError { message: "memory index 0 exceeds number of declared memories (0)", at: place } }
+        if second != 0 || (op == 10 && first != 0) { fail WasmError { message: "multiple memories are unsupported in BloodJS", at: place } }
+    }
+    if op is 8 | 9 {
+        let count = segments ?? fail WasmError { message: "data count section required", at: place }
+        if first >= count { fail WasmError { message: "invalid data segment index: $first", at: place } }
+    }
+    if op is 12 | 13 && first >= module.elements.len() { fail WasmError { message: "invalid element segment index: $first", at: place } }
+    let kind = if op >= 14 { wasm_table_kind(module, first, place)? } else if op == 12 { wasm_table_kind(module, second, place)? } else { WASM_ANY }
+    if op == 12 && module.elements[first].kind != kind { fail WasmError { message: "table $second is not a super-type of element segment $first", at: place } }
+    if op == 14 && wasm_table_kind(module, second, place)? != kind { fail WasmError { message: "table $first is not a super-type of $second", at: place } }
+    let three: Vec<u8> = [WASM_I32, WASM_I32, WASM_I32]
+    match op {
+        9 | 13 => c.slow(op, [], WASM_ANY, first, place)?,
+        15 => c.slow(op, [kind, WASM_I32], WASM_I32, first, place)?,
+        16 => c.slow(op, [], WASM_I32, first, place)?,
+        17 => c.slow(op, [WASM_I32, kind, WASM_I32], WASM_ANY, first, place)?,
+        _ => c.slow(op, three, WASM_ANY, first | second << 32, place)?,
+    }
+}

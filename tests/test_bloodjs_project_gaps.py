@@ -246,6 +246,108 @@ class Vitest(ProjectCase):
         self.check(self.vue("", {**files, "Child.vue": "<script>export default {}</script><style module>i {}</style>"}), [], 1, ["Unsupported style in "])
         self.check(self.vue("{ broken: true }", files), [], 1, ["App.vue: broken option in App.vue"])
 
+    def plugin(self, body, files):
+        return vitest('import tiny from "tiny-plugin"; export default { plugins: [tiny()], test: { globals: true } };', {
+            **package("tiny-plugin", type="module"), "node_modules/tiny-plugin/index.js": "export default () => (" + body + ");",
+            **package("tiny-lib", exports={"special": "./special.js", "default": "./index.js"}),
+            "node_modules/tiny-lib/special.js": "exports.kind = 'special';", "node_modules/tiny-lib/index.js": "exports.kind = 'default';", **files})
+
+    def test_other_plugins_transform_resolve_and_configure(self):
+        self.check(self.plugin("""{
+            name: "tiny",
+            async config() { return { resolve: { alias: { "$lib": new URL("../../src/lib.ts", import.meta.url).pathname }, conditions: ["special", "module", "node"] } }; },
+            resolveId(id) { if (id === "virtual:answer") return "\\0" + id; },
+            load(id) { if (id === "\\0virtual:answer") return "export default 42;"; },
+            transform: { filter: { id: /lib\\.ts$/ }, async handler(code, id) {
+                const { change } = await import("tiny-change");
+                return { code: change(code), map: null };
+            } },
+        }""", {
+            **package("tiny-change"), "node_modules/tiny-change/index.js": "exports.change = code => code.replace('raw', 'cooked');",
+            "src/lib.ts": "import answer from 'virtual:answer'; export const state: string = 'raw'; export { answer };",
+            "a.test.ts": """import { state, answer } from "$lib"; import { kind } from "tiny-lib"; const raw = "raw";
+                test("ok", () => { expect([state, answer, kind, raw]).toEqual(["cooked", 42, "special", "raw"]); });""",
+        }), [("a.test.ts", "", "ok")])
+
+    def test_a_failing_plugin_is_reported(self):
+        files = {"lib.ts": "export const one = 1;", "a.test.ts": 'import { one } from "./lib"; test("ok", () => { expect(one).toBe(1); });'}
+        self.check(self.plugin('{ name: "tiny", config() { throw new Error("no config"); } }', files), [("a.test.ts", "", "ok")], 1, ["Unsupported plugin tiny-plugin: no config"])
+        self.check(self.plugin('{ name: "tiny", transform(code, id) { if (id.endsWith("lib.ts")) throw new Error("no transform"); } }', files), [], 1, ["lib.ts: no transform"])
+
+    def test_calls_compare_the_current_value_of_a_getter(self):
+        self.check(vitest("export default { test: { globals: true } };", {"a.test.ts": """test("ok", () => {
+            let n = 1; const fn = vi.fn(), self: any = { get n() { return n; } }; self.self = self;
+            fn({ get a() { return { deep: n }; }, self });
+            expect(fn).toHaveBeenCalledWith({ a: { deep: 1 }, self });
+            expect({ get a() { return n; } }).toEqual({ a: 1 });
+            n = 2;
+            expect(fn).not.toHaveBeenCalledWith({ a: { deep: 1 }, self });
+        });"""}), [("a.test.ts", "", "ok")])
+
+    def test_computed_imports_follow_the_aliases(self):
+        self.check(vitest("export default { test: { globals: true, alias: { 'not-installed/part': new URL('./stub.ts', import.meta.url).pathname } } };", {
+            "stub.ts": "export default 7;", "src/one.ts": 'import part from "not-installed/part"; export const value: number = part + 1;',
+            "a.test.ts": 'test.for(["./src/one"])("%s", async (name) => { expect((await import(name)).value).toBe(8); });',
+        }), [("a.test.ts", "", "./src/one")])
+
+    def test_do_mock_spreads_an_original_in_commonjs(self):
+        self.check(vitest("export default { test: { globals: true } };", {
+            **package("old"), "node_modules/old/index.js": "'use strict'; const two = () => 2; exports.two = two; exports.version = '3.5';",
+            "local.cjs": "exports.one = 1; exports.version = '1';",
+            "use.ts": 'import * as all from "old"; import { two } from "old"; import { one, version } from "./local.cjs"; export const seen = () => [(all as any).version, two(), one, version];',
+            "a.test.ts": """beforeEach(() => { vi.resetModules(); });
+                test("mocked", async () => {
+                    vi.doMock("old", async (original) => ({ ...(await original<object>()), version: "3.3" }));
+                    vi.doMock("./local.cjs", async (original) => ({ ...(await original<object>()), version: "2" }));
+                    expect((await import("./use")).seen()).toEqual(["3.3", 2, 1, "2"]);
+                });""",
+        }), [("a.test.ts", "", "mocked")])
+
+    def test_nested_calls_share_a_large_generated_program(self):
+        self.check(vitest("export default { test: { globals: true } };", {"a.test.ts": """test("ok", () => {
+            const step = new Function("again", "n", "const pad = [" + "1+1,".repeat(30000) + "]; return n ? again(n - 1) + 1 : pad.length;");
+            const again = (n: number): number => step(again, n);
+            expect(again(40)).toBe(30040);
+        });"""}), [("a.test.ts", "", "ok")])
+
+    def test_each_query_is_a_module_of_its_own(self):
+        self.check(vitest("export default { test: { globals: true } };", {
+            "count.ts": "globalThis.runs = (globalThis.runs ?? 0) + 1; export const run: number = globalThis.runs;",
+            "a.test.ts": """test("queries", async () => {
+                const load = async (query: string) => (await import(`./count.ts?${query}`)).run;
+                expect([await load("a"), await load("b"), await load("a")]).toEqual([1, 2, 1]);
+            });""",
+        }), [("a.test.ts", "", "queries")])
+
+    def test_inline_snapshots_and_colors(self):
+        self.check(vitest("export default { test: { globals: true, env: { FORCE_COLOR: '1' } } };", {"a.test.ts": """
+            import { styleText } from "node:util";
+            test("ok", () => {
+                expect("\\n---\\n  done\\n---").toMatchInlineSnapshot(`
+
+                          "
+                          ---
+                            done
+                          ---"
+                `);
+                expect(() => expect("\\n---").toMatchInlineSnapshot(`
+
+                    "
+                      ---"
+                `)).toThrow();
+                expect(styleText("bold", "x")).toBe("\\x1b[1mx\\x1b[22m");
+            });"""}), [("a.test.ts", "", "ok")])
+
+    def test_socket_subclasses_and_the_http_parser_constants(self):
+        self.check(vitest("export default { test: { globals: true } };", {"a.test.ts": """
+            import net from "node:net"; import { methods, HTTPParser } from "_http_common";
+            test("ok", () => {
+                class Mine extends net.Socket { own = 1; connect() { return this; } }
+                const socket = new Mine();
+                expect([socket.own, socket.connect() === socket, socket instanceof net.Socket, typeof socket.on]).toEqual([1, true, true, "function"]);
+                expect([methods.includes("GET"), HTTPParser.REQUEST, HTTPParser.RESPONSE]).toEqual([true, 1, 2]);
+            });"""}), [("a.test.ts", "", "ok")])
+
 
 if __name__ == "__main__":
     unittest.main()

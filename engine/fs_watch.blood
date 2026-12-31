@@ -1,0 +1,99 @@
+namespace bloodjs
+
+// fs.watch() compares names, inodes, sizes and times of the watched files.
+// shortcut: it looks every 50 ms and merges what happened in between. Use
+// kqueue and inotify once a file watches trees too large for that.
+const FS_WATCH_JS: str = r#"
+const known = scan => {
+  const parts = scan.split('\0'), files = new Map();
+  for (let i = 0; i + 1 < parts.length; i += 2) files.set(parts[i], parts[i + 1]);
+  return files;
+};
+class FSWatcher extends EventEmitter {
+  #timer; #scan; #files; #closed = false;
+  constructor(file, options) {
+    super();
+    const { persistent = true, recursive = false, encoding, signal } = options, look = () => host(file, !!recursive);
+    this.#scan = look();
+    this.#files = known(this.#scan);
+    const named = name => encoding === 'buffer' ? Buffer.from(name) : name;
+    this.#timer = setInterval(() => {
+      const scan = look();
+      if (scan === this.#scan) return;
+      const before = this.#files, files = this.#files = known(scan);
+      this.#scan = scan;
+      const events = [];
+      for (const [name, state] of before) {
+        const now = files.get(name);
+        if (now !== state) events.push([now?.split(' ')[0] === state.split(' ')[0] ? 'change' : 'rename', name]);
+      }
+      for (const name of files.keys()) if (!before.has(name)) events.push(['rename', name]);
+      for (const [type, name] of events) if (!this.#closed) this.emit('change', type, named(name));
+    }, 50);
+    if (!persistent) this.unref();
+    if (signal?.aborted) nextTick(() => this.close());
+    else signal?.addEventListener('abort', () => this.close(), { once: true });
+  }
+  close() {
+    if (this.#closed) return;
+    this.#closed = true;
+    clearInterval(this.#timer);
+    nextTick(() => this.emit('close'));
+  }
+  // Standalone scripts have plain numbers as timers and wait for all of them.
+  ref() { this.#timer.ref?.(); return this; }
+  unref() { this.#timer.unref?.(); return this; }
+}
+return (file, options, listener) => {
+  if (typeof options === 'function') { listener = options; options = {}; }
+  const watcher = new FSWatcher(file, typeof options === 'string' ? { encoding: options } : options ?? {});
+  if (listener) watcher.on('change', listener);
+  return watcher;
+};
+"#
+
+priv fn watched_state(stat: std.sys.Stat) -> str {
+    // The time of a directory only tells about files inside it.
+    if stat.kind == .Dir { return "${stat.inode}" }
+    "${stat.inode} ${stat.len} ${stat.modified.ns} ${stat.changed.ns}"
+}
+
+// The names and states below a path, or of the file itself.
+fn Machine.watch_scan(mut vm: Machine, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    let path = args[0].text
+    let out = ""
+    let top = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return string(out) }
+    if top.kind != .Dir { return string("${std.path.file_name(path) ?? path}\0${watched_state(top)}\0") }
+    let stack: Vec<str> = [""]
+    while !stack.is_empty() {
+        let dir = stack.pop() ?? break
+        // A directory can vanish between two looks.
+        let entries = try { std.sys.Fs.list("$path/$dir")? } catch { std.sys.IoError { .. } => continue }
+        vm.spend_steps(1 + entries.len() * 8, line)?
+        for entry in entries {
+            let name = if dir.is_empty() { entry.name.clone() } else { "$dir/${entry.name}" }
+            let stat = try { std.sys.Fs.lstat("$path/$name")? } catch { std.sys.IoError { .. } => continue }
+            if stat.kind == .Dir && args[1].truth() { stack.push(name.clone()) }
+            out.push("$name\0${watched_state(stat)}\0")
+        }
+        if out.len() > 16777216 { fail Issue { line, message: "Watched directory limit exceeded" } }
+    }
+    vm.charge(out.len(), line)?
+    string(out)
+}
+
+fn Machine.fs_watch(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let path = vm.fs_path(offline_arg(args, 0), line)?
+    let _ = vm.in_temp(path, line)?
+    let _ = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { kind, .. } => fail vm.fs_error("watch", offline_arg(args, 0).text, line, fs_code(kind))?,
+    }
+    let create = if vm.offline.modules.get_cloned("node.fs.watch") is .Some(found) { found } else {
+        let factory = vm.engine_script(p, "node:internal/fs/watchers", "host, EventEmitter, Buffer, setInterval, clearInterval, nextTick", FS_WATCH_JS, line)?
+        let made = vm.call(p, factory, [builtin("node.watch.host"), vm.events_module(line)?, builtin("Buffer"), builtin("bun.setInterval"), builtin("bun.clearInterval"), builtin("bun.nextTick")], line)?
+        vm.offline.modules.insert("node.fs.watch", made.clone())
+        vm.escaped = true
+        made
+    }
+    vm.call(p, create, [string(path), offline_arg(args, 1), offline_arg(args, 2)], line)?
+}

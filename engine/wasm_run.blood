@@ -1,0 +1,947 @@
+namespace bloodjs
+
+// The interpreter for the register code of wasm.blood. wasm_loop only touches
+// registers, globals and memory. Everything that concerns the VM, another
+// instance or a limit leaves it, and the driver goes on afterwards.
+
+@derive(Copy)
+struct WasmFunc {
+    type_id: u64, instance: u64 = 0, body: WasmBody = WasmBody {}, params: u64, results: u64,
+    // The number of the JavaScript function that implements an import.
+    host: Option<u64> = .None,
+    // Its place in the module, which is also its name.
+    index: u64 = 0,
+}
+struct WasmTable { kind: WasmTableType, items: Vec<u64> }
+@derive(Copy)
+struct WasmMemory { store: u64, limits: WasmLimits }
+@derive(Copy)
+struct WasmGlobal { kind: WasmGlobalType }
+
+// links holds the store numbers of functions, globals and tables in turn.
+struct WasmInstance {
+    module: u64, funcs: u64, globals: u64, tables: u64, memory: Option<u64> = .None,
+    dropped_elements: Vec<bool> = [], dropped_data: Vec<bool> = [], elements: Vec<Vec<u64>> = [],
+}
+
+@derive(Copy)
+struct WasmFrame { func: u64, at: u64, base: u64, switched: bool }
+
+// Everything that WebAssembly code can reach.
+// shortcut: instances live as long as the VM, free them when a test runs out of memory
+struct Wasm {
+    code: Vec<WasmStep> = [], types: Vec<WasmType> = [], type_ids: Map<str, u64> = Map.new(),
+    modules: Vec<WasmModule> = [], instances: Vec<WasmInstance> = [], links: Vec<u64> = [],
+    funcs: Vec<WasmFunc> = [], tables: Vec<WasmTable> = [], memories: Vec<WasmMemory> = [],
+    globals: Vec<u64> = [], global_kinds: Vec<WasmGlobalType> = [],
+    regs: Vec<u64> = [], frames: Vec<WasmFrame> = [],
+    // Collect unused references once there are this many.
+    sweep_at: u64 = 4096,
+    ready: bool = false,
+    // Calls whose arguments may already hold references.
+    active: u64 = 0,
+}
+
+@derive(Copy, std.Eq)
+priv enum WasmExit { Return, Host, Trap, Fuel, Deep, Switch, Slow }
+
+@derive(Copy)
+priv struct WasmCursor { at: u64, base: u64, func: u64, instance: u64, fuel: u64, detail: u64 = 0, place: u64 = 0 }
+
+priv const WASM_FRAMES: u64 = 50000
+priv const WASM_REGISTERS: u64 = 1048576
+// Steps of register code for one step of the VM.
+priv const WASM_RATE: u64 = 16
+
+priv const TRAP_UNREACHABLE: u64 = 0
+priv const TRAP_MEMORY: u64 = 1
+priv const TRAP_DIVIDE: u64 = 2
+priv const TRAP_REMAINDER: u64 = 3
+priv const TRAP_UNREPRESENTABLE: u64 = 4
+priv const TRAP_FLOAT: u64 = 5
+priv const TRAP_TABLE: u64 = 6
+priv const TRAP_SIGNATURE: u64 = 7
+priv const TRAP_DATA: u64 = 8
+priv const TRAP_ELEMENT: u64 = 9
+
+priv fn wasm_trap_text(trap: u64) -> str {
+    match trap {
+        0 => "unreachable", 1 => "memory access out of bounds", 2 => "divide by zero", 3 => "remainder by zero",
+        4 => "divide result unrepresentable", 5 => "float unrepresentable in integer range", 6 => "table index is out of bounds",
+        7 => "null function or function signature mismatch", 8 => "data segment out of bounds", _ => "element segment out of bounds",
+    }
+}
+
+@inline(always)
+priv fn signed32(x: u64) -> i64 { x.to_u32().to_i32().to_i64() }
+@inline(always)
+priv fn low32(x: i64) -> u64 { x.to_u64() & 0xffffffff }
+@inline(always)
+priv fn single(x: u64) -> f32 { std.f32.from_bits(x.to_u32()) }
+@inline(always)
+priv fn double(x: u64) -> f64 { std.f64.from_bits(x) }
+@inline(always)
+priv fn wasm_bit(x: bool) -> u64 { if x { 1 } else { 0 } }
+
+// The comparisons of the binary format, 0x46 to 0x4f and 0x51 to 0x5a.
+@inline(always)
+priv fn wasm_compare(op: u16, x: u64, y: u64) -> bool {
+    match op {
+        0x46 | 0x51 => x == y,
+        0x47 | 0x52 => x != y,
+        0x48 => signed32(x) < signed32(y),
+        0x49 | 0x54 => x < y,
+        0x4a => signed32(x) > signed32(y),
+        0x4b | 0x56 => x > y,
+        0x4c => signed32(x) <= signed32(y),
+        0x4d | 0x58 => x <= y,
+        0x4e => signed32(x) >= signed32(y),
+        0x4f | 0x5a => x >= y,
+        0x53 => x.to_i64() < y.to_i64(),
+        0x55 => x.to_i64() > y.to_i64(),
+        0x57 => x.to_i64() <= y.to_i64(),
+        _ => x.to_i64() >= y.to_i64(),
+    }
+}
+
+// A truncation outside the target type traps, or saturates for 0xe0 to 0xe7.
+priv fn wasm_truncate(kind: u64, x: f64, saturate: bool) -> Option<u64> {
+    let whole = x.trunc()
+    let (low, high): (f64, f64) = match kind {
+        0 => (-2147483648.0, 2147483648.0),
+        1 => (0.0, 4294967296.0),
+        2 => (-9223372036854775808.0, 9223372036854775808.0),
+        _ => (0.0, 18446744073709551616.0),
+    }
+    if !(whole >= low && whole < high) {
+        if !saturate { return .None }
+        if whole.is_nan() { return .Some(0) }
+        return .Some(match (kind, whole < low) {
+            (0, true) => 0x80000000u64, (0, false) => 0x7fffffffu64, (1, false) => 0xffffffffu64,
+            (2, true) => 0x8000000000000000u64, (2, false) => 0x7fffffffffffffffu64, (3, false) => std.u64.MAX, _ => 0u64,
+        })
+    }
+    .Some(match kind { 0 => low32(whole.to_i64()), 2 => whole.to_i64().to_u64(), _ => if whole <= 0.0 { 0u64 } else { whole.to_u64() } })
+}
+
+// Enter a function whose parameters start at this register.
+@inline(always)
+priv fn wasm_enter(funcs: [WasmFunc], callee: u64, base: u64, mut regs: [u64], mut frames: Vec<WasmFrame>, mut c: WasmCursor) -> WasmExit {
+    let f = funcs[callee]
+    if f.host.is_some() { c.detail = callee; c.place = base; return WasmExit.Host }
+    if base + f.body.frame > regs.len() || frames.len() >= WASM_FRAMES { return WasmExit.Deep }
+    for i in base + f.params..base + f.body.locals { regs[i] = 0 }
+    let switched = f.instance != c.instance
+    frames.push(WasmFrame { func: c.func, at: c.at, base: c.base, switched })
+    c.at = f.body.entry
+    c.base = base
+    c.func = callee
+    c.fuel = c.fuel.saturating_sub(4 + f.body.locals)
+    if switched { WasmExit.Switch } else { WasmExit.Return }
+}
+
+@overflow(wrap)
+priv fn wasm_loop(code: [WasmStep], funcs: [WasmFunc], links: [u64], tables: Vec<WasmTable>, instance: WasmInstance, floor: u64,
+    mut regs: [u64], mut globals: [u64], mut memory: [u8], mut frames: Vec<WasmFrame>, mut c: WasmCursor) -> WasmExit {
+    while true {
+        let s = code[c.at]
+        c.at += 1
+        let base = c.base
+        let x = regs[base + s.a.to_u64()]
+        let y = if s.b == WASM_IMMEDIATE { s.imm } else { regs[base + s.b.to_u64()] }
+        let value = match s.op {
+            WASM_COPY => x,
+            0x41 => s.imm,
+            0x1b => if regs[base + s.imm] & 0xffffffff != 0 { x } else { y },
+            0x23 => globals[links[instance.globals + s.imm]],
+            0x24 => { globals[links[instance.globals + s.out.to_u64()]] = y; continue },
+            WASM_JUMP | WASM_JUMP_IF | WASM_JUMP_UNLESS => {
+                if s.op == WASM_JUMP || (x != 0) == (s.op == WASM_JUMP_IF) {
+                    let target = s.out.to_u64()
+                    if target < c.at {
+                        let cost = c.at - target
+                        c.at = target
+                        if c.fuel < cost { c.fuel = 0; return WasmExit.Fuel }
+                        c.fuel -= cost
+                    }
+                    c.at = target
+                }
+                continue
+            },
+            0x246 | 0x247 | 0x248 | 0x249 | 0x24a | 0x24b | 0x24c | 0x24d | 0x24e | 0x24f |
+            0x251 | 0x252 | 0x253 | 0x254 | 0x255 | 0x256 | 0x257 | 0x258 | 0x259 | 0x25a |
+            0x346 | 0x347 | 0x348 | 0x349 | 0x34a | 0x34b | 0x34c | 0x34d | 0x34e | 0x34f |
+            0x351 | 0x352 | 0x353 | 0x354 | 0x355 | 0x356 | 0x357 | 0x358 | 0x359 | 0x35a => {
+                if wasm_compare(s.op & 0xff, x, y) == (s.op < WASM_COMPARE_UNLESS) {
+                    let target = s.out.to_u64()
+                    if target < c.at {
+                        let cost = c.at - target
+                        c.at = target
+                        if c.fuel < cost { c.fuel = 0; return WasmExit.Fuel }
+                        c.fuel -= cost
+                    }
+                    c.at = target
+                }
+                continue
+            },
+            WASM_SWITCH => { c.at += std.num.min(x, s.imm); continue },
+            WASM_RETURN | WASM_RETURN_ONE | WASM_RETURN_MANY => {
+                if s.op == WASM_RETURN_ONE { regs[base] = y }
+                else { for i in 0..s.out.to_u64() { regs[base + i] = regs[base + s.a.to_u64() + i] } }
+                let last = frames.len() - 1
+                let frame = frames[last]
+                frames.truncate(last)
+                c.at = frame.at
+                c.base = frame.base
+                c.func = frame.func
+                if last == floor { return WasmExit.Return }
+                if frame.switched { return WasmExit.Switch }
+                continue
+            },
+            0x10 | 0x11 => {
+                let callee = if s.op == 0x10 { links[instance.funcs + s.imm] } else {
+                    let items = tables[links[instance.tables + (s.imm >> 32)]].items.view_of()
+                    if x >= items.len() { c.detail = TRAP_TABLE; return WasmExit.Trap }
+                    if items[x] == WASM_NULL || funcs[items[x]].type_id != s.imm & 0xffffffff { c.detail = TRAP_SIGNATURE; return WasmExit.Trap }
+                    items[x]
+                }
+                let exit = wasm_enter(funcs, callee, base + s.out.to_u64(), mut regs, mut frames, mut c)
+                if exit == WasmExit.Return && c.fuel != 0 { continue }
+                return if exit == WasmExit.Return { WasmExit.Fuel } else { exit }
+            },
+            // Memory. An address has 33 bits with its offset.
+            0x28 | 0x2a => { let at = x + s.imm; if at + 4 > memory.len() { break }; std.bytes.load_u32_le(memory, at).to_u64() },
+            0x29 | 0x2b => { let at = x + s.imm; if at + 8 > memory.len() { break }; std.bytes.load_u64_le(memory, at) },
+            0x2c => { let at = x + s.imm; if at >= memory.len() { break }; low32(memory[at].to_i8().to_i64()) },
+            0x2d | 0x31 => { let at = x + s.imm; if at >= memory.len() { break }; memory[at].to_u64() },
+            0x2e => { let at = x + s.imm; if at + 2 > memory.len() { break }; low32(std.bytes.load_i16_le(memory, at).to_i64()) },
+            0x2f | 0x33 => { let at = x + s.imm; if at + 2 > memory.len() { break }; std.bytes.load_u16_le(memory, at).to_u64() },
+            0x30 => { let at = x + s.imm; if at >= memory.len() { break }; memory[at].to_i8().to_i64().to_u64() },
+            0x32 => { let at = x + s.imm; if at + 2 > memory.len() { break }; std.bytes.load_i16_le(memory, at).to_i64().to_u64() },
+            0x34 => { let at = x + s.imm; if at + 4 > memory.len() { break }; std.bytes.load_i32_le(memory, at).to_i64().to_u64() },
+            0x35 => { let at = x + s.imm; if at + 4 > memory.len() { break }; std.bytes.load_u32_le(memory, at).to_u64() },
+            0x36 | 0x38 | 0x3e => { let at = x + s.out.to_u64(); if at + 4 > memory.len() { break }; std.bytes.store_u32_le_slice(mut memory, at, y.to_u32()); continue },
+            0x37 | 0x39 => { let at = x + s.out.to_u64(); if at + 8 > memory.len() { break }; std.bytes.store_u64_le_slice(mut memory, at, y); continue },
+            0x3a | 0x3c => { let at = x + s.out.to_u64(); if at >= memory.len() { break }; memory[at] = y.to_u8(); continue },
+            0x3b | 0x3d => { let at = x + s.out.to_u64(); if at + 2 > memory.len() { break }; std.bytes.store_u16_le_slice(mut memory, at, y.to_u16()); continue },
+            0x3f => memory.len() / WASM_PAGE,
+            // Integers
+            0x45 | 0x50 => wasm_bit(x == 0),
+            0x46 | 0x47 | 0x48 | 0x49 | 0x4a | 0x4b | 0x4c | 0x4d | 0x4e | 0x4f |
+            0x51 | 0x52 | 0x53 | 0x54 | 0x55 | 0x56 | 0x57 | 0x58 | 0x59 | 0x5a => wasm_bit(wasm_compare(s.op, x, y)),
+            0x67 => std.u64.leading_zeros(x) - 32,
+            0x68 => if x == 0 { 32u64 } else { std.u64.trailing_zeros(x) },
+            0x69 | 0x7b => std.u64.popcount(x),
+            0x6a => (x + y) & 0xffffffff,
+            0x6b => (x - y) & 0xffffffff,
+            0x6c => (x * y) & 0xffffffff,
+            0x6d => {
+                if y == 0 { c.detail = TRAP_DIVIDE; return WasmExit.Trap }
+                if x == 0x80000000 && y == 0xffffffff { c.detail = TRAP_UNREPRESENTABLE; return WasmExit.Trap }
+                low32(signed32(x) / signed32(y))
+            },
+            0x6e | 0x80 => { if y == 0 { c.detail = TRAP_DIVIDE; return WasmExit.Trap }; x / y },
+            0x6f => { if y == 0 { c.detail = TRAP_REMAINDER; return WasmExit.Trap }; low32(signed32(x) % signed32(y)) },
+            0x70 | 0x82 => { if y == 0 { c.detail = TRAP_REMAINDER; return WasmExit.Trap }; x % y },
+            0x71 | 0x83 => x & y,
+            0x72 | 0x84 => x | y,
+            0x73 | 0x85 => x ^ y,
+            0x74 => x << (y & 31) & 0xffffffff,
+            0x75 => low32(signed32(x) >> (y & 31).to_i64()),
+            0x76 => x >> (y & 31),
+            0x77 => std.u32.rotate_left(x.to_u32(), y.to_u32() & 31).to_u64(),
+            0x78 => std.u32.rotate_right(x.to_u32(), y.to_u32() & 31).to_u64(),
+            0x79 => std.u64.leading_zeros(x),
+            0x7a => if x == 0 { 64u64 } else { std.u64.trailing_zeros(x) },
+            0x7c => x + y,
+            0x7d => x - y,
+            0x7e => x * y,
+            0x7f => {
+                if y == 0 { c.detail = TRAP_DIVIDE; return WasmExit.Trap }
+                if x == 0x8000000000000000 && y == std.u64.MAX { c.detail = TRAP_UNREPRESENTABLE; return WasmExit.Trap }
+                (x.to_i64() / y.to_i64()).to_u64()
+            },
+            0x81 => {
+                if y == 0 { c.detail = TRAP_REMAINDER; return WasmExit.Trap }
+                if y == std.u64.MAX { 0u64 } else { (x.to_i64() % y.to_i64()).to_u64() }
+            },
+            0x86 => x << (y & 63),
+            0x87 => (x.to_i64() >> (y & 63).to_i64()).to_u64(),
+            0x88 => x >> (y & 63),
+            0x89 => std.u64.rotate_left(x, y & 63),
+            0x8a => std.u64.rotate_right(x, y & 63),
+            0xa7 => x & 0xffffffff,
+            0xac | 0xc4 => signed32(x).to_u64(),
+            0xad => x,
+            0xc0 => low32(x.to_u8().to_i8().to_i64()),
+            0xc1 => low32(x.to_u16().to_i16().to_i64()),
+            0xc2 => x.to_u8().to_i8().to_i64().to_u64(),
+            0xc3 => x.to_u16().to_i16().to_i64().to_u64(),
+            // Floating point
+            0x5b => wasm_bit(single(x) == single(y)),
+            0x5c => wasm_bit(single(x) != single(y)),
+            0x5d => wasm_bit(single(x) < single(y)),
+            0x5e => wasm_bit(single(x) > single(y)),
+            0x5f => wasm_bit(single(x) <= single(y)),
+            0x60 => wasm_bit(single(x) >= single(y)),
+            0x61 => wasm_bit(double(x) == double(y)),
+            0x62 => wasm_bit(double(x) != double(y)),
+            0x63 => wasm_bit(double(x) < double(y)),
+            0x64 => wasm_bit(double(x) > double(y)),
+            0x65 => wasm_bit(double(x) <= double(y)),
+            0x66 => wasm_bit(double(x) >= double(y)),
+            0x8b => x & 0x7fffffff,
+            0x8c => x ^ 0x80000000,
+            0x8d => single(x).ceil().to_bits().to_u64(),
+            0x8e => single(x).floor().to_bits().to_u64(),
+            0x8f => single(x).trunc().to_bits().to_u64(),
+            0x90 => single(x).round_ties_even().to_bits().to_u64(),
+            0x91 => single(x).sqrt().to_bits().to_u64(),
+            0x92 => (single(x) + single(y)).to_bits().to_u64(),
+            0x93 => (single(x) - single(y)).to_bits().to_u64(),
+            0x94 => (single(x) * single(y)).to_bits().to_u64(),
+            0x95 => (single(x) / single(y)).to_bits().to_u64(),
+            0x96 => std.f32.minimum(single(x), single(y)).to_bits().to_u64(),
+            0x97 => std.f32.maximum(single(x), single(y)).to_bits().to_u64(),
+            0x98 => (x & 0x7fffffff) | (y & 0x80000000),
+            0x99 => x & 0x7fffffffffffffff,
+            0x9a => x ^ 0x8000000000000000,
+            0x9b => double(x).ceil().to_bits(),
+            0x9c => double(x).floor().to_bits(),
+            0x9d => double(x).trunc().to_bits(),
+            0x9e => double(x).round_ties_even().to_bits(),
+            0x9f => double(x).sqrt().to_bits(),
+            0xa0 => (double(x) + double(y)).to_bits(),
+            0xa1 => (double(x) - double(y)).to_bits(),
+            0xa2 => (double(x) * double(y)).to_bits(),
+            0xa3 => (double(x) / double(y)).to_bits(),
+            0xa4 => std.f64.minimum(double(x), double(y)).to_bits(),
+            0xa5 => std.f64.maximum(double(x), double(y)).to_bits(),
+            0xa6 => (x & 0x7fffffffffffffff) | (y & 0x8000000000000000),
+            0xa8 | 0xa9 | 0xae | 0xaf | 0xaa | 0xab | 0xb0 | 0xb1 | 0xe0 | 0xe1 | 0xe2 | 0xe3 | 0xe4 | 0xe5 | 0xe6 | 0xe7 => {
+                let number = if s.op is 0xa8 | 0xa9 | 0xae | 0xaf | 0xe0 | 0xe1 | 0xe4 | 0xe5 { single(x).to_f64() } else { double(x) }
+                let kind = match s.op {
+                    0xa8 | 0xaa | 0xe0 | 0xe2 => 0u64,
+                    0xa9 | 0xab | 0xe1 | 0xe3 => 1u64,
+                    0xae | 0xb0 | 0xe4 | 0xe6 => 2u64,
+                    _ => 3u64,
+                }
+                let .Some(whole) = wasm_truncate(kind, number, s.op >= 0xe0) else { c.detail = TRAP_FLOAT; return WasmExit.Trap }
+                whole
+            },
+            0xb2 => signed32(x).to_f32().to_bits().to_u64(),
+            0xb3 | 0xb5 => x.to_f32().to_bits().to_u64(),
+            0xb4 => x.to_i64().to_f32().to_bits().to_u64(),
+            0xb6 => double(x).to_f32().to_bits().to_u64(),
+            0xb7 => signed32(x).to_f64().to_bits(),
+            0xb8 | 0xba => x.to_f64().to_bits(),
+            0xb9 => x.to_i64().to_f64().to_bits(),
+            0xbb => single(x).to_f64().to_bits(),
+            WASM_IS_NULL => wasm_bit(x == WASM_NULL),
+            WASM_FUNC => links[instance.funcs + s.imm],
+            0 => { c.detail = TRAP_UNREACHABLE; return WasmExit.Trap },
+            _ => { c.at -= 1; return WasmExit.Slow },
+        }
+        regs[base + s.out.to_u64()] = value
+    }
+    c.detail = TRAP_MEMORY
+    WasmExit.Trap
+}
+
+// The state behind calls between JavaScript and WebAssembly is one
+// array in vm.offline.modules: the operations of WASM_JS, all references that
+// WebAssembly holds, the functions of imports and the buffers of memories.
+@derive(Copy)
+priv struct WasmRoots { ops: u64, references: u64, functions: u64, buffers: u64 }
+
+priv fn Machine.wasm_roots(vm: Machine) -> WasmRoots {
+    let .Some(state) = vm.offline.modules.get_view("node.wasm") else { return WasmRoots { ops: 0, references: 0, functions: 0, buffers: 0 } }
+    let items = vm.heap[state.index].items
+    WasmRoots { ops: items[0].index, references: items[1].index, functions: items[2].index, buffers: items[3].index }
+}
+
+// Define the global once a program mentions it.
+fn Machine.wasm_global(mut vm: Machine, p: Program, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.wasm.ready || vm.realm != 0 { return }
+    vm.wasm.ready = true
+    let factory = vm.engine_script(p, "node:wasm", "host", WASM_JS, line)?
+    let ops = vm.call(p, factory, [builtin("node.wasm.host")], line)?
+    let items: Vec<Value> = [ops.clone()]
+    for _ in 0..3 { items.push(vm.record(Kind.Array, Record {}, line)?) }
+    let state = vm.record(Kind.Array, Record { items }, line)?
+    vm.offline.modules.insert("node.wasm", state)
+    vm.define(0, "WebAssembly", Slot { value: vm.member(ops, "WebAssembly", line)?, writable: true })?
+}
+
+// Throw one of the errors of WASM_JS.
+priv fn Machine.wasm_fail(mut vm: Machine, p: Program, name: str, message: str, line: u64) -> Issue needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let target = vm.member(Value { kind: Kind.Object, index: vm.wasm_roots().ops }, "fail", line)?
+    let error = vm.call(p, target, [string(name), string(message)], line)?
+    Issue { line, message: "$name: $message", thrown: true, value: .Some(error) }
+}
+
+// Values
+
+// References are numbers of an array that the collector sees.
+priv fn Machine.wasm_reference(mut vm: Machine, value: Value, line: u64) -> u64 fails { Issue } {
+    if value.kind == Kind.Null { return WASM_NULL }
+    let roots = vm.wasm_roots()
+    let count = vm.heap[roots.references].items.len()
+    if count > 0 && vm.heap[roots.references].items[count - 1].same(value, true) { return count - 1 }
+    vm.charge(64, line)?
+    vm.heap[roots.references].items.push(value.clone())
+    count
+}
+
+// Forget references that no table and no global holds. Only without a frame,
+// since registers hold them too.
+priv fn Machine.wasm_sweep(mut vm: Machine, line: u64) fails { Issue } {
+    let references = vm.wasm_roots().references
+    let count = vm.heap[references].items.len()
+    if count < vm.wasm.sweep_at { return }
+    let places = Vec.filled<u64>(count, WASM_NULL)
+    let kept: Vec<Value> = []
+    let work = count
+    for table in mut vm.wasm.tables {
+        if table.kind.kind != WASM_EXTERNREF { continue }
+        work += table.items.len()
+        for i in 0..table.items.len() {
+            let id = table.items[i]
+            if id == WASM_NULL { continue }
+            if places[id] == WASM_NULL { places[id] = kept.len(); kept.push(vm.heap[references].items[id].clone()) }
+            table.items[i] = places[id]
+        }
+    }
+    for i in 0..vm.wasm.globals.len() {
+        let id = vm.wasm.globals[i]
+        if vm.wasm.global_kinds[i].kind != WASM_EXTERNREF || id == WASM_NULL { continue }
+        if places[id] == WASM_NULL { places[id] = kept.len(); kept.push(vm.heap[references].items[id].clone()) }
+        vm.wasm.globals[i] = places[id]
+    }
+    vm.wasm.sweep_at = std.num.max(4096, 2 * kept.len())
+    vm.heap[references].items = kept
+    vm.spend_steps(work / WASM_RATE, line)?
+}
+
+priv fn Machine.wasm_input(mut vm: Machine, p: Program, kind: u8, value: Value, line: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    match kind {
+        0x7f => vm.element_bits(p, Kind.Int32, value, line)? & 0xffffffff,
+        0x7e => vm.element_bits(p, Kind.BigInt64, value, line)?,
+        0x7d => vm.element_bits(p, Kind.Float32, value, line)?,
+        0x7c => vm.element_bits(p, Kind.Float64, value, line)?,
+        0x70 => {
+            if value.kind == Kind.Null { return WASM_NULL }
+            let target = vm.member(Value { kind: Kind.Object, index: vm.wasm_roots().ops }, "number", line)?
+            let id = vm.call(p, target, [value.clone()], line)?
+            if id.kind != Kind.Number { fail vm.node_error(line, "", "function-typed object must be null (if nullable) or a Wasm function object")? }
+            id.number.to_u64()
+        },
+        _ => vm.wasm_reference(value, line)?,
+    }
+}
+
+priv fn Machine.wasm_output(mut vm: Machine, p: Program, kind: u8, bits: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    match kind {
+        0x7f => element_value(Kind.Int32, bits),
+        0x7e => element_value(Kind.BigInt64, bits),
+        0x7d => element_value(Kind.Float32, bits),
+        0x7c => element_value(Kind.Float64, bits),
+        _ if bits == WASM_NULL => Value { kind: Kind.Null },
+        0x70 => {
+            let target = vm.member(Value { kind: Kind.Object, index: vm.wasm_roots().ops }, "wrap", line)?
+            let f = vm.wasm.funcs[bits]
+            vm.call(p, target, [number(bits.to_f64()), number(f.params.to_f64()), number(f.index.to_f64())], line)?
+        },
+        _ => vm.heap[vm.wasm_roots().references].items[bits].clone(),
+    }
+}
+
+// Calls
+
+priv fn Machine.wasm_invoke(mut vm: Machine, p: Program, func: u64, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.wasm.active == 0 { vm.wasm_sweep(line)? }
+    vm.wasm.active += 1
+    defer { vm.wasm.active -= 1 }
+    let kind = vm.wasm.types[vm.wasm.funcs[func].type_id].clone()
+    let bits: Vec<u64> = []
+    for i in 0..kind.params.len() { bits.push(vm.wasm_input(p, kind.params[i], offline_arg(args, i), line)?) }
+    let results = vm.wasm_run(p, func, bits, line)?
+    if results.is_empty() { return Value {} }
+    if results.len() == 1 { return vm.wasm_output(p, kind.results[0], results[0], line)? }
+    let list = vm.record(Kind.Array, Record {}, line)?
+    vm.charge(64 * results.len(), line)?
+    for i in 0..results.len() {
+        let item = vm.wasm_output(p, kind.results[i], results[i], line)?
+        vm.heap[list.index].items.push(item)
+    }
+    list
+}
+
+// Call an imported JavaScript function with these registers.
+priv fn Machine.wasm_import(mut vm: Machine, p: Program, func: u64, bits: Vec<u64>, line: u64) -> Vec<u64> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let f = vm.wasm.funcs[func]
+    let kind = vm.wasm.types[f.type_id].clone()
+    let args: Vec<Value> = []
+    for i in 0..bits.len() { args.push(vm.wasm_output(p, kind.params[i], bits[i], line)?) }
+    let target = vm.heap[vm.wasm_roots().functions].items[f.host ?? 0].clone()
+    let result = vm.call(p, target, args, line)?
+    if kind.results.is_empty() { return [] }
+    if kind.results.len() == 1 { return [vm.wasm_input(p, kind.results[0], result, line)?] }
+    let spread = vm.member(Value { kind: Kind.Object, index: vm.wasm_roots().ops }, "spread", line)?
+    let list = vm.call(p, spread, [result, number(kind.results.len().to_f64())], line)?
+    let out: Vec<u64> = []
+    for i in 0..kind.results.len() { let item = vm.heap[list.index].items[i].clone(); out.push(vm.wasm_input(p, kind.results[i], item, line)?) }
+    out
+}
+
+priv fn Machine.wasm_run(mut vm: Machine, p: Program, func: u64, bits: Vec<u64>, line: u64) -> Vec<u64> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.wasm.funcs[func].host.is_some() { return vm.wasm_import(p, func, bits, line)? }
+    if vm.depth >= vm.depth_limit(128) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
+    vm.depth += 1
+    defer { vm.depth -= 1 }
+    vm.escaped = true
+    let floor = vm.wasm.frames.len()
+    // A nested call starts behind the registers of the interrupted function.
+    let base = if floor == 0 { 0u64 } else { let top = vm.wasm.frames[floor - 1]; top.base + vm.wasm.funcs[top.func].body.frame }
+    defer vm.wasm.frames.truncate(floor)
+    while base + bits.len() + 1 > vm.wasm.regs.len() { vm.wasm_grow(line)? }
+    for i in 0..bits.len() { vm.wasm.regs[base + i] = bits[i] }
+    let c = WasmCursor { at: 0, base, func, instance: vm.wasm.funcs[func].instance, fuel: 0 }
+    while true {
+        let regs = std.mem.take(mut vm.wasm.regs)
+        let frames = std.mem.take(mut vm.wasm.frames)
+        let entered = wasm_enter(vm.wasm.funcs.view_of(), func, base, mut regs.slice_mut(0, regs.len()), mut frames, mut c)
+        vm.wasm.regs = move regs
+        vm.wasm.frames = move frames
+        if entered != WasmExit.Deep { break }
+        vm.wasm_grow(line)?
+    }
+    // Everything that the loop holds is in the registers or the roots.
+    let span = vm.gc_span()
+    while true {
+        let slice = std.num.min(vm.steps, 65536) * WASM_RATE
+        c.fuel = slice
+        c.instance = vm.wasm.funcs[c.func].instance
+        let store = if vm.wasm.instances[c.instance].memory is .Some(id) { vm.wasm.memories[id].store } else { std.u64.MAX }
+        let memory: Vec<u8> = if store == std.u64.MAX { [] } else { std.mem.take(mut vm.buffers[store]) }
+        // The loop borrows its own copies of what it changes.
+        let regs = std.mem.take(mut vm.wasm.regs)
+        let frames = std.mem.take(mut vm.wasm.frames)
+        let globals = std.mem.take(mut vm.wasm.globals)
+        let exit = wasm_loop(vm.wasm.code.view_of(), vm.wasm.funcs.view_of(), vm.wasm.links.view_of(), vm.wasm.tables, vm.wasm.instances[c.instance], floor,
+            mut regs.slice_mut(0, regs.len()), mut globals.slice_mut(0, globals.len()), mut memory.slice_mut(0, memory.len()), mut frames, mut c)
+        vm.wasm.regs = move regs
+        vm.wasm.frames = move frames
+        vm.wasm.globals = move globals
+        if store != std.u64.MAX { vm.buffers[store] = move memory }
+        vm.spend_steps(1 + (slice - c.fuel) / WASM_RATE, line)?
+        match exit {
+            .Return => break,
+            .Trap => fail vm.wasm_fail(p, "RuntimeError", wasm_trap_text(c.detail), line)?,
+            .Fuel | .Switch => {},
+            .Deep => { c.at -= 1; vm.wasm_grow(line)? },
+            .Slow => { vm.wasm_slow(p, c, line)?; c.at += 1 },
+            .Host => {
+                let f = vm.wasm.funcs[c.detail]
+                let input: Vec<u64> = []
+                for i in 0..f.params { input.push(vm.wasm.regs[c.place + i]) }
+                // The running function has no frame of its own while it waits.
+                vm.wasm.frames.push(WasmFrame { func: c.func, at: c.at, base: c.base, switched: false })
+                vm.gc_poll(mut span, std.u64.MAX)
+                let output = vm.wasm_import(p, c.detail, input, line)?
+                vm.wasm.frames.truncate(vm.wasm.frames.len() - 1)
+                for i in 0..output.len() { vm.wasm.regs[c.place + i] = output[i] }
+            },
+        }
+    }
+    let results: Vec<u64> = []
+    for i in 0..vm.wasm.funcs[func].results { results.push(vm.wasm.regs[base + i]) }
+    results
+}
+
+// More registers, up to the depth at which Node gives up too.
+priv fn Machine.wasm_grow(mut vm: Machine, line: u64) fails { Issue } {
+    let size = vm.wasm.regs.len()
+    if size >= WASM_REGISTERS || vm.wasm.frames.len() >= WASM_FRAMES { fail vm.node_error(line, "", "Maximum call stack size exceeded", "RangeError")? }
+    let next = std.num.max(2048, size * 2)
+    vm.charge(8 * (next - size), line)?
+    for _ in size..next { vm.wasm.regs.push(0) }
+}
+
+// Operations on tables and whole memory ranges.
+priv fn Machine.wasm_slow(mut vm: Machine, p: Program, c: WasmCursor, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let step = vm.wasm.code[c.at]
+    let place = c.base + step.out.to_u64()
+    let first = step.imm & 0xffffffff
+    let second = step.imm >> 32
+    let op = step.op - WASM_SLOW
+    let r: Vec<u64> = []
+    for i in 0..3 { r.push(if place + i < vm.wasm.regs.len() { vm.wasm.regs[place + i] } else { 0 }) }
+    let instance = c.instance
+    let tables = vm.wasm.instances[instance].tables
+    if op == 0x40 {
+        let id = vm.wasm.instances[instance].memory ?? 0
+        vm.wasm.regs[place] = vm.wasm_grow_memory(id, r[0], line)? & 0xffffffff
+        return
+    }
+    if op is 8 | 10 | 11 {
+        let store = vm.wasm.memories[vm.wasm.instances[instance].memory ?? 0].store
+        let size = vm.buffers[store].len()
+        vm.spend_steps(r[2] / 256, line)?
+        if r[0] + r[2] > size || (op == 10 && r[1] + r[2] > size) { fail vm.wasm_fail(p, "RuntimeError", wasm_trap_text(TRAP_MEMORY), line)? }
+        if op == 11 { for i in r[0]..r[0] + r[2] { vm.buffers[store][i] = r[1].to_u8() }; return }
+        if op == 10 {
+            if r[0] <= r[1] { for i in 0..r[2] { vm.buffers[store][r[0] + i] = vm.buffers[store][r[1] + i] } }
+            else { let i = r[2]; while i > 0 { i -= 1; vm.buffers[store][r[0] + i] = vm.buffers[store][r[1] + i] } }
+            return
+        }
+        vm.wasm_copy_data(p, instance, first, r[0], r[1], r[2], line)?
+        return
+    }
+    if op == 9 { vm.wasm.instances[instance].dropped_data[first] = true; return }
+    if op == 13 { vm.wasm.instances[instance].elements[first] = []; return }
+    let table = vm.wasm.links[tables + (if op == 12 { second } else { first })]
+    let size = vm.wasm.tables[table].items.len()
+    match op {
+        0x25 | 0x26 => {
+            if r[0] >= size { fail vm.wasm_fail(p, "RuntimeError", wasm_trap_text(TRAP_TABLE), line)? }
+            if op == 0x25 { vm.wasm.regs[place] = vm.wasm.tables[table].items[r[0]] } else { vm.wasm.tables[table].items[r[0]] = r[1] }
+        },
+        12 => vm.wasm_copy_elements(p, instance, first, table, r[0], r[1], r[2], line)?,
+        14 => {
+            let from = vm.wasm.links[tables + second]
+            if r[0] + r[2] > size || r[1] + r[2] > vm.wasm.tables[from].items.len() { fail vm.wasm_fail(p, "RuntimeError", wasm_trap_text(TRAP_TABLE), line)? }
+            vm.spend_steps(r[2] / WASM_RATE, line)?
+            let items = vm.wasm.tables[from].items.slice(r[1], r[1] + r[2])
+            for i in 0..items.len() { vm.wasm.tables[table].items[r[0] + i] = items[i] }
+        },
+        15 => vm.wasm.regs[place] = vm.wasm_grow_table(table, r[1], r[0], line)? & 0xffffffff,
+        16 => vm.wasm.regs[place] = size,
+        17 => {
+            if r[0] + r[2] > size { fail vm.wasm_fail(p, "RuntimeError", wasm_trap_text(TRAP_TABLE), line)? }
+            vm.spend_steps(r[2] / WASM_RATE, line)?
+            for i in r[0]..r[0] + r[2] { vm.wasm.tables[table].items[i] = r[1] }
+        },
+        _ => fail Issue { line, message: "Unknown WebAssembly operation" },
+    }
+}
+
+// Memory and tables
+
+// The old size in pages, or -1. The previous ArrayBuffer becomes detached.
+priv fn Machine.wasm_grow_memory(mut vm: Machine, id: u64, pages: u64, line: u64) -> u64 fails { Issue } {
+    let memory = vm.wasm.memories[id]
+    let old = vm.buffers[memory.store].len() / WASM_PAGE
+    if pages > WASM_PAGES || old + pages > (if memory.limits.bounded { memory.limits.max } else { WASM_PAGES }) { return std.u64.MAX }
+    let size = (old + pages) * WASM_PAGE
+    vm.charge(pages * WASM_PAGE + 64, line)?
+    vm.spend_steps(pages * 64, line)?
+    let bytes = std.mem.take(mut vm.buffers[memory.store])
+    vm.buffer_states[memory.store] = 0
+    vm.resize_store(memory.store, 0, line, true)?
+    bytes.resize_u8(size, 0)
+    vm.wasm.memories[id].store = vm.wasm_store(move bytes, line)?
+    let buffers = vm.wasm_roots().buffers
+    vm.heap[buffers].items[id] = Value { kind: Kind.Buffer, index: vm.wasm.memories[id].store }
+    old
+}
+
+// Bytes that scripts see as an ArrayBuffer which only grow() may detach.
+priv fn Machine.wasm_store(mut vm: Machine, move bytes: Vec<u8>, line: u64) -> u64 fails { Issue } {
+    let store = vm.buffers.len()
+    vm.buffers.push(bytes)
+    vm.finish_buffer(store, false, line)?
+    vm.buffer_states[store] = 3
+    store
+}
+
+priv fn Machine.wasm_new_memory(mut vm: Machine, limits: WasmLimits, line: u64) -> u64 fails { Issue } {
+    vm.charge(limits.min * WASM_PAGE + 128, line)?
+    vm.spend_steps(limits.min * 64, line)?
+    let store = vm.wasm_store(Vec.filled<u8>(limits.min * WASM_PAGE, 0), line)?
+    vm.wasm.memories.push(WasmMemory { store, limits })
+    let buffers = vm.wasm_roots().buffers
+    vm.heap[buffers].items.push(Value { kind: Kind.Buffer, index: store })
+    vm.wasm.memories.len() - 1
+}
+
+priv fn Machine.wasm_new_table(mut vm: Machine, kind: WasmTableType, value: u64, line: u64) -> u64 fails { Issue } {
+    vm.charge(64 + kind.limits.min * 8, line)?
+    vm.wasm.tables.push(WasmTable { kind, items: Vec.filled<u64>(kind.limits.min, value) })
+    vm.wasm.tables.len() - 1
+}
+
+priv fn Machine.wasm_grow_table(mut vm: Machine, id: u64, count: u64, value: u64, line: u64) -> u64 fails { Issue } {
+    let old = vm.wasm.tables[id].items.len()
+    let limits = vm.wasm.tables[id].kind.limits
+    if old + count > (if limits.bounded { limits.max } else { 10000000 }) { return std.u64.MAX }
+    vm.charge(count * 8, line)?
+    vm.spend_steps(count / WASM_RATE, line)?
+    for _ in 0..count { vm.wasm.tables[id].items.push(value) }
+    old
+}
+
+priv fn Machine.wasm_new_global(mut vm: Machine, kind: WasmGlobalType, value: u64, line: u64) -> u64 fails { Issue } {
+    vm.charge(64, line)?
+    vm.wasm.globals.push(value)
+    vm.wasm.global_kinds.push(kind)
+    vm.wasm.globals.len() - 1
+}
+
+priv fn Machine.wasm_copy_data(mut vm: Machine, p: Program, instance: u64, segment: u64, to: u64, from: u64, count: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let module = vm.wasm.instances[instance].module
+    let data = vm.wasm.modules[module].data[segment]
+    let start = data.start
+    let size = if vm.wasm.instances[instance].dropped_data[segment] { 0 } else { data.size }
+    let store = vm.wasm.memories[vm.wasm.instances[instance].memory ?? 0].store
+    if from + count > size || to + count > vm.buffers[store].len() { fail vm.wasm_fail(p, "RuntimeError", wasm_trap_text(TRAP_MEMORY), line)? }
+    vm.spend_steps(count / 256, line)?
+    for i in 0..count { vm.buffers[store][to + i] = vm.wasm.modules[module].bytes[start + from + i] }
+}
+
+priv fn Machine.wasm_copy_elements(mut vm: Machine, p: Program, instance: u64, segment: u64, table: u64, to: u64, from: u64, count: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if from + count > vm.wasm.instances[instance].elements[segment].len() { fail vm.wasm_fail(p, "RuntimeError", wasm_trap_text(TRAP_ELEMENT), line)? }
+    if to + count > vm.wasm.tables[table].items.len() { fail vm.wasm_fail(p, "RuntimeError", wasm_trap_text(TRAP_TABLE), line)? }
+    vm.spend_steps(count / WASM_RATE, line)?
+    for i in 0..count { vm.wasm.tables[table].items[to + i] = vm.wasm.instances[instance].elements[segment][from + i] }
+}
+
+// Instances
+
+@overflow(wrap)
+priv fn Machine.wasm_evaluate(vm: Machine, steps: Vec<WasmConst>, funcs: u64, globals: u64) -> u64 {
+    let stack: Vec<u64> = []
+    for step in steps {
+        if !(step.op is 0x6a | 0x6b | 0x6c | 0x7c | 0x7d | 0x7e) {
+            stack.push(match step.op { 0x23 => vm.wasm.globals[vm.wasm.links[globals + step.value]], 0xd2 => vm.wasm.links[funcs + step.value], _ => step.value })
+            continue
+        }
+        let last = stack.len() - 1
+        let x = stack[last - 1]
+        let y = stack[last]
+        let value = match step.op { 0x6a | 0x7c => x + y, 0x6b | 0x7d => x - y, _ => x * y }
+        stack.truncate(last - 1)
+        stack.push(if step.op < 0x70 { value & 0xffffffff } else { value })
+    }
+    stack[0]
+}
+
+priv fn wasm_limits_fit(have: WasmLimits, size: u64, want: WasmLimits) -> bool {
+    size >= want.min && (!want.bounded || (have.bounded && have.max <= want.max))
+}
+
+// Link a module with its imports. Each import is its number in the store or,
+// for a function and a plain number, the JavaScript value itself.
+priv fn Machine.wasm_instantiate(mut vm: Machine, p: Program, id: u64, given: Vec<Value>, api: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let lists: Vec<Vec<u64>> = [[], [], [], []]
+    for i in 0..vm.wasm.modules[id].imports.len() {
+        let item = vm.wasm.modules[id].imports[i]
+        let kind = item.kind
+        let index = item.index
+        let label = "$api: Import #$i ${std.json.encode(item.module)} ${std.json.encode(item.name)}: "
+        let value = given[i].clone()
+        let store = if value.kind == Kind.Array { vm.heap[value.index].items[0].number.to_u64() } else { WASM_NULL }
+        match kind {
+            .Func => {
+                let type_id = vm.wasm.modules[id].funcs[index]
+                if store != WASM_NULL {
+                    if vm.wasm.funcs[store].type_id != type_id { fail vm.wasm_fail(p, "LinkError", "${label}imported function does not match the expected type", line)? }
+                    lists[0].push(store)
+                    continue
+                }
+                let functions = vm.wasm_roots().functions
+                let shape = (vm.wasm.types[type_id].params.len(), vm.wasm.types[type_id].results.len())
+                vm.charge(192, line)?
+                vm.heap[functions].items.push(value)
+                vm.wasm.funcs.push(WasmFunc { type_id, params: shape.0, results: shape.1, index, host: .Some(vm.heap[functions].items.len() - 1) })
+                lists[0].push(vm.wasm.funcs.len() - 1)
+            },
+            .Global => {
+                let want = vm.wasm.modules[id].globals[index]
+                if store != WASM_NULL {
+                    let have = vm.wasm.global_kinds[store]
+                    if have.mutable != want.mutable { fail vm.wasm_fail(p, "LinkError", "${label}imported global does not match the expected mutability", line)? }
+                    if have.kind != want.kind { fail vm.wasm_fail(p, "LinkError", "${label}imported global does not match the expected type", line)? }
+                    lists[1].push(store)
+                    continue
+                }
+                let fits = match want.kind { 0x7e => value.kind == Kind.BigInt, 0x7f | 0x7d | 0x7c => value.kind == Kind.Number, _ => true }
+                if want.mutable { fail vm.wasm_fail(p, "LinkError", "${label}imported mutable global must be a WebAssembly.Global object", line)? }
+                if !fits { fail vm.wasm_fail(p, "LinkError", "${label}global import must be a ${if want.kind == 0x7e { "BigInt" } else { "number" }}, valid Wasm reference, or WebAssembly.Global object", line)? }
+                let bits = vm.wasm_input(p, want.kind, value, line)?
+                lists[1].push(vm.wasm_new_global(want, bits, line)?)
+            },
+            .Table => {
+                let want = vm.wasm.modules[id].tables[index]
+                let have = vm.wasm.tables[store].kind
+                if have.kind != want.kind { fail vm.wasm_fail(p, "LinkError", "${label}imported table does not match the expected type", line)? }
+                if !wasm_limits_fit(have.limits, vm.wasm.tables[store].items.len(), want.limits) { fail vm.wasm_fail(p, "LinkError", "${label}table import has a size or maximum that does not fit", line)? }
+                lists[2].push(store)
+            },
+            .Memory => {
+                let want = vm.wasm.modules[id].memories[index]
+                let pages = vm.buffers[vm.wasm.memories[store].store].len() / WASM_PAGE
+                if pages < want.min { fail vm.wasm_fail(p, "LinkError", "${label}memory import has $pages pages which is smaller than the declared initial of ${want.min}", line)? }
+                if !wasm_limits_fit(vm.wasm.memories[store].limits, pages, want) { fail vm.wasm_fail(p, "LinkError", "${label}memory import has no maximum limit or a larger maximum size than the module's declared maximum ${want.max}", line)? }
+                lists[3].push(store)
+            },
+        }
+    }
+    let number_of = vm.wasm.instances.len()
+    let imported = lists[0].len()
+    let count = vm.wasm.modules[id].funcs.len()
+    vm.charge(256 + 200 * count, line)?
+    for i in imported..count {
+        let type_id = vm.wasm.modules[id].funcs[i]
+        let shape = (vm.wasm.types[type_id].params.len(), vm.wasm.types[type_id].results.len())
+        vm.wasm.funcs.push(WasmFunc { type_id, instance: number_of, body: vm.wasm.modules[id].bodies[i - imported], params: shape.0, results: shape.1, index: i })
+        lists[0].push(vm.wasm.funcs.len() - 1)
+    }
+    for i in lists[2].len()..vm.wasm.modules[id].tables.len() {
+        let kind = vm.wasm.modules[id].tables[i]
+        lists[2].push(vm.wasm_new_table(kind, WASM_NULL, line)?)
+    }
+    if lists[3].is_empty() && !vm.wasm.modules[id].memories.is_empty() {
+        let limits = vm.wasm.modules[id].memories[0]
+        lists[3].push(vm.wasm_new_memory(limits, line)?)
+    }
+    let funcs = vm.wasm.links.len()
+    for item in lists[0] { vm.wasm.links.push(item) }
+    let globals = vm.wasm.links.len()
+    for item in lists[1] { vm.wasm.links.push(item) }
+    // An initial value can read the globals before it.
+    for i in 0..vm.wasm.modules[id].values.len() {
+        let steps = vm.wasm.modules[id].values[i].clone()
+        let kind = vm.wasm.modules[id].globals[lists[1].len() + i]
+        let bits = vm.wasm_evaluate(steps, funcs, globals)
+        let global = vm.wasm_new_global(kind, bits, line)?
+        vm.wasm.links.push(global)
+    }
+    let tables = vm.wasm.links.len()
+    for item in lists[2] { vm.wasm.links.push(item) }
+    let instance = WasmInstance { module: id, funcs, globals, tables, memory: if lists[3].is_empty() { .None } else { .Some(lists[3][0]) } }
+    for data in vm.wasm.modules[id].data { instance.dropped_data.push(false); let _ = data }
+    for i in 0..vm.wasm.modules[id].elements.len() {
+        let items: Vec<u64> = []
+        for steps in vm.wasm.modules[id].elements[i].items { items.push(vm.wasm_evaluate(steps, funcs, globals)) }
+        instance.elements.push(items)
+    }
+    vm.wasm.instances.push(instance)
+    for i in 0..vm.wasm.modules[id].elements.len() {
+        let item = vm.wasm.modules[id].elements[i]
+        let mode = item.mode
+        if mode == WasmMode.Passive { continue }
+        if mode == WasmMode.Active {
+            let to = vm.wasm_evaluate(item.offset, funcs, globals)
+            let table = vm.wasm.links[tables + item.table]
+            vm.wasm_copy_elements(p, number_of, i, table, to, 0, item.items.len(), line)?
+        }
+        vm.wasm.instances[number_of].elements[i] = []
+    }
+    for i in 0..vm.wasm.modules[id].data.len() {
+        let item = vm.wasm.modules[id].data[i]
+        if item.mode != WasmMode.Active { continue }
+        let to = vm.wasm_evaluate(item.offset, funcs, globals)
+        let size = item.size
+        let store = vm.wasm.memories[vm.wasm.instances[number_of].memory ?? 0].store
+        if to + size > vm.buffers[store].len() { fail vm.wasm_fail(p, "RuntimeError", "$api: data segment $i is out of bounds (offset $to + size $size > memory_size ${vm.buffers[store].len()} bytes)", line)? }
+        vm.wasm_copy_data(p, number_of, i, to, 0, size, line)?
+        vm.wasm.instances[number_of].dropped_data[i] = true
+    }
+    if vm.wasm.modules[id].start is .Some(start) { let _ = vm.wasm_run(p, vm.wasm.links[funcs + start], [], line)? }
+    number(number_of.to_f64())
+}
+
+// The host object of WASM_JS
+
+priv fn wasm_kind_of(kind: WasmKind) -> str { match kind { .Func => "function", .Table => "table", .Memory => "memory", .Global => "global" } }
+
+priv fn Machine.wasm_list(mut vm: Machine, move items: Vec<Value>, line: u64) -> Value fails { Issue } { vm.record(Kind.Array, Record { items }, line)? }
+
+fn Machine.wasm_host(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let id = if args.len() > 1 && args[1].kind == Kind.Number { std.num.max(args[1].number, 0.0).to_u64() } else { 0u64 }
+    let minus = number(-1.0)
+    match args[0].text {
+        // The number of the module or the reason why it does not compile.
+        "compile" => {
+            let view = vm.views[args[1].index]
+            let bytes = vm.buffers[view.buffer].slice(view.start, view.start + view.size)
+            vm.charge(256 + bytes.len() * 12, line)?
+            vm.spend_steps(bytes.len() / 4, line)?
+            let keep = vm.wasm.code.len()
+            try {
+                let module = wasm_compile(move bytes, mut vm.wasm.code, mut vm.wasm.types, mut vm.wasm.type_ids)?
+                if args[2].truth() { vm.wasm.modules.push(module) } else { vm.wasm.code.truncate(keep) }
+                number(vm.wasm.modules.len().to_f64() - 1.0)
+            } catch { WasmError { message, at } => {
+                vm.wasm.code.truncate(keep)
+                string(if at == std.u64.MAX { message } else { "$message @+$at" })
+            } }
+        },
+        "imports" | "exports" => {
+            let out: Vec<Value> = []
+            let module = vm.wasm.modules[id]
+            if args[0].text == "imports" { for item in module.imports { out.push(string(item.module)); out.push(string(item.name)); out.push(string(wasm_kind_of(item.kind))) } }
+            else { for item in module.exports { out.push(string(item.name)); out.push(string(wasm_kind_of(item.kind))) } }
+            vm.wasm_list(move out, line)?
+        },
+        "custom" => {
+            let out: Vec<Value> = []
+            for i in 0..vm.wasm.modules[id].customs.len() {
+                let item = vm.wasm.modules[id].customs[i]
+                if item.name != args[2].text { continue }
+                let bytes = vm.wasm.modules[id].bytes.slice(item.start, item.start + item.size)
+                vm.charge(32 + bytes.len(), line)?
+                vm.buffers.push(move bytes)
+                out.push(Value { kind: Kind.Buffer, realm: vm.realm, index: vm.buffers.len() - 1 })
+            }
+            vm.wasm_list(move out, line)?
+        },
+        "instantiate" => { let given = vm.heap[args[2].index].items.clone(); vm.wasm_instantiate(p, id, given, args[3].text, line)? },
+        // Name, kind and store number, and for a function its parameters.
+        "members" => {
+            let out: Vec<Value> = []
+            let instance = vm.wasm.instances[id]
+            for item in vm.wasm.modules[instance.module].exports {
+                let store = match item.kind {
+                    .Func => vm.wasm.links[instance.funcs + item.index], .Table => vm.wasm.links[instance.tables + item.index],
+                    .Global => vm.wasm.links[instance.globals + item.index], .Memory => instance.memory ?? 0,
+                }
+                let (size, index) = if item.kind == WasmKind.Func { (vm.wasm.funcs[store].params, vm.wasm.funcs[store].index) } else { (0u64, 0u64) }
+                for value in [string(item.name), string(wasm_kind_of(item.kind)), number(store.to_f64()), number(size.to_f64()), number(index.to_f64())] { out.push(value.clone()) }
+            }
+            vm.wasm_list(move out, line)?
+        },
+        "call" => { let given = vm.heap[args[2].index].items.clone(); vm.wasm_invoke(p, id, given, line)? },
+        "memory" => {
+            let bounded = args[2].kind == Kind.Number
+            number(vm.wasm_new_memory(WasmLimits { min: id, max: if bounded { args[2].number.to_u64() } else { 0 }, bounded }, line)?.to_f64())
+        },
+        "buffer" => vm.heap[vm.wasm_roots().buffers].items[id].clone(),
+        "grow" => { let old = vm.wasm_grow_memory(id, args[2].number.to_u64(), line)?; if old == std.u64.MAX { minus } else { number(old.to_f64()) } },
+        "table" => {
+            let bounded = args[3].kind == Kind.Number
+            let kind = if args[2].text == "externref" { WASM_EXTERNREF } else { WASM_FUNCREF }
+            let value = vm.wasm_input(p, kind, args[4], line)?
+            number(vm.wasm_new_table(WasmTableType { kind, limits: WasmLimits { min: id, max: if bounded { args[3].number.to_u64() } else { 0 }, bounded } }, value, line)?.to_f64())
+        },
+        "size" => number(vm.wasm.tables[id].items.len().to_f64()),
+        "kind" => string(wasm_kind_name(vm.wasm.tables[id].kind.kind)),
+        "read" => { let kind = vm.wasm.tables[id].kind.kind; let bits = vm.wasm.tables[id].items[args[2].number.to_u64()]; vm.wasm_output(p, kind, bits, line)? },
+        "write" => { let bits = vm.wasm_input(p, vm.wasm.tables[id].kind.kind, args[3], line)?; vm.wasm.tables[id].items[args[2].number.to_u64()] = bits; Value {} },
+        "extend" => {
+            let bits = vm.wasm_input(p, vm.wasm.tables[id].kind.kind, args[3], line)?
+            let old = vm.wasm_grow_table(id, args[2].number.to_u64(), bits, line)?
+            if old == std.u64.MAX { minus } else { number(old.to_f64()) }
+        },
+        "global" => {
+            let kind = match args[1].text { "i32" => 0x7fu8, "i64" => 0x7eu8, "f32" => 0x7du8, "f64" => 0x7cu8, "externref" => 0x6fu8, _ => 0x70u8 }
+            let bits = vm.wasm_input(p, kind, args[3], line)?
+            number(vm.wasm_new_global(WasmGlobalType { kind, mutable: args[2].truth() }, bits, line)?.to_f64())
+        },
+        "mutable" => boolean(vm.wasm.global_kinds[id].mutable),
+        "get" => { let bits = vm.wasm.globals[id]; vm.wasm_output(p, vm.wasm.global_kinds[id].kind, bits, line)? },
+        "set" => { let bits = vm.wasm_input(p, vm.wasm.global_kinds[id].kind, args[2], line)?; vm.wasm.globals[id] = bits; Value {} },
+        _ => fail Issue { line, message: "Unknown WebAssembly operation" },
+    }
+}

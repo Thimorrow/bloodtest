@@ -199,9 +199,26 @@ priv fn Machine.glob_advance(mut vm: Machine, rule: GlobPattern, mask: u64, name
     next
 }
 
+priv fn glob_file_kind(value: Value) -> Option<std.sys.FileKind> {
+    if value.number == 1.0 { return .Some(.File) }
+    if value.number == 2.0 { return .Some(.Dir) }
+    if value.number == 3.0 { return .Some(.Symlink) }
+    .None
+}
+
+// What a path is, asked of a replaced process.binding('fs') first.
+priv fn Machine.glob_kind(mut vm: Machine, p: Program, path: str, what: str, line: u64) -> Option<std.sys.FileKind> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.bound_glob(p, "globKind", path, line)? is .Some(kind) { return glob_file_kind(kind) }
+    let stat = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => return .None,
+        std.sys.IoError { .. } => fail Issue { line, message: "Cannot inspect globSync $what '$path'" },
+    }
+    .Some(stat.kind)
+}
+
 // Validate each component below the root with lstat before listing. Symlinks
 // may appear in results but never supply a directory to traverse.
-priv fn Machine.glob_directory(mut vm: Machine, path: str, line: u64) -> bool needs { std.sys.Fs } fails { Issue } {
+priv fn Machine.glob_directory(mut vm: Machine, p: Program, path: str, line: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let parent = if path.starts_with("/") { vm.tmpdir(line)? } else { "." }
     if path == parent { return true }
     let below = path[if parent == "." { 0u64 } else { parent.len() + 1 }..path.len()].clone()
@@ -210,12 +227,9 @@ priv fn Machine.glob_directory(mut vm: Machine, path: str, line: u64) -> bool ne
     for component in components {
         parent = glob_join(parent, component)
         vm.spend_steps(parent.len() + 1, line)?
-        let stat = try { std.sys.Fs.lstat(parent)? } catch {
-            std.sys.IoError { kind: .NotFound | .NotDir, .. } => return false,
-            std.sys.IoError { .. } => fail Issue { line, message: "Cannot inspect globSync directory '$parent'" },
-        }
-        if stat.kind == .Symlink { fail Issue { line, message: "Unsupported globSync symlink traversal" } }
-        if stat.kind != .Dir { return false }
+        let .Some(kind) = vm.glob_kind(p, parent, "directory", line)? else { return false }
+        if kind == .Symlink { fail Issue { line, message: "Unsupported globSync symlink traversal" } }
+        if kind != .Dir { return false }
     }
     true
 }
@@ -230,7 +244,7 @@ priv struct GlobDir {
 
 // Only list a directory if a wildcard needs its children. A literal
 // prefix can be checked directly without inspecting unrelated siblings.
-priv fn Machine.glob_entries(mut vm: Machine, plan: GlobPlan, dir: GlobDir, path: str, line: u64) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Issue } {
+priv fn Machine.glob_entries(mut vm: Machine, p: Program, plan: GlobPlan, dir: GlobDir, path: str, line: u64) -> Vec<std.sys.DirEntry> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let names: Vec<str> = []
     for i in 0..plan.included {
         let rule = plan.patterns[i]
@@ -238,6 +252,15 @@ priv fn Machine.glob_entries(mut vm: Machine, plan: GlobPlan, dir: GlobDir, path
             if (dir.masks[i] & (1u64 << j)) == 0 { continue }
             let name = rule.parts[j]
             if name.contains("*") || name.contains("?") || name.contains("[") {
+                if vm.bound_glob(p, "globEntries", path, line)? is .Some(list) {
+                    let found: Vec<std.sys.DirEntry> = []
+                    let items = vm.heap[list.index].items.clone()
+                    for k in 0..items.len() / 2 {
+                        let .Some(kind) = glob_file_kind(items[2 * k + 1]) else { continue }
+                        found.push(std.sys.DirEntry { name: items[2 * k].text.clone(), kind })
+                    }
+                    return found
+                }
                 return std.sys.Fs.list(path) ?? fail Issue { line, message: "Cannot list globSync directory '$path'" }
             }
             if !names.contains(name) { names.push(name.clone()) }
@@ -248,11 +271,8 @@ priv fn Machine.glob_entries(mut vm: Machine, plan: GlobPlan, dir: GlobDir, path
         let child = glob_join(path, name)
         if child.len() > 4096 { fail Issue { line, message: "Filesystem path limit exceeded" } }
         vm.spend_steps(child.len(), line)?
-        let stat = try { std.sys.Fs.lstat(child)? } catch {
-            std.sys.IoError { kind: .NotFound | .NotDir, .. } => continue,
-            std.sys.IoError { .. } => fail Issue { line, message: "Cannot inspect globSync entry '$child'" },
-        }
-        entries.push(std.sys.DirEntry { name: name.clone(), kind: stat.kind })
+        let .Some(kind) = vm.glob_kind(p, child, "entry", line)? else { continue }
+        entries.push(std.sys.DirEntry { name: name.clone(), kind })
     }
     entries
 }
@@ -271,7 +291,7 @@ priv fn Machine.glob_result(mut vm: Machine, result: Value, plan: GlobPlan, disp
     vm.heap[result.index].items.push(value)
 }
 
-priv fn Machine.glob_walk(mut vm: Machine, plan: GlobPlan, root: str, display_root: str, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+priv fn Machine.glob_walk(mut vm: Machine, p: Program, plan: GlobPlan, root: str, display_root: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let result = vm.data_array(0, line)?
     if plan.included == 0 {
         if plan.root_match { vm.glob_result(result, plan, display_root, ".", .Dir, line)? }
@@ -290,10 +310,10 @@ priv fn Machine.glob_walk(mut vm: Machine, plan: GlobPlan, root: str, display_ro
         let path = glob_join(root, dir.path)
         directories += 1
         if dir.depth > 48 || directories > 1024 { fail Issue { line, message: "globSync directory limit exceeded" } }
-        if !vm.glob_directory(path, line)? { continue }
+        if !vm.glob_directory(p, path, line)? { continue }
         if dir.emit { vm.glob_result(result, plan, display_root, dir.path, .Dir, line)? }
         if !dir.scan { continue }
-        let entries = vm.glob_entries(plan, dir, path, line)?
+        let entries = vm.glob_entries(p, plan, dir, path, line)?
         visited += entries.len()
         if visited > 16384 { fail Issue { line, message: "globSync entry limit exceeded" } }
         vm.fs_sort(mut entries, line)?
@@ -369,7 +389,7 @@ priv fn Machine.glob_walk(mut vm: Machine, plan: GlobPlan, root: str, display_ro
 // match in the root itself.
 // shortcut: absolute patterns in one run and no leading **, whose matches
 // Node interleaves. Anything else keeps its error.
-priv fn Machine.glob_mixed(mut vm: Machine, args: Vec<Value>, line: u64) -> Option<Value> needs { std.sys.Fs } fails { Issue } {
+priv fn Machine.glob_mixed(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if args[0].kind != Kind.Array || vm.heap[args[0].index].items.len() > 64 { return .None }
     let groups: Vec<Vec<Value>> = [[], [], []]
     let order: Vec<u64> = []
@@ -385,15 +405,15 @@ priv fn Machine.glob_mixed(mut vm: Machine, args: Vec<Value>, line: u64) -> Opti
     order.reverse()
     for at in order {
         let list = vm.record(Kind.Array, Record { items: groups[at].clone() }, line)?
-        let found = vm.glob_sync([list, args.get_cloned(1) ?? Value {}], line)?
+        let found = vm.glob_sync(p, [list, args.get_cloned(1) ?? Value {}], line)?
         for item in vm.heap[found.index].items.clone() { vm.heap[result.index].items.push(item.clone()) }
     }
     .Some(result)
 }
 
-fn Machine.glob_sync(mut vm: Machine, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+fn Machine.glob_sync(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if args.is_empty() || args.len() > 2 { fail Issue { line, message: "Unsupported globSync arguments" } }
-    if vm.glob_mixed(args, line)? is .Some(result) { return result }
+    if vm.glob_mixed(p, args, line)? is .Some(result) { return result }
     let plan = GlobPlan { tmp: "${vm.temp_base()}/tmp", project: posix_absolute(".", line)? }
     vm.glob_patterns(mut plan, args[0], false, line)?
     plan.included = plan.patterns.len()
@@ -417,10 +437,10 @@ fn Machine.glob_sync(mut vm: Machine, args: Vec<Value>, line: u64) -> Value need
             fail Issue { line, message: "Unsupported globSync option '$key'" }
         }
     }
-    vm.glob_in_directory(plan, cwd, line)?
+    vm.glob_in_directory(p, plan, cwd, line)?
 }
 
-priv fn Machine.glob_in_directory(mut vm: Machine, plan: GlobPlan, directory: str, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+priv fn Machine.glob_in_directory(mut vm: Machine, p: Program, plan: GlobPlan, directory: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let project_root = posix_absolute(".", line)?
     if plan.relative_exclude && !(directory is "." | "./") && directory != project_root {
         fail Issue { line, message: "Unsupported mixed absolute and relative globSync patterns" }
@@ -451,11 +471,11 @@ priv fn Machine.glob_in_directory(mut vm: Machine, plan: GlobPlan, directory: st
     if root.ends_with("/") { root = root[0..root.len()-1].clone() }
     if !root.starts_with("/") && project_root == "/" { fail Issue { line, message: "Unsupported globSync project root" } }
     if display_root.is_empty() { display_root = root.clone() }
-    if plan.bun && !vm.glob_directory(root, line)? {
+    if plan.bun && !vm.glob_directory(p, root, line)? {
         fail vm.fs_error("open", cwd, line, "ENOENT")?
     }
     if plan.output_absolute { display_root = posix_absolute(display_root, line)? }
-    vm.glob_walk(plan, root, display_root, line)?
+    vm.glob_walk(p, plan, root, display_root, line)?
 }
 
 // Bun.Glob reuses the bounded directory walk and the same project and
@@ -477,7 +497,7 @@ fn bun_glob_property(name: str) -> Value {
     Value {}
 }
 
-fn Machine.bun_glob_call(mut vm: Machine, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+fn Machine.bun_glob_call(mut vm: Machine, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if base.kind != Kind.Object || base.text != "BunGlob" {
         fail vm.node_error(line, "ERR_INVALID_THIS", "Expected a Bun.Glob")?
     }
@@ -510,7 +530,7 @@ fn Machine.bun_glob_call(mut vm: Machine, base: Value, name: str, args: Vec<Valu
             fail Issue { line, message: "Unsupported Bun.Glob option '${prop.name}'" }
         }
     } else if opts.kind != Kind.Undefined { fail Issue { line, message: "Expected a scan directory or options object" } }
-    let entries = vm.glob_in_directory(plan, cwd, line)?
+    let entries = vm.glob_in_directory(p, plan, cwd, line)?
     if name == "bun.Glob.scanSync" { return vm.collection_iterator(entries, line)? }
     let stream = vm.new_finite_readable(move entries, line)?
     vm.readable_iterator(stream, true, line)?

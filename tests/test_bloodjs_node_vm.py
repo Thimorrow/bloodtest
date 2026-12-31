@@ -365,12 +365,11 @@ class NodeVM(unittest.TestCase):
             import vm from "node:vm";
             const code = run => { try { run(); return "no error"; } catch (error) { return error.code; } };
             console.log(code(() => vm.createContext({}, {microtaskMode: "afterEvaluate"})));
-            console.log(code(() => vm.createContext({}, {codeGeneration: {strings: false}})));
             console.log(code(() => vm.compileFunction("return x", [], {contextExtensions: [{x: 1}]})));
             console.log(code(() => new vm.Script("1").createCachedData()));
             console.log(code(() => vm.measureMemory()));
         """)
-        self.assertEqual(self.cli(cjs.ROOT / "bloodjs", path).stdout, "ERR_NOT_IMPLEMENTED\n" * 5)
+        self.assertEqual(self.cli(cjs.ROOT / "bloodjs", path).stdout, "ERR_NOT_IMPLEMENTED\n" * 4)
 
     def test_parser_gaps_are_not_syntax_errors(self):
         # Code the parser cannot read may be valid, so no catch may hide it.

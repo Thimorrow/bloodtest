@@ -39,6 +39,7 @@ fn Machine.open_loop(mut vm: Machine, started: u64, duration: u64) {
     vm.bun.duration = duration
     // A callback may wait as long as its framework lets it run.
     vm.bun.events.limit = started + std.num.max(5000000000, duration * 1000000)
+    vm.bun.events.idle = started
     vm.bun.running = true
 }
 
@@ -198,6 +199,16 @@ priv fn Machine.callback_expired(mut vm: Machine, timeout: f64, line: u64) -> Is
     Issue { line, message: "${vm.bun.callback_framework} callback timed out after ${ms}ms" }
 }
 
+// Callbacks that work for a while move the limit of the queue, since steps
+// and running time have limits of their own. An endless chain of tiny jobs
+// spends hardly any steps, so it still counts like waiting.
+priv fn Machine.wait_limit(mut vm: Machine, now: u64) -> u64 {
+    if vm.bun.events.limit == 0 { vm.bun.events.limit = now + 5000000000 }
+    else if vm.bun.events.idle != 0 && now >= vm.bun.events.idle + 1000000 { vm.bun.events.limit += now - vm.bun.events.idle }
+    vm.bun.events.idle = now
+    vm.bun.events.limit + vm.extra_wait()
+}
+
 fn Machine.extra_wait(vm: Machine) -> u64 { if vm.test_steps >= LARGE_TEST_STEPS || vm.children.used { 55000000000 } else { 0 } }
 
 priv fn Machine.loop_expired(vm: Machine, line: u64) -> Issue {
@@ -230,6 +241,8 @@ fn Machine.atomic_block(mut vm: Machine, timeout: f64, line: u64) -> Value needs
         std.time.sleep(std.time.nanos(wake - current))
         current = std.perf.now_ns()
     }
+    // This sleep is waiting, not work of the callback.
+    if vm.bun.events.idle != 0 { vm.bun.events.idle += current - now }
     string("timed-out")
 }
 
@@ -259,10 +272,10 @@ priv fn Machine.await_loop(mut vm: Machine, until: u64, waiting: bool, line: u64
     let (timeout, deadline) = vm.child_deadline()
     if now >= deadline { fail vm.callback_expired(timeout, line) }
     if !waiting && vm.node_frame.deadline != 0 && vm.node_frame.holds_test() && now >= vm.node_frame.deadline { vm.expire_node_plan(line)? }
-    if vm.bun.events.limit == 0 { vm.bun.events.limit = now + 5000000000 }
     // An idle worker thread lives as long as its parent wants.
-    if now > vm.bun.events.limit + vm.extra_wait() && vm.children.worker.is_empty() { fail vm.loop_expired(line) }
+    if now > vm.wait_limit(now) && vm.children.worker.is_empty() { fail vm.loop_expired(line) }
     vm.await_children(std.num.min(until, deadline))?
+    vm.bun.events.idle = std.perf.now_ns()
     if !vm.children.worker.is_empty() { vm.bun.events.limit = std.perf.now_ns() + 5000000000 }
 }
 
@@ -354,10 +367,11 @@ fn Machine.bun_drain(mut vm: Machine, p: Program, line: u64, token: u64 = 0) nee
         let now = std.perf.now_ns()
         // All producers store the same five-second file deadline. Extend it
         // only at consumption so nested drains never renew the budget.
-        let limit = vm.bun.events.limit + vm.extra_wait()
+        let limit = vm.wait_limit(now)
         if vm.agents is .Some(host) && wake > now && (pending || host.worker) {
             if now > limit { fail vm.loop_expired(line) }
             let _ = host.signal.wait_timeout(std.num.min(wake - now, 1000000u64))
+            vm.bun.events.idle = std.perf.now_ns()
             continue
         }
         // A socket event can come before the next deadline.
@@ -367,7 +381,10 @@ fn Machine.bun_drain(mut vm: Machine, p: Program, line: u64, token: u64 = 0) nee
         }
         // A longer callback timeout is its own limit and has the better message.
         if limit < deadline && (wake > limit || now > limit) { fail vm.loop_expired(line) }
-        if wake > now { std.time.sleep(std.time.nanos(wake - now)) }
+        if wake > now {
+            std.time.sleep(std.time.nanos(wake - now))
+            vm.bun.events.idle = std.perf.now_ns()
+        }
         if std.perf.now_ns() >= deadline { fail vm.callback_expired(timeout, line) }
         // A notification can win just before expiry, after the queue poll.
         if !tick && pending && vm.bun.events.timers[index].callback.text == "promise.atomicWait" {
@@ -403,4 +420,23 @@ test "a running phase finishes before ticks and microtasks switch" {
         order.push(job.id)
     }
     assert order == [2, 4, 3, 6, 5, 1]
+}
+
+test "long work between two waits does not count towards the queue limit" {
+    let vm = Machine {}
+    let limit = vm.wait_limit(1000)
+    assert vm.wait_limit(2000) == limit
+    // The queue slept until here, and a callback then ran for six seconds.
+    vm.bun.events.idle = 3000000000
+    assert vm.wait_limit(9000000000) == limit + 6000000000
+}
+
+test "an atomic wait counts towards the queue limit" {
+    provide { std.sys.Host } {
+        let vm = Machine {}
+        vm.start_host_jobs()
+        let limit = vm.bun.events.limit
+        let _ = vm.atomic_block(20.0, 1)?
+        assert vm.wait_limit(std.perf.now_ns()) == limit
+    }
 }
