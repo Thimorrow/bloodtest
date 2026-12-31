@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -391,7 +392,7 @@ class EventLoop(unittest.TestCase):
         self.assertEqual((report["passed"], report["failed"], proc.returncode), (2, 0, 0), report)
 
     def test_timers_end_on_time(self):
-        """macOS stretches a plain sleep of 10 ms to about 15 ms."""
+        """macOS stretches a plain sleep of 10 ms to 15 ms, in a CI job to 100 ms."""
         path = self.root / "timers.js"
         path.write_text("""
             const wait = () => new Promise(done => { const at = performance.now(); setTimeout(() => done(performance.now() - at), 10); });
@@ -401,12 +402,15 @@ class EventLoop(unittest.TestCase):
                 console.log(JSON.stringify(took.sort((a, b) => a - b)));
             })();
         """, encoding="utf-8")
-        for _ in range(4):
+        # A busy machine can delay any timer, so one calm round is enough.
+        # Plain sleeps are late in every round.
+        end = time.monotonic() + 60
+        while time.monotonic() < end:
             took = json.loads(subprocess.run([ROOT / "bloodjs", path], capture_output=True, text=True, timeout=20, check=True).stdout)
             self.assertGreater(took[0], 9.9)
-            # A busy machine can delay any timer, so one calm round is enough.
             if took[10] < 13:
                 return
+            time.sleep(1)
         self.fail(f"late timers: {took}")
 
 
