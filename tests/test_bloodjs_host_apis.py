@@ -198,11 +198,12 @@ class HostApis(unittest.TestCase):
             const r = Module.createRequire(__filename);
             assert.equal(r.resolve(path.join(__dirname, 'lib/a.js')), path.join(__dirname, 'lib/a.js'));
             assert.equal(r.resolve('./a.js', { paths: [path.join(__dirname, 'lib')] }), path.join(__dirname, 'lib/a.js'));
+            assert.equal(r.resolve('../a.js', { paths: [path.join(__dirname, 'lib/own')] }), path.join(__dirname, 'lib/a.js'));
             assert.throws(() => r.resolve('nopkg', { paths: [__dirname] }), { code: 'MODULE_NOT_FOUND' });
             // ES modules and erasable TypeScript load synchronously.
             assert.deepEqual([r('./lib/e.mjs').value, r('./lib/t.ts').value], [3, 4]);
             done();
-        """, {"lib/a.js": "", "lib/e.mjs": "export const value = 3;", "lib/t.ts": "export const value: number = 4;"})
+        """, {"lib/a.js": "", "lib/e.mjs": "export const value = 3;", "lib/t.ts": "export const value: number = 4;", "lib/own/package.json": "{}"})
 
     def test_response_on_a_given_socket(self):
         self.check("""

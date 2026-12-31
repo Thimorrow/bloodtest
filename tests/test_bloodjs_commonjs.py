@@ -383,6 +383,33 @@ class CommonJS(unittest.TestCase):
             console.log(a.b === b, b.first, b.saved.phase, b.current() === a, a.phase);
         """, "true early late true final\n")
 
+    def test_require_marks_an_es_module_with_a_default_export(self):
+        for name, source in (
+            ("marked", "export default 1; export let n = 1; export const Up = () => { n++; };"),
+            ("plain", "export const a = 1;"),
+            ("own", "export default 1; export const __esModule = false;"),
+        ):
+            self.write(f"node_modules/{name}/package.json", '{"type":"module","exports":"./index.js"}')
+            self.write(f"node_modules/{name}/index.js", source)
+        self.write("load.cjs", """
+            const a = require("marked");
+            a.Up();
+            module.exports = [Object.keys(a).join(), a.__esModule, a.default, a.n, a === require("marked"),
+                "__esModule" in require("plain"), require("own").__esModule];
+        """)
+        self.compare('import seen from "./load.cjs"; console.log(...seen);',
+                     "Up,__esModule,default,n true 1 2 true false false\n")
+        # Both ways to load the module share one instance.
+        entry = self.write("shared.test.mjs", """
+            import seen from "./load.cjs";
+            import * as marked from "marked";
+            import {test} from "node:test";
+            import assert from "node:assert";
+            test("shared", () => assert.deepEqual([seen[3], marked.n, "__esModule" in marked], [2, 2, false]));
+        """)
+        self.cli(ROOT / "bloodjs", "--test", entry)
+        self.cli(NODE, entry)
+
     def test_unsupported_requires_and_thrown_errors_propagate(self):
         self.write("other.cjs", "module.exports = 1;")
         self.write("loop.cjs", 'require("./dep.cjs");')
