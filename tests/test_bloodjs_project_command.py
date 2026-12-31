@@ -129,6 +129,17 @@ class VitestConfig(ProjectCase):
             "c.test.ts": 'throw new Error("must not run");',
         }, [("unit/a.check.ts", "", "prepared")])
 
+    def test_a_path_without_extension_follows_the_order_of_vite(self):
+        test = """import { test, expect } from "vitest"; import file from "./file"; import folder from "./folder"; import data from "./data";
+            test("order", () => { expect([file, folder, data.v]).toEqual(%s); });"""
+        files = {f"{name}.{ext}": f"export default '{ext}'" for name in ("file", "folder/index") for ext in ("ts", "js", "mjs")}
+        for resolve, expected in (("{}", ["mjs", "mjs", 1]), ("{ extensions: ['.js', '.ts', '.json'] }", ["js", "js", 1]),
+                                  ("{ extensions: ['.ts', '.js', '.json'] }", ["ts", "ts", 1])):
+            for config in (f"export default {{ resolve: {resolve} }};", f"export default (() => ({{ resolve: {resolve} }}))();"):
+                with self.subTest(config=config):
+                    self.check({"package.json": self.package, "vitest.config.js": config, "data.json": {"v": 1}, **files,
+                                "a.test.js": test % json.dumps(expected)}, [("a.test.js", "", "order")])
+
     def test_projects_and_workspace_packages_name_their_tests(self):
         self.check({
             "package.json": self.package,

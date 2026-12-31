@@ -41,6 +41,16 @@ class Sqlite(Runner):
                 db.close();
                 expect(() => db.query("select 2")).toThrow("Cannot use a closed database");
             });
+            test("statements after close", () => {
+                const db = new Database(":memory:");
+                db.run("create table t(a); insert into t values(1), (2)");
+                const read = db.prepare("select a from t"), write = db.prepare("insert into t values(3)");
+                db.close();
+                expect([read.get(), read.all(), read.values()]).toEqual([{ a: 1 }, [{ a: 1 }, { a: 2 }], [[1], [2]]]);
+                expect(() => write.run()).toThrow("Database has closed");
+                read.finalize(); write.finalize();
+                expect(() => read.get()).toThrow("Statement has finalized");
+            });
             test("integers", () => {
                 const db = new Database(":memory:", { safeIntegers: true, strict: true });
                 expect(db.query("select $a as a, 9007199254740993 as b").get({ a: 5 })).toEqual({ a: 5n, b: 9007199254740993n });
@@ -55,7 +65,7 @@ class Sqlite(Runner):
                 db.transaction(() => { add.immediate; add(3); try { add(4, true); } catch {} })();
                 expect([db.inTransaction, db.query("select a from m").values().flat()]).toEqual([false, [0, 1, 3]]);
             });
-        """, passed=3)
+        """, passed=4)
 
     def test_files_and_ways_to_import(self):
         self.check("""

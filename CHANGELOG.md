@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- BloodJS keeps `.not` and the other Chai flags for the rest of a chain, so `expect(false).not.to.be.ok.and.equal(false)` fails as in Vitest.
+- BloodJS follows `resolve.extensions` of Vitest and its default order. `./file` now means `file.js` before `file.ts` when both exist.
+- Tests no longer see variables that Jest's `globalSetup` deleted. `v8.deserialize` restores an error that causes itself, and statements of a closed `bun:sqlite` database stay readable.
 - `bloodtest --blood --watch` no longer ignores the third of several edits that each follow a report within a few milliseconds.
 - CI and the release preflight build `bloodtest` with a profile (`make PGO=1`), which speeds up BloodJS, most of all in jsdom tests.
 - `bloodtest --blood PATH` applies the project's Jest or Vitest configuration to the named files. Installed packages no longer see `import.meta.env` in a configured Vitest project.

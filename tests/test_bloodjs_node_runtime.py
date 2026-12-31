@@ -128,6 +128,17 @@ class NodeRuntime(unittest.TestCase):
         # A name that Node does not export stays a link error.
         self.script_fails('import {parseArgz} from "node:util";', "parseArgz")
 
+    def test_v8_serialization_keeps_an_error_that_causes_itself(self):
+        self.script("""
+            import v8 from "node:v8";
+            const copy = value => v8.deserialize(v8.serialize(value));
+            const own = new RangeError("x"); own.cause = own;
+            const inner = new Error("a"), box = {inner}; inner.cause = box;
+            const first = copy(own), second = copy(inner), none = copy(new Error("n", {cause: undefined}));
+            console.log(first.cause === first, first instanceof RangeError, first.message, Object.keys(first).length);
+            console.log(second.cause.inner === second, "cause" in none, none.cause, "cause" in copy(new Error("n")));
+        """, "true true x 0\ntrue true undefined false\n")
+
     def test_v8_serialization_uses_the_format_of_node(self):
         self.script("""
             import v8 from "node:v8";
