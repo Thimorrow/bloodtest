@@ -24,7 +24,7 @@ endif
 # benchmarks/training.mjs. This needs llvm-profdata and, on Linux, the profile
 # runtime of clang.
 ifeq ($(PGO),1)
-PROFILE = build/training.profdata
+PGO_PROFILE = build/training.profdata
 PROFDATA ?= $(shell xcrun -f llvm-profdata 2>/dev/null || command -v llvm-profdata || ls /usr/lib/llvm-*/bin/llvm-profdata 2>/dev/null | tail -1)
 endif
 .PHONY: all test check install tools
@@ -77,8 +77,8 @@ build/training.profdata: $(TEST_SOURCES) benchmarks/training.mjs
 	LLVM_PROFILE_FILE='$(abspath build)/training-%p$(if $(filter Darwin,$(PLATFORM)),%c).profraw' build/bloodtest.training --blood benchmarks/training.mjs
 	$(PROFDATA) merge -o $@ build/training-*.profraw
 
-bloodtest: $(TEST_SOURCES) $(PROFILE)
-	blood build --slot $@ --release $(RELEASE) $(PROFILE:%=--pgo=use=$(CURDIR)/%) -o build/bloodtest.unstripped
+bloodtest: $(TEST_SOURCES) $(PGO_PROFILE)
+	blood build --slot $@ --release $(RELEASE) $(PGO_PROFILE:%=--pgo=use=$(CURDIR)/%) -o build/bloodtest.unstripped
 	strip -S -o build/bloodtest.tmp build/bloodtest.unstripped
 ifeq ($(PLATFORM),Darwin)
 	codesign --force --sign - --entitlements native/jit.plist build/bloodtest.tmp
