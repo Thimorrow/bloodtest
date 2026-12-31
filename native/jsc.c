@@ -1492,8 +1492,19 @@ static char *path_of(File *f) {
   return path;
 }
 
+#ifdef __linux__
+// Present only in the training build (PGO=1), whose counters _exit would drop.
+extern int __llvm_profile_write_file(void) __attribute__((weak));
+#endif
+
 // Skip destroying VMs and caches that the system reclaims at once.
-void bt_quit(int32_t status) { _exit(status); }
+void bt_quit(int32_t status) {
+#ifdef __linux__
+  if (__llvm_profile_write_file)
+    __llvm_profile_write_file();
+#endif
+  _exit(status);
+}
 
 static void renew(void *opaque) {
   release(opaque);

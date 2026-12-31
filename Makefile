@@ -20,6 +20,13 @@ endif
 ifneq ($(LTO_LINKER),)
 RELEASE = --lto=thin --opt=3
 endif
+# PGO=1 builds bloodtest twice, the second time with a profile of
+# benchmarks/training.mjs. This needs llvm-profdata and, on Linux, the profile
+# runtime of clang.
+ifeq ($(PGO),1)
+PROFILE = build/training.profdata
+PROFDATA ?= $(shell xcrun -f llvm-profdata 2>/dev/null || command -v llvm-profdata || ls /usr/lib/llvm-*/bin/llvm-profdata 2>/dev/null | tail -1)
+endif
 .PHONY: all test check install tools
 ENGINE_SOURCES = workspace.blood $(wildcard engine/*.blood) engine/native/napi.c
 TOOLS = bloodjs bloodrun bloodpack
@@ -60,8 +67,18 @@ build/include/JavaScriptCore/JavaScript.h:
 	dir="$$(pkg-config --variable=includedir javascriptcoregtk-4.1)" && \
 		cp -RL "$$dir/webkitgtk-4.1/JavaScriptCore" build/include/
 
-bloodtest: build/libtransform.a build/runtime.h $(JSC_HEADERS) native/jsc.c native/node.h native/node-host.h native/fs.h native/binary.h native/vm.h native/jit.plist $(WATCH) package.blood $(wildcard *.blood) $(ENGINE_SOURCES)
-	blood build --slot $@ --release $(RELEASE) -o build/bloodtest.unstripped
+TEST_SOURCES = build/libtransform.a build/runtime.h $(JSC_HEADERS) native/jsc.c native/node.h native/node-host.h native/fs.h native/binary.h native/vm.h native/jit.plist $(WATCH) package.blood $(wildcard *.blood) $(ENGINE_SOURCES)
+
+# The CLI leaves with _exit: macOS keeps the counters in the mapped file (%c),
+# on Linux bt_quit writes them.
+build/training.profdata: $(TEST_SOURCES) benchmarks/training.mjs
+	blood build --slot bloodtest --release $(RELEASE) --pgo=generate=$(abspath build) -o build/bloodtest.training
+	rm -f build/training-*.profraw
+	LLVM_PROFILE_FILE='$(abspath build)/training-%p$(if $(filter Darwin,$(PLATFORM)),%c).profraw' build/bloodtest.training --blood benchmarks/training.mjs
+	$(PROFDATA) merge -o $@ build/training-*.profraw
+
+bloodtest: $(TEST_SOURCES) $(PROFILE)
+	blood build --slot $@ --release $(RELEASE) $(PROFILE:%=--pgo=use=$(CURDIR)/%) -o build/bloodtest.unstripped
 	strip -S -o build/bloodtest.tmp build/bloodtest.unstripped
 ifeq ($(PLATFORM),Darwin)
 	codesign --force --sign - --entitlements native/jit.plist build/bloodtest.tmp
