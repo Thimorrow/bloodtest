@@ -141,12 +141,15 @@ class ModuleInterop(unittest.TestCase):
         self.write({
             "node_modules/probe/package.json": '{"name":"probe","type":"module","main":"index.js"}',
             "node_modules/probe/index.js": 'export const mode = import.meta.env?.MODE ?? "none"; export const url = import.meta.url;',
+            "node_modules/probe/late.mjs": 'export const mode = import.meta.env?.MODE ?? "none";',
         })
         source = """
             import { mode, url } from "probe";
+            import { resolve } from "node:path";
             test("env", () => { expect(mode).toBe("none"); expect(url.endsWith("/probe/index.js")).toBe(true); });
+            test("late", async () => { const file = resolve("node_modules/probe/late.mjs"); expect((await import(file)).mode).toBe("none"); });
         """
-        self.run_case("vitest run", 'import { test, expect } from "vitest";' + source)
+        self.run_case("vitest run", 'import { test, expect } from "vitest";' + source, passed=2)
         # Project code outside Vite keeps the visible limit.
         self.run_case("jest", 'test("own", () => { import.meta.env; });', passed=0, error="Unsupported import.meta.env")
 

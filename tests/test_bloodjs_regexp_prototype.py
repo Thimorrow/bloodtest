@@ -36,6 +36,32 @@ class RegExpPrototype(unittest.TestCase):
             self.cli("bloodpack", entry, "-o", bundle)
             self.assertEqual(self.cli(NODE, bundle).stdout, expected)
 
+    def test_direct_test_and_own_property_calls_observe_changes(self):
+        entry = self.root / "case.cjs"
+        entry.write_text(r"""
+            const root = Object.prototype, own = root.hasOwnProperty, out = [];
+            const has = (o, k) => { try { return o.hasOwnProperty(k); } catch (e) { return e.constructor.name; } };
+            class Base { constructor() { this.a = 1; } }
+            class Named extends Base { hasOwnProperty(k) { return "own " + k; } }
+            const s = Symbol("s");
+            for (const o of [{ a: 1 }, new Base(), new Named(), Object.create(null), Object.create({ a: 1 }), Object.create(Object.create(null)), { hasOwnProperty: () => "field" }, { [s]: 1, 1: 2 }])
+              out.push([has(o, "a"), has(o, s), has(o, 1), has(o, { toString() { return "a"; } })].join());
+            root.hasOwnProperty = () => "changed"; out.push(has({ a: 1 }, "a"));
+            root.hasOwnProperty = own; out.push(has({ a: 1 }, "a"));
+            delete root.hasOwnProperty; out.push(has({ a: 1 }, "a")); root.hasOwnProperty = own;
+            const re = /b/, sticky = /b/g, { exec, test } = RegExp.prototype, run = (r, v) => { try { return r.test(v); } catch (e) { return e.constructor.name; } };
+            out.push([run(re, "abc"), run(re, "x"), run(re, { toString: () => "b" }), run(re, null), run(re, Symbol()), run(sticky, "ab"), sticky.lastIndex, run(sticky, "ab"), sticky.lastIndex, RegExp.lastMatch]);
+            out.push(re.test((RegExp.prototype.exec = () => ({}), "zzz"))); RegExp.prototype.exec = exec;
+            RegExp.prototype.test = () => "changed"; out.push(run(re, "b")); RegExp.prototype.test = test;
+            re.exec = () => null; out.push(run(re, "b")); delete re.exec; out.push(run(re, "b"));
+            out.push(run(class extends RegExp { exec() { return null; } } && new (class extends RegExp { exec() { return null; } })("b"), "b"));
+            const t = "a\u00e9\ud83d\ude00z"; out.push([0, 1, 2, 3, 4, 5, -1, 0.5, NaN].map(i => { const c = t[i]; return c === undefined ? "none" : c.charCodeAt(0); }));
+            console.log(JSON.stringify(out));
+        """, encoding="utf-8")
+        for tool in TOOLS + ((NODE,) if NODE else ()):
+            self.assertEqual(self.cli(tool, entry).stdout, r'''["true,false,false,true","true,false,false,true","own a,TypeError,own 1,own a","TypeError,TypeError,TypeError,TypeError","false,false,false,false","TypeError,TypeError,TypeError,TypeError","field,field,field,field","false,true,true,false","changed",true,"TypeError",[true,false,true,false,"TypeError",true,2,false,0,"b"],true,"changed",false,true,false,[97,233,55357,56832,122,"none","none","none","none"]]
+''')
+
     def test_prototype_identity_and_descriptors(self):
         self.compare("""
             const r = /x/g;
