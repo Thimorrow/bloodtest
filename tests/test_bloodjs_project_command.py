@@ -287,6 +287,21 @@ class JestConfig(ProjectCase):
                     "a.test.js": 'import { build } from "dual"; test("build", () => { expect(build).toBe("%s"); });' % build,
                 }, [("a.test.js", "", "build")])
 
+    def test_a_module_loaded_at_run_time_has_require(self):
+        self.check({
+            "package.json": self.package(),
+            "plugin.ts": 'import { sep } from "path"; export const name = (file: string): string => sep + require("path").basename(file);',
+            "load.js": 'module.exports = file => require(file);',
+            # The first module loaded at run time loads the second one.
+            "outer.js": 'module.exports = file => require(file);',
+            "a.test.js": """
+                test("name", () => {
+                    const file = [__dirname, "plugin.ts"].join("/");
+                    const outer = require("./load")([__dirname, "outer.js"].join("/"));
+                    expect(outer(file).name("/x/y.js")).toBe("/y.js");
+                });""",
+        }, [("a.test.js", "", "name")])
+
     def test_a_resolved_value_did_not_throw(self):
         self.check({
             "package.json": self.package(),
