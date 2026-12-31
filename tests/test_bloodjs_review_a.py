@@ -692,6 +692,7 @@ class Files(Runner):
               assert.equal(fs.readFileSync("f", "utf8"), "old", path);
             }
             for (const path of ["f/.", "f/"]) assert.equal(code(() => fs.renameSync("src", path)), "ENOTDIR", path);
+            for (const path of ["f/child", "f/child/", "f/./child"]) assert.equal(code(() => fs.writeFileSync(path, "x")), "ENOTDIR", path);
             assert.equal(code(() => fs.writeFileSync("none/.", "x")), "ENOENT"); assert.equal(fs.existsSync("none"), false);
             assert.equal(code(() => fs.chmodSync("d/.", 0o755)), "done");
             console.log("ok");
