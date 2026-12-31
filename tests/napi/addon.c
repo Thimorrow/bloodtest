@@ -170,6 +170,11 @@ FN(coerce) {
   s = napi_coerce_to_object(env, argv[0], &v); push(env, out, num(env, s)); if (!s) push(env, out, v);
   return out;
 }
+// The next call overwrites what napi_get_last_error_info points at.
+static void report(napi_env env, napi_value out, const napi_extended_error_info *last) {
+  napi_status code = last->error_code; const char *message = last->error_message;
+  push(env, out, num(env, code)); push(env, out, str(env, message));
+}
 FN(errors) {
   ARGS(1);
   napi_value out = list(env), v; const napi_extended_error_info *last;
@@ -179,11 +184,12 @@ FN(errors) {
   push(env, out, num(env, napi_create_error(env, NULL, num(env, 1), &v)));
   double d;
   napi_get_value_double(env, str(env, "x"), &d); napi_get_last_error_info(env, &last);
-  push(env, out, num(env, last->error_code)); push(env, out, str(env, last->error_message));
+  report(env, out, last);
   napi_get_value_double(env, NULL, &d); napi_get_last_error_info(env, &last);
-  push(env, out, num(env, last->error_code)); push(env, out, str(env, last->error_message));
+  report(env, out, last);
   napi_get_undefined(env, &v); napi_get_last_error_info(env, &last);
-  push(env, out, num(env, last->error_code)); push(env, out, flag(env, last->error_message == NULL));
+  napi_status code = last->error_code; bool none = last->error_message == NULL;
+  push(env, out, num(env, code)); push(env, out, flag(env, none));
   return out;
 }
 FN(throws) {
