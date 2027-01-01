@@ -27,9 +27,10 @@ class RuntimeStart(unittest.TestCase):
         home = Path(tmp.name).resolve()
         self.root = home / "project"
         self.root.mkdir()
-        self.cache = home / "cache"
+        # Go has its own folder on macOS and ignores the variable there.
+        self.cache = home / ("Library/Caches" if sys.platform == "darwin" else "cache")
         self.env = {k: v for k, v in os.environ.items() if k not in ("BLOODTEST_NO_CACHE", "BLOOD_THREADS", "PWD")}
-        self.env.update(HOME=str(home), XDG_CACHE_HOME=str(self.cache))
+        self.env.update(HOME=str(home), XDG_CACHE_HOME=str(home / "cache"))
 
     def cli(self, *args, status=0, cwd=None, env=None, **options):
         p = sp.run([BIN, *args, "--json"], cwd=cwd or self.root, env={**self.env, **(env or {})},
