@@ -22,7 +22,7 @@ priv enum CoreCode {
     Iterate, Next, Close, Slot, Tail, Rest, Object2,
     Try, EndTry, Throw, Dead, Fixed,
     Poll, Loop, Charge, Return, Nothing, Properties,
-    Lend,
+    Lend, Peek,
 }
 
 // A jump keeps its target in c.
@@ -78,9 +78,11 @@ priv const CORE_DEPTH: u64 = 10000
 // A translated node costs a fraction of an interpreted one.
 priv const CORE_RATE: u64 = 8
 
-// How an expression uses the text of a variable or property. Appending to it
-// then needs no copy.
+// How an expression uses the text of a variable or property. Reading one unit
+// or appending to it then needs no copy. Peek is for the very next operation.
+priv const LEND_READ: u32 = 1
 priv const LEND_WRITE: u32 = 2
+priv const LEND_PEEK: u32 = 3
 // Texts up to this size are stored in the value itself.
 priv const LEND_BYTES: u64 = 24
 // The Value.text_mark of a text whose UTF-16 indices are byte offsets.
@@ -405,8 +407,9 @@ priv fn CoreBuilder.lend(mut b: CoreBuilder, reg: u32, mark: u32, how: u32) {
     let last = b.ops.len()
     if reg < mark || last == 0 || b.label >= last || b.ops[last - 1].a != reg { return }
     match b.ops[last - 1].code {
-        .Outer => { b.ops[last - 1].code = .Lend; b.ops[last - 1].flag = how == LEND_WRITE },
+        .Outer => { b.ops[last - 1].code = if how == LEND_PEEK { .Peek } else { .Lend }; b.ops[last - 1].flag = how == LEND_WRITE },
         .Field => { b.ops[last - 1].c = how },
+        .Move => { b.ops[last - 1].flag = how == LEND_READ },
         _ => {},
     }
 }
@@ -534,6 +537,7 @@ priv fn CoreBuilder.branch(mut b: CoreBuilder, vm: Machine, p: Program, id: u64,
         return
     }
     let reg = b.value(vm, p, id)?
+    b.lend(reg, mark, LEND_PEEK)
     jumps.push(b.emit(CoreOp { code: if wanted { .JTrue } else { .JFalse }, a: reg })?)
     b.next = mark
 }
@@ -578,11 +582,11 @@ priv fn CoreBuilder.member(mut b: CoreBuilder, vm: Machine, p: Program, id: u64,
     let mark = b.next
     if n.form == Form.Member {
         let base = b.value(vm, p, n.children[0])?
-        if n.optional { b.short(base)? }
-        let _ = b.emit(CoreOp { code: .Field, a: out, b: base, node })?
+        if n.optional { b.short(base)? } else if n.text == "length" { b.lend(base, mark, LEND_PEEK) }
+        let _ = b.emit(CoreOp { code: .Field, flag: n.text == "length", a: out, b: base, node })?
     } else {
         let base = b.operand(vm, p, n.children[0], [n.children[1]])?
-        if n.optional { b.short(base)? }
+        if n.optional { b.short(base)? } else if b.steady(p.nodes, p.nodes[n.children[0]], [n.children[1]]) { b.lend(base, mark, LEND_READ) }
         let key = b.value(vm, p, n.children[1])?
         let _ = b.emit(CoreOp { code: .Index, a: out, b: base, c: key, node })?
     }
@@ -738,12 +742,19 @@ priv fn CoreBuilder.call(mut b: CoreBuilder, vm: Machine, p: Program, id: u64, w
         let prop_id = n.children[0]
         let prop = p.nodes[prop_id]
         let _ = b.value(vm, p, prop.children[0], receiver)?
+        let quick = if prop.form == Form.Member { text_method(prop.text, n.children.len() - 1) } else { 0u32 }
+        for i in 1..n.children.len() { if p.nodes[n.children[i]].op == "spread" { quick = 0 } }
         if prop.optional { b.short(receiver)? }
+        else if quick != 0 {
+            let args: Vec<u64> = []
+            for i in 1..n.children.len() { args.push(n.children[i]) }
+            if b.steady(p.nodes, p.nodes[prop.children[0]], args) { b.lend(receiver, mark, LEND_READ) }
+        }
         if prop.form == Form.Index {
             let key = b.value(vm, p, prop.children[1])?
             let _ = b.emit(CoreOp { code: .MethodKey, a: row, b: key, node })?
             b.next = row + 2
-        } else { let _ = b.emit(CoreOp { code: .Method, a: row, c: n.children.len().to_u32(), node })? }
+        } else { let _ = b.emit(CoreOp { code: .Method, a: row, b: quick, c: n.children.len().to_u32(), node })? }
     } else {
         let _ = b.value(vm, p, n.children[0], row)?
         if n.form == Form.Call && p.nodes[n.children[0]].form == Form.Name { b.ops[b.ops.len() - 1].flag = b.ops[b.ops.len() - 1].code == CoreCode.Outer }
@@ -1768,14 +1779,15 @@ priv fn Machine.core_loop(mut vm: Machine, p: Program, bottom: u64, mut span: Gc
             .Str => { vm.core.regs[a] = string(p.nodes[node].text) },
             .Move => {
                 if vm.core.regs[b].kind == Kind.Number { vm.core.set_number(a, vm.core.regs[b].number) }
+                else if op.flag && vm.core.regs[b].lendable() { vm.core.regs[a] = lent_text(b, 0, .Register); vm.core.held.push(a) }
                 else { vm.core.regs[a] = vm.core.regs[b].clone() }
             },
-            .Lend => {
+            .Lend | .Peek => {
                 let i = vm.core_near(scope, op, p.nodes[node].text)
                 if i != std.u64.MAX && vm.locals[i].slot.plain() {
                     if vm.locals[i].slot.value.lendable() && (!op.flag || (vm.locals[i].slot.writable && !vm.locals[i].slot.function_name)) {
                         vm.core.regs[a] = lent_text(i, 0, .Local)
-                        vm.core.held.push(a)
+                        if op.code == CoreCode.Lend { vm.core.held.push(a) }
                     } else { vm.core.regs[a] = vm.locals[i].slot.value.clone() }
                 } else { vm.core_outer(p, pc - 1, a, scope)? }
             },
@@ -1886,7 +1898,8 @@ priv fn Machine.core_loop(mut vm: Machine, p: Program, bottom: u64, mut span: Gc
                 if yes == op.flag { pc = op.c.to_u64() }
             },
             .Field => {
-                if !vm.core_field(a, b, node, p.nodes[node].text, op.c) { vm.core_member(p, a, b, node)? }
+                if op.flag && vm.core.regs[b].ascii() { vm.core.set_number(a, vm.core.regs[b].text.len().to_f64()) }
+                else if !vm.core_field(a, b, node, p.nodes[node].text, op.c) { vm.core_member(p, a, b, node)? }
             },
             .Index => {
                 let c = base + op.c.to_u64()
@@ -1907,7 +1920,10 @@ priv fn Machine.core_loop(mut vm: Machine, p: Program, bottom: u64, mut span: Gc
                     vm.heap[list].items[i].number = vm.core.regs[b].number
                 } else { vm.core_set_index(p, a, b, c, op.flag, scope, node)? }
             },
-            .Method => vm.core_method(p, a, op.c.to_u64(), node)?,
+            .Method => {
+                if op.b != 0 && vm.builtin_spies.is_empty() && vm.core.regs[a + 1].textual() { vm.core.regs[a] = Value { kind: Kind.Pending, index: op.b.to_u64() } }
+                else { vm.core_method(p, a, op.b.to_u64(), op.c.to_u64(), node)? }
+            },
             .Call => {
                 let u = vm.core_direct(p, b)
                 if u == std.u64.MAX { vm.core_invoke(p, a, b, op.c.to_u64(), node)? }
@@ -2110,7 +2126,7 @@ priv fn Machine.core_field(mut vm: Machine, a: u64, b: u64, node: u64, name: str
     if prop.value.kind == Kind.Number { vm.core.set_number(a, prop.value.number) }
     else if lend != 0 && prop.value.lendable() && (lend != LEND_WRITE || vm.core_appends(vm.core.regs[b].index, at)) {
         vm.core.regs[a] = lent_text(at.record, at.slot, .Property)
-        vm.core.held.push(a)
+        if lend != LEND_PEEK { vm.core.held.push(a) }
     } else { vm.core.regs[a] = prop.value.clone() }
     true
 }
@@ -2127,24 +2143,18 @@ priv fn Machine.core_appends(vm: Machine, base: u64, at: PlainSlot) -> bool {
 priv fn Machine.core_member(mut vm: Machine, p: Program, a: u64, b: u64, node: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let n = p.nodes[node]
     if n.text == "length" {
-        let base = vm.core.regs[b].index
-        if vm.plain_list(vm.core.regs[b]) { vm.core.set_number(a, vm.heap[base].items.len().to_f64()); return }
-        if vm.core.regs[b].kind == Kind.String && vm.core_text(b) { vm.core.set_number(a, vm.utf16_cache.utf16_len.to_f64()); return }
+        if vm.core.regs[b].textual() {
+            let (text, mark) = vm.core_lift(b)
+            let size = {
+                defer { vm.core_lower(b, move text, mark) }
+                if vm.core_ascii(text, mut mark) { text.len() } else { vm.core_units(text, mut mark, n.line)? }
+            }
+            vm.core.set_number(a, size.to_f64())
+            return
+        }
+        if vm.plain_list(vm.core.regs[b]) { vm.core.set_number(a, vm.heap[vm.core.regs[b].index].items.len().to_f64()); return }
     }
     vm.core.regs[a] = vm.member_value(p, n, node, vm.core.regs[b].clone(), n.line)?
-}
-
-// Whether the cache describes the long string in a register. Copies of the
-// value keep the mark.
-priv fn Machine.core_text(mut vm: Machine, at: u64) -> bool {
-    let n = vm.core.regs[at].text.len()
-    if n < 256 { return false }
-    let mark = vm.core.regs[at].text_mark
-    if mark == 0 || mark != vm.utf16_cache.mark || n != vm.utf16_cache.text.len() {
-        if !vm.utf16_cache_ensure(vm.core.regs[at].text) { return false }
-        vm.core.regs[at].text_mark = vm.utf16_cache.mark
-    }
-    vm.utf16_cache.len_known && !vm.utf16_cache.lent && vm.builtin_record("String.prototype").is_none()
 }
 
 // Lent texts. Strings own their bytes, so reading a variable copies them. The
@@ -2163,6 +2173,8 @@ priv fn lent_text(at: u64, slot: u64, from: LentFrom) -> Value {
 priv fn Value.lendable(v: Value) -> bool { v.kind == Kind.String && v.text.len() >= LEND_BYTES }
 @inline(always)
 priv fn Value.lent(v: Value) -> bool { v.kind == Kind.Pending && v.text_mark != 0 }
+@inline(always)
+priv fn Value.ascii(v: Value) -> bool { v.kind == Kind.String && v.text_mark == CORE_ASCII }
 @inline(always)
 priv fn Value.textual(v: Value) -> bool { v.kind == Kind.String || v.lent() }
 
@@ -2223,17 +2235,165 @@ fn Machine.core_keep(mut vm: Machine) {
     }
 }
 
+// Whether the UTF-16 indices of a text are byte offsets. Its mark remembers
+// that, so a scan looks at the whole text only once.
+@inline(always)
+priv fn Machine.core_ascii(vm: Machine, text: str, mut mark: u32) -> bool {
+    if mark == CORE_ASCII { return true }
+    if mark != 0 && mark == vm.utf16_cache.mark && text.len() == vm.utf16_cache.text.len() { return vm.utf16_cache.ascii }
+    if !text.is_ascii() { return false }
+    mark = CORE_ASCII
+    true
+}
+
+// The length of any other text. The cache describes a long one afterwards.
+priv fn Machine.core_units(mut vm: Machine, text: str, mut mark: u32, line: u64) -> u64 fails { Issue } {
+    if text.len() < 256 { return vm.js_length_cached(text, line)? }
+    if mark == 0 || mark != vm.utf16_cache.mark || text.len() != vm.utf16_cache.text.len() {
+        if !vm.utf16_cache_ensure(text) { return vm.js_length_cached(text, line)? }
+        mark = vm.utf16_cache.mark
+    }
+    if vm.utf16_cache.len_known { return vm.utf16_cache.utf16_len }
+    vm.utf16_cache.lent = true
+    defer { vm.utf16_cache.lent = false }
+    vm.js_length_cached(text, line)?
+}
+
 @inline(never)
 priv fn Machine.core_index(mut vm: Machine, p: Program, a: u64, b: u64, c: u64, node: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    if vm.core.regs[b].kind == Kind.String && vm.core.regs[c].kind == Kind.Number && vm.core_text(b) {
+    let line = p.nodes[node].line
+    if vm.core.regs[b].textual() {
         let x = vm.core.regs[c].number
-        if x >= 0.0 && x < vm.utf16_cache.first_non_ascii.to_f64() && x == x.trunc() {
+        if vm.core.regs[c].kind == Kind.Number && x >= 0.0 && x == x.trunc() && x < 4294967295.0 {
             let i = x.to_u64()
-            vm.core.regs[a] = Value { kind: Kind.String, text: vm.core.regs[b].text[i..i + 1].clone() }
-            return
+            if vm.core.regs[b].ascii() && i < vm.core.regs[b].text.len() {
+                let found = vm.core.regs[b].text[i..i + 1].clone()
+                vm.core.regs[a] = Value { kind: Kind.String, text: move found }
+                return
+            }
+            let (text, mark) = vm.core_lift(b)
+            let unit: Option<str> = {
+                defer { vm.core_lower(b, move text, mark) }
+                if vm.core_ascii(text, mut mark) { if i < text.len() { .Some(text[i..i + 1].clone()) } else { .None } }
+                else { vm.core_unit_at(text, mut mark, i, line)? }
+            }
+            if unit is .Some(found) {
+                vm.core.release(b)
+                vm.core.regs[a] = Value { kind: Kind.String, text: found }
+                return
+            }
         }
+        vm.core_keep()
     }
-    vm.core.regs[a] = vm.index_value(p, node, vm.core.regs[b].clone(), vm.core.regs[c].clone(), p.nodes[node].line)?
+    vm.core.regs[a] = vm.index_value(p, node, vm.core.regs[b].clone(), vm.core.regs[c].clone(), line)?
+}
+
+// One unit of a text with other characters. None is left to the general path.
+priv fn Machine.core_unit_at(mut vm: Machine, text: str, mut mark: u32, i: u64, line: u64) -> Option<str> fails { Issue } {
+    if text.len() < 256 {
+        let .Some(c) = js_unit_at(text, i, false) else { return .None }
+        return .Some(unit_string(c).text)
+    }
+    let size = vm.core_units(text, mut mark, line)?
+    if i >= size || mark == 0 || mark != vm.utf16_cache.mark || vm.utf16_cache.has_unit_prefix { return .None }
+    vm.utf16_cache.lent = true
+    defer { vm.utf16_cache.lent = false }
+    vm.utf16_unit_at_cached(text, i, line)?
+}
+
+// String methods that read a part of their receiver, numbered behind the
+// other calls without a function value.
+priv const CORE_TEXT: u64 = 16
+
+priv fn text_method(name: str, count: u64) -> u32 {
+    let code = match name {
+        "charCodeAt" => 16u32, "codePointAt" => 17u32, "charAt" => 18u32, "at" => 19u32,
+        "slice" => 20u32, "substring" => 21u32, "startsWith" => 22u32, "indexOf" => 23u32,
+        _ => return 0,
+    }
+    if count <= 2 && (code < 22 || count != 0) { code } else { 0 }
+}
+
+// Call such a method. Returns false before any effect if it needs the
+// general path, for example to convert an argument.
+@inline(never)
+priv fn Machine.core_text_call(mut vm: Machine, p: Program, a: u64, row: u64, count: u64, node: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let n = p.nodes[node]
+    let code = vm.core.regs[row].index
+    let needle = code >= 22
+    for i in 0..count {
+        let kind = vm.core.regs[row + 2 + i].kind
+        if needle && i == 0 { if kind != Kind.String { return false } }
+        else if !(kind is .Number | .Undefined) { return false }
+    }
+    vm.call_at(n)
+    let (text, mark) = vm.core_lift(row + 1)
+    let found: Option<Value> = {
+        defer { vm.core_lower(row + 1, move text, mark) }
+        if vm.core_ascii(text, mut mark) { .Some(vm.core_text_part(text, code, row + 2, count, n.line)?) }
+        else { vm.core_text_other(p, text, mut mark, p.nodes[n.children[0]].text, row + 2, count, n.line)? }
+    }
+    let .Some(value) = found else { return false }
+    vm.core.release(row + 1)
+    if value.kind == Kind.Number { vm.core.set_number(a, value.number) } else { vm.core.regs[a] = move value }
+    true
+}
+
+priv fn Core.option(c: Core, at: u64, given: bool) -> Option<f64> {
+    if given && c.regs[at].kind == Kind.Number { .Some(c.regs[at].number) } else { .None }
+}
+
+// The methods on a text whose indices are byte offsets. They cost the same as
+// in string_method.
+priv fn Machine.core_text_part(mut vm: Machine, text: str, code: u64, at: u64, count: u64, line: u64) -> Value fails { Issue } {
+    let n = text.len()
+    if code < 20 {
+        let x = vm.core.option(at, count > 0) ?? 0.0
+        x = if x.is_nan() { 0.0 } else { x.trunc() }
+        if code == 19 && x < 0.0 { x += n.to_f64() }
+        if !(x >= 0.0 && x < n.to_f64()) { return if code == 16 { number(std.f64.NAN) } else if code == 18 { string("") } else { Value {} } }
+        vm.tick(line)?
+        let i = x.to_u64()
+        if code < 18 { return number(text.byte(i).to_f64()) }
+        vm.charge(2, line)?
+        return Value { kind: Kind.String, text: text[i..i + 1].clone() }
+    }
+    if code < 22 {
+        let first = vm.core.option(at, count > 0)
+        let second = vm.core.option(at + 1, count > 1)
+        let from = if code == 20 { slice_bound(first, 0, n) } else { clamped_bound(first, 0, n) }
+        let to = if code == 20 { slice_bound(second, n, n) } else { clamped_bound(second, n, n) }
+        if code == 21 && from > to { let low = to; to = from; from = low }
+        if from >= to { vm.charge(1, line)?; return string("") }
+        vm.charge(to - from + 1, line)?
+        return Value { kind: Kind.String, text: text[from..to].clone(), text_mark: CORE_ASCII }
+    }
+    let pos = clamped_bound(vm.core.option(at + 1, count > 1), 0, n)
+    let size = vm.core.regs[at].text.len()
+    if code == 22 {
+        if size == 0 { return boolean(true) }
+        vm.spend_steps(n / 64 + 1, line)?
+        return boolean(size <= n - pos && text[pos..pos + size] == vm.core.regs[at].text)
+    }
+    if size == 0 { return number(pos.to_f64()) }
+    if pos >= n || !vm.core.regs[at].text.is_ascii() { return number(-1.0) }
+    vm.spend_steps((n - pos) / 64 + 1, line)?
+    let found = try { text[pos..n].find(vm.core.regs[at].text)? } catch { std.NotFound { .. } => return number(-1.0) }
+    number((pos + found).to_f64())
+}
+
+// The same on any other text, through the UTF-16 cache if it is long.
+priv fn Machine.core_text_other(mut vm: Machine, p: Program, text: str, mut mark: u32, name: str, at: u64, count: u64, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if text.len() >= 256 {
+        let _ = vm.core_units(text, mut mark, line)?
+        if mark == 0 || mark != vm.utf16_cache.mark || vm.utf16_cache.has_unit_prefix { return .None }
+    } else if text.contains(UNIT_PREFIX) { return .None }
+    let args: Vec<Value> = []
+    for i in 0..count { args.push(vm.core.regs[at + i].clone()) }
+    vm.utf16_cache.lent = text.len() >= 256
+    defer { vm.utf16_cache.lent = false }
+    if name == "startsWith" { return .Some(vm.string_search(p, text, name, args, line)?) }
+    .Some(vm.string_method(text, name, args, line)?)
 }
 
 @inline(never)
@@ -2277,11 +2437,15 @@ priv const CORE_DIRECT: u64 = 3
 priv const CORE_SHOW: u64 = 4
 
 @inline(never)
-priv fn Machine.core_method(mut vm: Machine, p: Program, a: u64, count: u64, node: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+priv fn Machine.core_method(mut vm: Machine, p: Program, a: u64, quick: u64, count: u64, node: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let id = p.nodes[node].children[0]
     let prop = p.nodes[id]
     let line = p.nodes[node].line
     if vm.core.regs[a + 1].kind == Kind.Object && vm.core_field(a, a + 1, id, prop.text) && !vm.direct_method(vm.core.regs[a + 1], prop.text) { return }
+    if quick != 0 && vm.core.regs[a + 1].textual() {
+        if vm.changed_prototype(string(""), prop.text).is_none() { vm.core.regs[a] = Value { kind: Kind.Pending, index: quick }; return }
+        vm.core_keep()
+    }
     let base = vm.core.regs[a + 1].clone()
     let special = match base.kind {
         .BigInt => if prop.text == "toString" && count == 1 { CORE_SHOW } else { 0u64 },
@@ -2346,6 +2510,10 @@ priv fn Machine.core_push(mut vm: Machine, p: Program, u: u64, out: u64, row: u6
 // Every other call, with its arguments behind the receiver.
 @inline(never)
 priv fn Machine.core_invoke(mut vm: Machine, p: Program, a: u64, row: u64, count: u64, node: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.core.regs[row].kind == Kind.Pending && vm.core.regs[row].index >= CORE_TEXT {
+        if vm.core_text_call(p, a, row, count, node)? { return }
+        vm.core.regs[row] = Value { kind: Kind.Pending, text: p.nodes[p.nodes[node].children[0]].text.clone() }
+    }
     if !vm.core.held.is_empty() { vm.core_keep() }
     let args = vm.argument_pool.pop() ?? Vec.with_capacity<Value>(count)
     defer { args.clear(); vm.argument_pool.push(move args) }
