@@ -67,6 +67,18 @@ class MapSetPropsAndProxy(unittest.TestCase):
             console.log(Object.keys(mm).join(","), Object.hasOwn(mm, "add"), Object.hasOwn(mm, "size"));
         """, "2 1,2 3\n2 2\n1 false\nadd,remove true false\n")
 
+    def test_collections_with_a_proxy_as_prototype(self):
+        self.compare("""
+            for (const make of [() => new Map([[1, 2]]), () => new Set([1])]) {
+                const log = [], c = make(), deep = make(), proto = Object.getPrototypeOf(c);
+                const proxy = new Proxy(proto, { get(t, k, r) { log.push(String(k), r === c); return Reflect.get(t, k, r); } });
+                Object.setPrototypeOf(c, proxy);
+                Object.setPrototypeOf(deep, Object.create(new Proxy(proto, {})));
+                c.own = 1;
+                console.log(c.has(1), c.size, c.missing, c.own, log.join(), deep.has(1), deep.size);
+            }
+        """, "true 1 undefined 1 has,true,size,true,missing,true true 1\n" * 2)
+
     def test_map_set_weak_own_props_and_fields_isolation(self):
         self.compare("""
             const m = new Map([["foo", 10], ["bar", 20]]);

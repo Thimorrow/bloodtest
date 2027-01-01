@@ -1040,7 +1040,9 @@ class CoreScopes(unittest.TestCase):
     def run_js(self, binary, source, name="case.js", *flags):
         with tempfile.TemporaryDirectory() as root:
             (Path(root) / name).write_text(source, encoding="utf-8")
-            return subprocess.run([binary, *flags, name], cwd=root, capture_output=True, text=True, timeout=60)
+            result = subprocess.run([binary, *flags, name], cwd=root, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result
 
     def check(self, cases, strict):
         calls = "".join(f"CASE({json.dumps(name)}, function () {{{body}}});\n" for name, body, *_ in cases)
@@ -1085,6 +1087,24 @@ class CoreScopes(unittest.TestCase):
                     with self.subTest(binary=str(binary), strict=strict):
                         result = self.run_js(binary, ('"use strict";' if strict else "") + source)
                         self.assertEqual(result.stdout, expected, result.stderr)
+
+    def test_constructor_errors_name_the_line_of_the_call(self):
+        source = """class A {}
+            class One extends A { constructor() { if (false) super(); return 1; } }
+            class None extends A { constructor() { if (false) super(); } }
+            function one() {
+                return new One();
+            }
+            function none() {
+                return new None();
+            }
+            for (const make of [one, none]) for (let i = 0; i < 4; i++) try { make(); } catch (e) {
+                console.log(e.stack.split("\\n").some(line => line.includes(`case.js:${make === one ? 5 : 8}:`)), /case.js:1:/.test(e.stack));
+            }
+        """
+        for binary in ([NODE, BLOODJS] if NODE else [BLOODJS]):
+            with self.subTest(binary=str(binary)):
+                self.assertEqual(self.run_js(binary, source).stdout, "true false\n" * 8)
 
     def test_collections_keep_registers(self):
         result = self.run_js(BLOODJS, GC, "case.test.mjs", "--test", "--json")

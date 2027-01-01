@@ -50,6 +50,17 @@ class HappyDOMConfig(ViteProject, unittest.TestCase):
     def config(self, test):
         self.write("vite.config.ts", "export default {test:{globals:true," + test + "}}")
 
+    def test_environment_does_not_choose_files_for_the_project(self):
+        self.write("vite.config.ts", """export default {resolve:{extensions:[".js",".ts"]},
+          test:{globals:true,environment:"happy-dom"}}""")
+        self.write("node_modules/happy-dom/index.js", 'import {value} from "./value"; globalThis.seen = value;\n' + self.MODULE)
+        for ending in ("js", "ts"):
+            self.write(f"node_modules/happy-dom/value.{ending}", f'export const value = "{ending}"')
+        self.write("node_modules/happy-dom/check.js", 'export {value} from "./value"')
+        self.write("src/a.test.ts", """import {value} from "../node_modules/happy-dom/check.js"
+          test("own order", () => { expect(value).toBe("js") })""")
+        self.cli("src/a.test.ts")
+
     def test_options_isolation_and_dependency_reload(self):
         self.config("""environment:"happy-dom",setupFiles:["./setup.ts"],environmentOptions:{
           jsdom:{runScripts:"dangerously"},
