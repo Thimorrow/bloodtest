@@ -19,6 +19,9 @@ endif
 # needs ld.lld for this and otherwise builds without it.
 ifneq ($(LTO_LINKER),)
 RELEASE = --lto=thin --opt=3
+ifeq ($(PLATFORM),Linux)
+export BLOOD_CC ?= $(CURDIR)/tools/linux/clang
+endif
 endif
 # PGO=1 builds bloodtest twice, the second time with a profile of
 # benchmarks/training.mjs. This needs llvm-profdata and, on Linux, the profile
