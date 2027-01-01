@@ -120,6 +120,22 @@ export default defineConfig({ test: { globals: true, include: ["test/*.test.ts"]
                 for key in ("errors", "logs"):
                     self.assertEqual(sorted(batch[key]), sorted(x for r in alone.values() for x in r[key]))
 
+    def test_known_paths_follow_their_directory_and_written_files(self):
+        self.write({f"{d}/value.js": f'export const value = "{d}";' for d in ("a", "b")})
+        self.write({f"{d}/{n}.test.ts": f"""import {{ test, expect }} from "vitest"; import {{ value }} from "./value";
+test("value", () => {{ expect(value).toBe("{d}"); }});""" for d in ("a", "b") for n in range(3)})
+        for flags in (["--serial"], []):
+            with self.subTest(flags=flags):
+                data = self.run_files(*flags, "a", "b")
+                self.assertEqual((data["passed"], data["failed"]), (6, 0), data)
+        # The second file finds what the first one wrote, as if it ran alone.
+        self.write({"c/value.js": 'export const value = "old";'})
+        self.write({f"c/{n}.test.ts": """import { test, expect } from "vitest"; import { writeFileSync } from "node:fs";
+import { value } from "./value";
+test("value", () => { console.log(value); writeFileSync(new URL("./value.ts", import.meta.url), 'export const value = "new";'); });""" for n in range(2)})
+        data = self.run_files("--serial", "c")
+        self.assertEqual((data["passed"], [line.split(" > ")[1] for line in data["logs"]]), (2, ["old", "new"]), data)
+
     def test_node_limit_ignores_modules_of_other_files(self):
         # Each file fits on its own, whatever its worker holds from others.
         wide = "export const a = [" + "0," * 120000 + "];\nexport function size() { return a.length; }\n"

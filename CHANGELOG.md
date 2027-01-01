@@ -12,12 +12,14 @@
 - Passing assertions and small tests take a shorter path in BloodJS. A file with 200,000 `expect` calls needs about half the instructions. Large projects change little.
 - Calls of small functions and of `Math.max`, `Math.floor` and the like need fewer instructions in BloodJS, above all in CommonJS modules of a test. A plain call takes about 40% fewer.
 - `bind` in BloodJS leaves the name and length of the new function until something reads them, and instances of derived classes get new fields on a shorter path. zod needs about 25% fewer instructions.
+- Callbacks of `map`, `filter`, `forEach`, `reduce`, `Array.from`, `sort` and of the `forEach` of Maps and Sets start directly in translated code in BloodJS, and short Maps find their keys without encoding them.
+- `sort` and `toSorted` in BloodJS call the comparator with the same pairs in the same order as Node, and only once per element for a sorted list. Stack traces name the right column of `list.map(...)` and similar calls after the first element, too.
+- A BloodJS worker remembers where relative imports lead until a test writes files, and a single run no longer checks every loaded file again at its end. 256 small test files need about 25% fewer instructions.
 - On Linux, `bloodtest --blood` starts the Go runtime only when it needs it, and the programs load at a fixed address. A small test file takes about half the wall time and a third of the CPU time of before (Linux x86-64, one fresh process per run). Parallel files look up the `package.json` of their directory once.
 - Building needs Blood 0.0.30.
 
 ## 0.3.0
 
-- `sort` and `toSorted` in BloodJS call the comparator with the same pairs in the same order as Node, and only once per element for a sorted list. Stack traces name the right column of `list.map(...)` and similar calls after the first element, too.
 - Assertion chains in BloodJS follow Chai 6, so `expect(list).to.be.an("array").that.includes(3)` checks the list. Some wrong chains passed before.
 - `toStrictEqual` in BloodJS tells a `Buffer` from a `Uint8Array`, as in Vitest and Jest. Tests that mix the two fail now.
 - BloodJS reports output that a test writes through `process.stdout`, `pipe(process.stdout)` or the descriptors 1 and 2. It used to get lost.
