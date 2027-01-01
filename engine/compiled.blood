@@ -1478,6 +1478,7 @@ priv fn Machine.core_prepare(mut vm: Machine, p: Program, id: u64, body: u64) ->
     if unit == CORE_NEVER { std.u64.MAX } else { unit.to_u64() }
 }
 
+@inline(always)
 priv fn Value.call_name(target: Value, f: Node) -> str {
     if target.text.starts_with("name:") { target.text[5..target.text.len()].clone() } else { f.text.clone() }
 }
@@ -1674,6 +1675,7 @@ priv fn Machine.core_unwind(mut vm: Machine, p: Program, bottom: u64, floor: u64
 }
 
 // Run until the activation at the bottom returns.
+@overflow(wrap)
 priv fn Machine.core_loop(mut vm: Machine, p: Program, bottom: u64, mut span: GcSpan) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let last = vm.core.frames[vm.core.frames.len() - 1]
     let pc = last.pc
@@ -1811,7 +1813,7 @@ priv fn Machine.core_loop(mut vm: Machine, p: Program, bottom: u64, mut span: Gc
                     else { vm.core.regs[a] = vm.heap[list].items[i].clone() }
                 } else { vm.core_index(p, a, b, c, node)? }
             },
-            .SetField => vm.core_set_field(p, a, b, op, scope)?,
+            .SetField => vm.core_set_field(p, a, b, pc - 1, scope)?,
             .SetIndex => {
                 let c = base + op.c.to_u64()
                 let i = vm.element_slot(vm.core.regs[a], vm.core.regs[c])
@@ -1838,9 +1840,21 @@ priv fn Machine.core_loop(mut vm: Machine, p: Program, bottom: u64, mut span: Gc
                 }
             },
             .Return | .Nothing => {
-                let result = if op.code == CoreCode.Nothing { Value {} } else { vm.core.take(b) }
                 let current = vm.core.frames.len() - 1
                 let frame = vm.core.frames[current]
+                if current != bottom && frame.root == std.u64.MAX && !frame.construct && op.code == CoreCode.Return &&
+                    vm.core.regs[b].kind == Kind.Number && vm.core.scopes.len() == frame.scopes && vm.core.tries.len() == frame.tries {
+                    let x = vm.core.regs[b].number
+                    vm.pop_frame()
+                    vm.core.frames.truncate(current)
+                    let caller = vm.core.frames[current - 1]
+                    pc = caller.pc
+                    base = caller.base
+                    scope = caller.scope
+                    vm.core.set_number(frame.out, x)
+                    continue
+                }
+                let result = if op.code == CoreCode.Nothing { Value {} } else { vm.core.take(b) }
                 if frame.construct { result = vm.core_constructed(result, p.nodes[node].line)? }
                 if frame.root != std.u64.MAX || vm.core.scopes.len() > frame.scopes || vm.core.tries.len() > frame.tries { vm.core_leave(p, true) }
                 else {
@@ -1861,11 +1875,11 @@ priv fn Machine.core_loop(mut vm: Machine, p: Program, bottom: u64, mut span: Gc
             },
             .Poll => vm.gc_poll(mut span, scope),
             .Charge => vm.core_spend(p, op.b.to_u64(), node)?,
-            .Enter | .Leave | .Turn | .Separate => { scope = vm.core_scope(p, op, scope)? },
-            .Exec | .Done | .Iterate | .Next | .Unit => { if vm.core_ask(p, op, base, scope)? { pc = if op.code == CoreCode.Unit { pc + 1 } else { op.c.to_u64() } } },
+            .Enter | .Leave | .Turn | .Separate => { scope = vm.core_scope(p, pc - 1, scope)? },
+            .Exec | .Done | .Iterate | .Next | .Unit => { if vm.core_ask(p, pc - 1, base, scope)? { pc = if op.code == CoreCode.Unit { pc + 1 } else { op.c.to_u64() } } },
             .Try => vm.core.tries.push(CoreTry { frame: vm.core.frames.len() - 1, scopes: vm.core.scopes.len(), pc: op.c.to_u64(), reg: a, scope, iterator: false, line: 0 }),
             .EndTry => vm.core.tries.truncate(vm.core.tries.len() - op.b.to_u64()),
-            _ => vm.core_rare(p, op, base, scope)?,
+            _ => vm.core_rare(p, pc - 1, base, scope)?,
         }
     }
     Value {}
@@ -2041,7 +2055,8 @@ priv fn Machine.core_index(mut vm: Machine, p: Program, a: u64, b: u64, c: u64, 
 }
 
 @inline(never)
-priv fn Machine.core_set_field(mut vm: Machine, p: Program, a: u64, b: u64, op: CoreOp, scope: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+priv fn Machine.core_set_field(mut vm: Machine, p: Program, a: u64, b: u64, pc: u64, scope: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let op = vm.core.ops[pc]
     let node = op.node.to_u64()
     let base = vm.core.regs[a].index
     if op.flag && vm.core.regs[a].kind == Kind.Object && vm.core.regs[a].realm == vm.realm && base >= vm.prior_heap && base != vm.object_proto.index &&
@@ -2126,6 +2141,16 @@ priv fn Machine.core_push(mut vm: Machine, p: Program, u: u64, out: u64, row: u6
     }
     let target = vm.core.regs[row]
     let unit = vm.core.units[u]
+    if !unit.scoped && !unit.rest && (!unit.own_this || vm.scopes[target.scope].strict) {
+        let f = p.nodes[target.index]
+        let closure = target.scope
+        vm.frames.push(CallFrame { name: target.call_name(f), node: unit.node, scope: closure, line: n.line, column: if n.label > 0 { n.label } else { 1 }, identity: target.number.to_u64(), regs: row })
+        vm.core.frames.push(CoreFrame { pc: unit.start, base: row, scope: closure, unit: u, out, scopes: vm.core.scopes.len(), tries: vm.core.tries.len(), root: std.u64.MAX })
+        vm.core.reserve(row + unit.regs)
+        for i in count..unit.params { vm.core.regs[row + 2 + i] = Value {} }
+        vm.core_spend(p, unit.cost, unit.node)?
+        return
+    }
     let start = CoreStart {
         unit: u, base: row, out, given: if unit.rest { count } else { std.num.min(count, unit.params) }, closure: target.scope, line: n.line,
         name: target.call_name(p.nodes[target.index]), identity: target.number.to_u64(),
@@ -2174,7 +2199,8 @@ priv fn Machine.core_finish(mut vm: Machine, p: Program, row: u64, args: Vec<Val
 // Everything that is rare or slow enough for a second dispatch.
 
 @inline(never)
-priv fn Machine.core_scope(mut vm: Machine, p: Program, op: CoreOp, scope: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+priv fn Machine.core_scope(mut vm: Machine, p: Program, pc: u64, scope: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let op = vm.core.ops[pc]
     match op.code {
         .Enter | .Separate => {
             let inner = vm.enter(scope, 0)?
@@ -2196,7 +2222,8 @@ priv fn Machine.core_scope(mut vm: Machine, p: Program, op: CoreOp, scope: u64) 
 }
 
 @inline(never)
-priv fn Machine.core_ask(mut vm: Machine, p: Program, op: CoreOp, base: u64, scope: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+priv fn Machine.core_ask(mut vm: Machine, p: Program, pc: u64, base: u64, scope: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let op = vm.core.ops[pc]
     let a = base + op.a.to_u64()
     let b = base + op.b.to_u64()
     let node = op.node.to_u64()
@@ -2265,7 +2292,8 @@ priv fn core_inferred(p: Program, b: u32) -> str {
 }
 
 @inline(never)
-priv fn Machine.core_rare(mut vm: Machine, p: Program, op: CoreOp, base: u64, scope: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+priv fn Machine.core_rare(mut vm: Machine, p: Program, pc: u64, base: u64, scope: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let op = vm.core.ops[pc]
     let a = base + op.a.to_u64()
     let b = base + op.b.to_u64()
     let c = base + op.c.to_u64()
