@@ -15,6 +15,7 @@
 - Callbacks of `map`, `filter`, `forEach`, `reduce`, `Array.from`, `sort` and of the `forEach` of Maps and Sets start directly in translated code in BloodJS, and short Maps find their keys without encoding them.
 - `sort` and `toSorted` in BloodJS call the comparator with the same pairs in the same order as Node, and only once per element for a sorted list. Stack traces name the right column of `list.map(...)` and similar calls after the first element, too.
 - A BloodJS worker remembers where relative imports lead until a test writes files, and a single run no longer checks every loaded file again at its end. 256 small test files need about 25% fewer instructions.
+- Errors about frozen objects and properties without a setter name the class and the property in BloodJS, as in Node.
 - On Linux, `bloodtest --blood` starts the Go runtime only when it needs it, and the programs load at a fixed address. A small test file takes about half the wall time and a third of the CPU time of before (Linux x86-64, one fresh process per run). Parallel files look up the `package.json` of their directory once.
 - Building needs Blood 0.0.30.
 
