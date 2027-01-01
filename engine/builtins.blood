@@ -1868,6 +1868,7 @@ fn Machine.member(vm: Machine, base: Value, key: str, line: u64) -> Value fails 
 
 // A custom matcher can return a promise. Every other assertion is undefined.
 fn Machine.assertion(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64, settled: bool = false) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.passes_plainly(target, args) { return Value {} }
     let start = vm.sample_answers()
     defer vm.forget_answers(start)
     while true {
@@ -1878,6 +1879,52 @@ fn Machine.assertion(mut vm: Machine, p: Program, target: Value, args: Vec<Value
         }
     }
     Value {}
+}
+
+// Most assertions pass and need neither user code nor a text. Everything
+// else, including each failure, takes the full path as if this had not run.
+priv fn Machine.passes_plainly(mut vm: Machine, target: Value, args: Vec<Value>) -> bool {
+    if target.scope != 0 || args.len() > 1 || vm.offline.modules.contains("expect.matchers") { return false }
+    let api = vm.heap[target.index].expect_api
+    let actual = vm.heap[target.index].items[0]
+    let inverted = target.number == 1.0
+    if args.is_empty() {
+        let check = match target.text {
+            "toBeTruthy" => actual.truth(),
+            "toBeFalsy" => !actual.truth(),
+            "toBeNull" => actual.kind == Kind.Null,
+            "toBeDefined" => actual.kind != Kind.Undefined,
+            "toBeUndefined" => actual.kind == Kind.Undefined,
+            _ => return false,
+        }
+        return check != inverted
+    }
+    let expected = args[0]
+    let strict = target.text == "toStrictEqual"
+    if strict || target.text == "toEqual" {
+        if !((actual.kind is .Object | .Array) || actual.primitive()) || !((expected.kind is .Object | .Array) || expected.primitive()) { return false }
+        let steps = vm.steps
+        let stack: Vec<(u64, u64)> = []
+        let options = matcher_bytes(vm.buffers, vm.views, vm.error_fields, strict && !vm.bun_host)
+        let equal = try {
+            deep_equal(vm.heap, vm.locals, vm.date_times, actual, expected, api.equality(strict), mut vm.steps, mut stack, .Some(options))?
+        } catch { Issue { .. } => inverted }
+        if equal == inverted { vm.steps = steps }
+        return equal != inverted
+    }
+    let check = match target.text {
+        "toBe" => actual.same(expected, true),
+        "toHaveLength" => {
+            if actual.kind != Kind.Array || expected.kind != Kind.Number || expected.number < 0.0 || expected.number.trunc() != expected.number { return false }
+            vm.heap[actual.index].array_length().to_f64() == expected.number
+        },
+        "toContain" => {
+            if api != ExpectAPI.Shared || actual.kind != Kind.Array { return false }
+            for item in vm.heap[actual.index].items { if item.same(expected, false) { break true } } else { false }
+        },
+        _ => return false,
+    }
+    check != inverted
 }
 
 priv fn Machine.check_assertion(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64, settled: bool) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -1949,7 +1996,7 @@ priv fn Machine.check_assertion(mut vm: Machine, p: Program, target: Value, args
     if name == "toBeCloseTo" { check = jest_close(actual, args, line)? }
     else if name == "toHaveProperty" { check = vm.has_property(p, actual, args, api, line)? }
     else if name == "toThrow" && target.scope == 2 && !actual.callable() { check = vm.resolved_throw(p, actual, args, line)? }
-    else if name == "toThrow" { check = vm.check_throw(p, actual, args, line, mut thrown)? }
+    else if name == "toThrow" { check = vm.check_throw(p, actual, args, line, mut thrown, neg)? }
     else if name == "toBeTruthy" || name == "toBeFalsy" || name == "toBeNull" || name == "toBeDefined" || name == "toBeUndefined" || name == "toBeNaN" {
         if !args.is_empty() { fail Issue { line, message: "$name expects no arguments" } }
         if name == "toBeTruthy" { check = actual.truth() }
@@ -1960,10 +2007,8 @@ priv fn Machine.check_assertion(mut vm: Machine, p: Program, target: Value, args
         if name == "toBeNaN" { check = actual.kind == Kind.Number && actual.number.is_nan() }
     } else {
         // A missing expectation means undefined.
-        let bare: Vec<Value> = [Value {}]
-        let args = if args.is_empty() && (name is "toBe" | "toEqual" | "toStrictEqual") { bare } else { args }
-        if args.len() != 1 && !((name is "toBe" | "toEqual" | "toStrictEqual") && args.len() == 2 && args[1].kind == Kind.String) { fail Issue { line, message: "$name requires one argument" } }
-        let expected = args[0]
+        if args.len() != 1 && !((name is "toBe" | "toEqual" | "toStrictEqual") && (args.is_empty() || (args.len() == 2 && args[1].kind == Kind.String))) { fail Issue { line, message: "$name requires one argument" } }
+        let expected = offline_arg(args, 0)
         if name == "toBe" { check = actual.same(expected, true) }
         else if name == "toBeInstanceOf" { check = vm.vitest_instance(p, actual, expected, line)? }
         else if name == "toMatchObject" { check = vm.jest_subset_with(p, actual, expected, api, line)? }
@@ -2099,6 +2144,15 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
     }
     if vm.routed_call(p, target, args, line, receiver, tail)? is .Some(value) { return value }
     let name = target.text
+    if framework_call(name) {
+        match name {
+            "expect" => return vm.expectation(.Shared, args, line)?,
+            "jest.expect" => return vm.expectation(.Jest, args, line)?,
+            "bun.expect" => return vm.bun_expect(name, args, line)?,
+            "jest.test" => return vm.vitest_register(p, target, args, line)?,
+            _ => if vm.vitest || vm.rstest { return vm.vitest_register(p, target, args, line)? },
+        }
+    }
     if name == "Boolean" { return boolean(!args.is_empty() && args[0].truth()) }
     if name.starts_with("RegExp.") {
         if vm.wrapper_storage(receiver) is .Some(data) && data.kind == Kind.Pattern {
@@ -2537,7 +2591,6 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
             else if name == "chai.fail" { "expect.fail()" } else { "Reached an unreachable code path" }
         fail Issue { line, message, thrown: true }
     }
-    if name == "jest.expect" { return vm.expectation(.Jest, args, line)? }
     if name == "jest.done" { return vm.jest_done(target, args, line)? }
     if name.starts_with("jest.hook.") {
         vm.register_hook(p, name["jest.hook.".len()..], args, line, true)?
@@ -2548,7 +2601,7 @@ fn Machine.host_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
         let noun = if missing == 1 { "argument" } else { "arguments" }
         fail Issue { line, message: "Not enough arguments supplied for given headings: Missing $missing $noun", thrown: true }
     }
-    if name == "jest.test" || name.starts_with("jest.test.") { return vm.vitest_register(p, target, args, line)? }
+    if name.starts_with("jest.test.") { return vm.vitest_register(p, target, args, line)? }
     if name.starts_with("bun.Glob.") { return vm.bun_glob_call(p, receiver, name, args, line)? }
     if name.starts_with("bun.file.") { return vm.bun_file_read(p, receiver, name, args, line)? }
     if name.starts_with("bun.CryptoHasher.prototype.") {
