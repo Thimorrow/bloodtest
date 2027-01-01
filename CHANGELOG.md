@@ -8,6 +8,7 @@
 - BloodJS reads source files and searches, compares and trims text in blocks of 16 or 32 bytes. Large sources load with about 30% fewer instructions.
 - Two halves of a surrogate pair that meet through `join`, `concat`, `repeat`, `replace`, `replaceAll` or `String.raw` form one character in BloodJS.
 - Arrays, Maps and Sets in BloodJS follow a prototype set with `Object.setPrototypeOf` and methods added to or deleted from their prototypes. A call of a missing method throws the `TypeError` of Node.
+- A BloodJS worker keeps the syntax trees of shared modules for its next test file. 256 small files need about 44% less CPU time on Linux. Every file still links and evaluates its own modules.
 - Building needs Blood 0.0.30.
 
 ## 0.3.0
