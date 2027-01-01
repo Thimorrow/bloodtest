@@ -116,23 +116,76 @@ fn is_js_whitespace(c: std.text.Char) -> bool {
         c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
 }
 
+@inline(always)
+priv fn is_ascii_js_ws(b: u8) -> bool {
+    b == 0x20 || (b >= 0x09 && b <= 0x0d)
+}
+
+@overflow(wrap)
 priv fn js_trim(text: str, trim_left: bool, trim_right: bool) -> str {
+    let b: [u8] = text
     let start = 0u64
-    let end = text.len()
-    if trim_left {
-        while start < end {
-            let ch = std.text.decode_char(text, start)
-            if !is_js_whitespace(ch.c) { break }
-            start += ch.len
+    let end = b.len
+    if trim_left && start < end {
+        let first = b[start]
+        if first <= 0x20 || first >= 0x80 {
+            let v_sp = std.simd.u8x16.splat(0x20u8)
+            let v_false = std.simd.boolx16.splat(false)
+            while start < end {
+                let c = b[start]
+                if c < 0x80 {
+                    if !is_ascii_js_ws(c) { break }
+                    start += 1
+                    if start + 16 <= end && is_ascii_js_ws(b[start]) {
+                        while start + 16 <= end {
+                            let v = std.simd.u8x16.load(b, start)
+                            let ws = (v == v_sp) | std.simd.u8x16.in_range(v, 0x09u8, 0x0du8)
+                            let non_ws = (ws == v_false).bitmask()
+                            if non_ws == 0u32 { start += 16; continue }
+                            start += non_ws.trailing_zeros().to_u64()
+                            break
+                        }
+                    }
+                    while start < end && is_ascii_js_ws(b[start]) { start += 1 }
+                } else {
+                    let ch = std.text.decode_char(text, start)
+                    if !is_js_whitespace(ch.c) { break }
+                    start += ch.len
+                }
+            }
         }
     }
-    if trim_right {
-        while end > start {
-            let at = end - 1
-            while at > start && (text.byte(at) & 0xC0) == 0x80 { at -= 1 }
-            let ch = std.text.decode_char(text, at)
-            if !is_js_whitespace(ch.c) { break }
-            end = at
+    if trim_right && end > start {
+        let last = b[end - 1]
+        if last <= 0x20 || last >= 0x80 {
+            let v_sp = std.simd.u8x16.splat(0x20u8)
+            let v_false = std.simd.boolx16.splat(false)
+            while end > start {
+                let c = b[end - 1]
+                if c < 0x80 {
+                    if !is_ascii_js_ws(c) { break }
+                    end -= 1
+                    if end >= start + 16 && is_ascii_js_ws(b[end - 1]) {
+                        while end >= start + 16 {
+                            let base = end - 16
+                            let v = std.simd.u8x16.load(b, base)
+                            let ws = (v == v_sp) | std.simd.u8x16.in_range(v, 0x09u8, 0x0du8)
+                            let non_ws = (ws == v_false).bitmask()
+                            if non_ws == 0u32 { end = base; continue }
+                            let hi = 31u64 - non_ws.leading_zeros().to_u64()
+                            end = base + hi + 1
+                            break
+                        }
+                    }
+                    while end > start && is_ascii_js_ws(b[end - 1]) { end -= 1 }
+                } else {
+                    let at = end - 1
+                    while at > start && (b[at] & 0xC0) == 0x80 { at -= 1 }
+                    let ch = std.text.decode_char(text, at)
+                    if !is_js_whitespace(ch.c) { break }
+                    end = at
+                }
+            }
         }
     }
     text[start..end].clone()
@@ -285,7 +338,14 @@ fn Machine.string_method(mut vm: Machine, text: str, name: str, args: Vec<Value>
     }
     if name == "toLocaleLowerCase" { return vm.string_locale_case(text, args, false, line)? }
     if name == "toLocaleUpperCase" { return vm.string_locale_case(text, args, true, line)? }
-    if name is "toLowerCase" | "toUpperCase" { return vm.string_locale_case(text, [], name == "toUpperCase", line)? }
+    if name is "toLowerCase" | "toUpperCase" {
+        if text.is_ascii() {
+            vm.charge(text.len() * 2 + 1, line)?
+            vm.spend_steps(text.len() / 64 + 1, line)?
+            return string(if name == "toUpperCase" { std.text.ascii_upper_str(text) } else { std.text.ascii_lower_str(text) })
+        }
+        return vm.string_locale_case(text, [], name == "toUpperCase", line)?
+    }
     if name is "trim" | "trimEnd" | "trimRight" | "trimStart" | "trimLeft" {
         vm.charge(text.len() + 1, line)?
         vm.spend_steps(text.len(), line)?
@@ -295,22 +355,36 @@ fn Machine.string_method(mut vm: Machine, text: str, name: str, args: Vec<Value>
     }
     if name == "replace" && args.len() == 2 && args[1].kind == Kind.String {
         let first = args[0]
-        let found: Option<(u64, u64)> = if first.kind == Kind.String {
-            try { let i = text.find(first.text)?; .Some((i, i + first.text.len())) } catch { std.NotFound { .. } => .None }
-        } else { fail Issue { line, message: "Unsupported search value" } }
-        if found is .Some(range) {
-            vm.charge(text.len(), line)?
-            let result = text[0..range.0].clone()
-            if args[1].text.contains("$$") {
+        if first.kind != Kind.String { fail Issue { line, message: "Unsupported search value" } }
+        let b: [u8] = text
+        let nb: [u8] = first.text
+        let n = b.len
+        let hit = if nb.len == 0 { 0u64 } else if nb.len == 1 { std.bytes.find_byte(b, 0, n, nb[0]) } else { std.bytes.find(b, 0, n, nb) }
+        if hit < n || nb.len == 0 {
+            let end_hit = hit + nb.len
+            vm.charge(n, line)?
+            let repl = args[1].text
+            if repl.contains("$$") {
+                let result = text[0..hit].clone()
                 // A literal search has byte offsets and only the full match.
                 let doc = RegexText { text }
-                vm.expand_replacement(mut result, doc, [], [range.0, range.1], args[1].text, line)?
-            } else {
-                vm.charge(args[1].text.len(), line)?
-                result.push(args[1].text)
+                vm.expand_replacement(mut result, doc, [], [hit, end_hit], repl, line)?
+                result.push(text[end_hit..n])
+                return string(result)
             }
-            result.push(text[range.1..text.len()])
-            return string(result)
+            vm.charge(repl.len(), line)?
+            let out_len = n - nb.len + repl.len()
+            if out_len <= 23 {
+                let result = text[0..hit].clone()
+                result.push(repl)
+                result.push(text[end_hit..n])
+                return Value { kind: Kind.String, text: result }
+            }
+            let out = std.text.Builder.with_capacity(out_len)
+            if hit > 0 { out.push_str(text[0..hit]) }
+            out.push_str(repl)
+            if end_hit < n { out.push_str(text[end_hit..n]) }
+            return Value { kind: Kind.String, text: out.finish() }
         }
         return string(text)
     }

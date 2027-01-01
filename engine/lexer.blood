@@ -43,19 +43,46 @@ priv fn lex_id_scalar(c: u32, first: bool) -> bool {
 // Consume a name, decoding Unicode escapes. An empty result consumes nothing.
 priv fn LexCursor.identifier(mut pos: LexCursor, s: str) -> (str, bool) fails { Issue } {
     let start = pos.at
-    let segment = pos.at
+    let b: [u8] = s
+    let n = b.len
+    if pos.at < n && lex_id_start(b[pos.at]) {
+        pos.at += 1
+        let v_lo = std.simd.u8x16.splat(0x20u8)
+        let v_us = std.simd.u8x16.splat('_')
+        let v_dl = std.simd.u8x16.splat('$')
+        let v_false = std.simd.boolx16.splat(false)
+        while pos.at + 16 <= n {
+            let v = std.simd.u8x16.load(b, pos.at)
+            let ok = std.simd.u8x16.in_range(v | v_lo, 'a', 'z') |
+                std.simd.u8x16.in_range(v, '0', '9') |
+                (v == v_us) | (v == v_dl)
+            let bad = (ok == v_false).bitmask()
+            if bad == 0u32 { pos.at += 16; continue }
+            pos.at += bad.trailing_zeros().to_u64()
+            break
+        }
+        if pos.at + 16 > n {
+            while pos.at < n && (lex_id_start(b[pos.at]) || std.text.is_ascii_digit(b[pos.at])) {
+                pos.at += 1
+            }
+        }
+        if pos.at == n || (b[pos.at] < 128 && b[pos.at] != '\\') {
+            return (s[start..pos.at].clone(), false)
+        }
+    }
+    let segment = start
     let text = ""
     let escaped = false
-    while pos.at < s.len() {
-        let b = s.byte(pos.at)
-        if lex_id_start(b) || (pos.at > start && std.text.is_ascii_digit(b)) { pos.at += 1; continue }
-        if b >= 128 {
+    while pos.at < n {
+        let byte = b[pos.at]
+        if lex_id_start(byte) || (pos.at > start && std.text.is_ascii_digit(byte)) { pos.at += 1; continue }
+        if byte >= 128 {
             let ch = std.text.decode_char(s, pos.at)
             if !lex_id_scalar(ch.c, pos.at == start) { break }
             pos.at += ch.len
             continue
         }
-        if b != '\\' || pos.mode is .Static { break }
+        if byte != '\\' || pos.mode is .Static { break }
         let first = pos.at == start
         text.push(s[segment..pos.at])
         pos.at += 1
@@ -70,6 +97,72 @@ priv fn LexCursor.identifier(mut pos: LexCursor, s: str) -> (str, bool) fails { 
     if !escaped { return (s[start..pos.at].clone(), false) }
     text.push(s[segment..pos.at])
     (text, true)
+}
+
+@overflow(wrap)
+priv fn count_js_newlines(b: [u8], from: u64, to: u64) -> u64 {
+    let i = from
+    let lines = 0u64
+    let v_lf = std.simd.u8x16.splat('\n')
+    let v_cr = std.simd.u8x16.splat('\r')
+    let v_e2 = std.simd.u8x16.splat(0xe2u8)
+    while i + 16 <= to {
+        let v = std.simd.u8x16.load(b, i)
+        let m_other = (v == v_cr) | (v == v_e2)
+        if !m_other.any() {
+            let m_lf = v == v_lf
+            if m_lf.any() { lines += m_lf.bitmask().popcount().to_u64() }
+            i += 16
+            continue
+        }
+        let block_end = i + 16
+        while i < block_end {
+            let c = b[i]
+            if c == '\n' {
+                lines += 1
+                i += 1
+            } else if c == '\r' {
+                lines += 1
+                i += if i + 1 < to && b[i + 1] == '\n' { 2 } else { 1 }
+            } else if c == 0xe2 && i + 2 < to && b[i + 1] == 0x80 && (b[i + 2] == 0xa8 || b[i + 2] == 0xa9) {
+                lines += 1
+                i += 3
+            } else {
+                i += 1
+            }
+        }
+    }
+    while i < to {
+        let c = b[i]
+        if c == '\n' {
+            lines += 1
+            i += 1
+        } else if c == '\r' {
+            lines += 1
+            i += if i + 1 < to && b[i + 1] == '\n' { 2 } else { 1 }
+        } else if c == 0xe2 && i + 2 < to && b[i + 1] == 0x80 && (b[i + 2] == 0xa8 || b[i + 2] == 0xa9) {
+            lines += 1
+            i += 3
+        } else {
+            i += 1
+        }
+    }
+    lines
+}
+
+priv fn LexCursor.skip_line_comment(mut pos: LexCursor, s: str, b: [u8]) {
+    let n = b.len
+    while pos.at < n {
+        let hit = std.bytes.find_byte3(b, pos.at, n, '\n', '\r', 0xe2u8)
+        pos.at = hit
+        if hit == n { return }
+        if b[hit] != 0xe2u8 {
+            let _ = pos.newline(s)
+            return
+        }
+        if pos.newline(s) { return }
+        pos.at += 1
+    }
 }
 
 priv fn lex_newline(s: str, at: u64) -> u64 {
@@ -92,37 +185,60 @@ fn LexCursor.newline(mut pos: LexCursor, s: str) -> bool {
 fn LexCursor.skip_trivia(mut pos: LexCursor, s: str) fails { Issue } {
     let first = pos.at == 0
     let previous_line = pos.line
-    while pos.at < s.len() {
-        let b = s.byte(pos.at)
-        if pos.newline(s) { continue }
-        if std.text.is_ascii_space(b) || b == 11 {
+    let b: [u8] = s
+    let n = b.len
+    while pos.at < n {
+        let c = b[pos.at]
+        if c == ' ' {
             pos.at += 1
-        } else if b >= 128 {
+            if pos.at < n && b[pos.at] == ' ' {
+                let v_sp = std.simd.u8x16.splat(' ')
+                while pos.at + 16 <= n {
+                    let m = (std.simd.u8x16.load(b, pos.at) != v_sp).bitmask()
+                    if m == 0u32 { pos.at += 16; continue }
+                    pos.at += m.trailing_zeros().to_u64()
+                    break
+                }
+                while pos.at < n && b[pos.at] == ' ' { pos.at += 1 }
+            }
+        } else if c == '\n' {
+            pos.at += 1
+            pos.line += 1
+        } else if c == '\r' {
+            pos.at += if pos.at + 1 < n && b[pos.at + 1] == '\n' { 2 } else { 1 }
+            pos.line += 1
+        } else if c == '\t' || c == 11 || c == 12 {
+            pos.at += 1
+        } else if c >= 128 {
+            if c == 0xe2 && pos.newline(s) { continue }
             let ch = std.text.decode_char(s, pos.at)
             if ch.c != 0xfeff && (!std.text.is_whitespace(ch.c) || ch.c == 0x85) { break }
             pos.at += ch.len
-        } else if !pos.jsx && (pos.mode is .JavaScript | .Eval) &&
+        } else if c == '/' && pos.at + 1 < n && (b[pos.at + 1] == '/' || b[pos.at + 1] == '*') {
+            if b[pos.at + 1] == '/' {
+                pos.at += 2
+                let start = pos.at
+                pos.skip_line_comment(s, b)
+                if pos.jsx { pos.pragma(s[start..pos.at].clone()) }
+            } else {
+                let line = pos.line
+                pos.at += 2
+                let start = pos.at
+                let end = std.bytes.find(b, pos.at, n, "*/")
+                if end == n { fail Issue { line, message: "Unterminated block comment", syntax: true } }
+                pos.line += count_js_newlines(b, start, end)
+                if pos.jsx { pos.pragma(s[start..end].clone()) }
+                pos.at = end + 2
+            }
+        } else if c == '#' && pos.at == 0 && n >= 2 && b[1] == '!' {
+            pos.at += 2
+            pos.skip_line_comment(s, b)
+        } else if (c == '<' || c == '-') && !pos.jsx && (pos.mode is .JavaScript | .Eval) &&
             (s.matches_at(pos.at, "<!--") || ((first || pos.line != previous_line) && s.matches_at(pos.at, "-->"))) {
             // Annex B permits the closing form only before the first token
             // on a line. A block comment can itself contain that line break.
             if pos.html_comment_line == 0 { pos.html_comment_line = pos.line }
-            while pos.at < s.len() && !pos.newline(s) { pos.at += 1 }
-        } else if s.matches_at(pos.at, "//") || (pos.at == 0 && s.matches_at(0, "#!")) {
-            let hashbang = b == '#'
-            pos.at += 2
-            let start = pos.at
-            while pos.at < s.len() && !pos.newline(s) { pos.at += 1 }
-            if pos.jsx && !hashbang { pos.pragma(s[start..pos.at].clone()) }
-        } else if s.matches_at(pos.at, "/*") {
-            let line = pos.line
-            pos.at += 2
-            let start = pos.at
-            while !s.matches_at(pos.at, "*/") {
-                if pos.at == s.len() { fail Issue { line, message: "Unterminated block comment", syntax: true } }
-                if !pos.newline(s) { pos.at += 1 }
-            }
-            if pos.jsx { pos.pragma(s[start..pos.at].clone()) }
-            pos.at += 2
+            pos.skip_line_comment(s, b)
         } else { break }
     }
 }
@@ -463,16 +579,51 @@ priv fn LexCursor.numeric_escape(mut pos: LexCursor, s: str, first: u32) -> u32 
     value
 }
 
-priv fn LexCursor.string_part(mut pos: LexCursor, s: str, quote: u8, line: u64, tagged: bool = false) -> (str, bool, u64) fails { Issue } {
+priv fn LexCursor.string_part(mut pos: LexCursor, s: str, quote: u8, line: u64, tagged: bool = false) -> (str, bool, u64, bool) fails { Issue } {
     let text = ""
     let invalid = false
     let legacy = 0u64
+    let has_escape = false
+    let has_non_ascii = false
     let start = pos.at
-    while pos.at < s.len() {
-        let b = s.byte(pos.at)
-        if b == quote || (quote == '`' && b == '$' && lex_byte(s, pos.at + 1) == '{') {
+    let bytes: [u8] = s
+    let n = bytes.len
+    let vq = std.simd.u8x16.splat(quote)
+    let vbs = std.simd.u8x16.splat('\\')
+    let vlf = std.simd.u8x16.splat('\n')
+    let vcr = std.simd.u8x16.splat('\r')
+    let ve2 = std.simd.u8x16.splat(0xe2u8)
+    let vdol = std.simd.u8x16.splat('$')
+    let vhi = std.simd.u8x16.splat(0u8)
+    while pos.at < n {
+        while pos.at + 16 <= n {
+            let v = std.simd.u8x16.load(bytes, pos.at)
+            let stop = (v == vq) | (v == vbs) | (v == vlf) | (v == vcr) | (v == ve2)
+            if quote == '`' { stop = stop | (v == vdol) }
+            if !stop.any() {
+                vhi = vhi | v
+                pos.at += 16
+                continue
+            }
+            let hit = stop.bitmask().trailing_zeros().to_u64()
+            if !has_non_ascii && hit > 0 {
+                let m_hi = (v >= 128u8).bitmask()
+                if (m_hi & ((1u32 << hit.to_u32()) - 1u32)) != 0u32 { has_non_ascii = true }
+            }
+            pos.at += hit
+            break
+        }
+        if pos.at >= n { break }
+        let b = bytes[pos.at]
+        if b == quote || (quote == '`' && b == '$' && pos.at + 1 < n && bytes[pos.at + 1] == '{') {
+            if !has_non_ascii && (vhi >= 128u8).any() { has_non_ascii = true }
+            if !has_escape && !has_non_ascii {
+                if text.is_empty() { return (s[start..pos.at].clone(), invalid, legacy, false) }
+                text.push(s[start..pos.at])
+                return (text, invalid, legacy, false)
+            }
             literal_segment(mut text, s[start..pos.at], pos.mode)
-            if !text.contains(UNIT_PREFIX) { return (text, invalid, legacy) }
+            if !text.contains(UNIT_PREFIX) { return (text, invalid, legacy, has_escape) }
             let cooked = join_units(text)
             // The static config reader passes paths directly to UTF-8 APIs.
             // Its grammar cannot carry JS-only code units across that boundary.
@@ -483,27 +634,31 @@ priv fn LexCursor.string_part(mut pos: LexCursor, s: str, quote: u8, line: u64, 
                     if c >= 0xd800 && c <= 0xdfff { fail Issue { line, message: "Unsupported unpaired surrogate in config" } }
                     i += width
                 }
-                return (console_text(cooked), invalid, legacy)
+                return (console_text(cooked), invalid, legacy, has_escape)
             }
-            return (cooked, invalid, legacy)
+            return (cooked, invalid, legacy, has_escape)
         }
         if b == '\r' || b == '\n' {
             if quote != '`' { break }
             // Both CR and CRLF cook to a single LF.
-            literal_segment(mut text, s[start..pos.at], pos.mode)
+            if !has_non_ascii && (vhi >= 128u8).any() { has_non_ascii = true }
+            if has_non_ascii { literal_segment(mut text, s[start..pos.at], pos.mode) }
+            else { text.push(s[start..pos.at]) }
             text.push("\n")
             let _ = pos.newline(s)
             start = pos.at
             continue
         }
         if b != '\\' {
+            if b >= 128 { has_non_ascii = true }
             // JS permits raw line/paragraph separators inside strings.
             if !pos.newline(s) { pos.at += 1 }
             continue
         }
+        has_escape = true
         literal_segment(mut text, s[start..pos.at], pos.mode)
         pos.at += 1
-        if pos.at == s.len() { break }
+        if pos.at == n { break }
         // An identity escape before an encoded unit drops only the backslash.
         if pos.mode is .Eval && s.matches_at(pos.at, UNIT_PREFIX) { start = pos.at; continue }
         if !pos.newline(s) {
@@ -769,7 +924,7 @@ priv fn LexCursor.template(mut pos: LexCursor, source: str, mut tokens: Vec<Toke
     while true {
         let start = pos.line
         let begin = pos.at
-        let (text, invalid, _) = pos.string_part(source, '`', line, tagged)?
+        let (text, invalid, _, _) = pos.string_part(source, '`', line, tagged)?
         if tagged {
             let last = source.byte(pos.at) == '`'
             let raw = source[begin..pos.at].clone().replace("\r\n", "\n").replace("\r", "\n")
@@ -824,10 +979,9 @@ fn LexCursor.token(mut pos: LexCursor, source: str, mut tokens: Vec<Token>, dept
     }
     if b == '\'' || b == '"' {
         pos.at += 1
-        let (text, _, legacy_escape_line) = pos.string_part(source, b, line)?
+        let (text, _, legacy_escape_line, escaped) = pos.string_part(source, b, line)?
         if pos.legacy_escape_line == 0 { pos.legacy_escape_line = legacy_escape_line }
         pos.at += 1
-        let escaped = source[start..pos.at].contains("\\")
         tokens.push(Token { kind: "str", text, line, escaped, legacy_escape_line, multiline_end: pos.line })
         return
     }
