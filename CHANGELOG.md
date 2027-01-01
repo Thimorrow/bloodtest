@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- BloodJS translates functions that are called again or contain loops to register instructions instead of walking their syntax tree. Calls of frequent built-in functions find their implementation with one lookup, and loops that build or scan long texts no longer copy them. With `--blood` on macOS ARM64 (Apple M5, a new process per run, isolated files), the retired instructions fell by 53% for javascript-algorithms and 27% for Zod 3.23.8, and the peak memory from 250 to 161 MB and from 149 to 105 MB. Test outcomes stayed the same.
+- BloodJS parses a dependency that several test files share once, also when the files start at the same time.
+- Building needs Blood 0.0.30.
+
 ## 0.3.0
 
 - Assertion chains in BloodJS follow Chai 6, so `expect(list).to.be.an("array").that.includes(3)` checks the list. Some wrong chains passed before.
