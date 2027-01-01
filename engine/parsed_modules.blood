@@ -5,7 +5,7 @@ namespace bloodjs
 // Resolution, linking and evaluation still happen for each file on its own.
 struct SourceText { info: std.sys.Stat, text: str }
 
-struct ParsedModule { source: str, program: Program, empty_export: bool }
+struct ParsedModule { source: str, program: Program, empty_export: bool, quiet: bool }
 
 pub linear struct ParsedModules {
     slots: Map<str, u64>,
@@ -90,7 +90,7 @@ priv fn ParsedModules.add(mut parsed: ParsedModules, key: str, source: str, prog
     parsed.nodes += program.nodes.len()
     parsed.program_bytes += bytes
     parsed.slots.insert(key.clone(), parsed.entries.len())
-    parsed.entries.push_linear(std.sync.Shared.new(ParsedModule { source: source.clone(), program: program.clone(), empty_export }))
+    parsed.entries.push_linear(std.sync.Shared.new(ParsedModule { source: source.clone(), program: program.clone(), empty_export, quiet: program.modules[0].quiet(program.nodes) }))
 }
 
 // Bun reads a .js file as JSX and lets every ES module suspend. Few files
@@ -170,27 +170,45 @@ priv fn Loader.parse_key(loader: Loader, path: str, typed: bool, candidate: bool
 
 // Plain ES dependencies need no edits before relocation. Copy their nodes
 // straight into the private graph instead of constructing a second arena.
-fn Loader.append_cached(mut loader: Loader, path: str, source: str, typed: bool) -> Option<(Module, u64)> {
-    let .Some(shared) = loader.parsed else { return .None }
-    if source.len() < 16384 || path == loader.test_entry || !loader.config.root.is_empty() ||
-        loader.test262 || !loader.dynamic_root.is_empty() || path.ends_with(".cjs") { return .None }
+// Also returns the first node, the end of those that still need relocation
+// and a look from the linker, and the span offset.
+fn Loader.append_cached(mut loader: Loader, path: str, source: str, typed: bool) -> Option<(Module, u64, u64, u64)> {
+    if loader.parsed.is_none() || path == loader.test_entry || loader.test262 || !loader.dynamic_root.is_empty() || path.ends_with(".cjs") { return .None }
     let candidate = loader.active.len() > 1 && (path.ends_with(".js") || extensionless_dependency(path))
     let key = loader.parse_key(path, typed, candidate)
+    let room = loader.node_budget() - std.num.min(loader.program.size(), loader.node_budget())
+    // The linker can mark the body of a module that loads lazily.
+    let eager = loader.in_dynamic == 0
+    if eager && loader.program.prefix.nodes <= room {
+        let known = loader.program.use_prefix(key, path, source)
+        if move known is .Some(hit) { return .Some(hit) }
+    }
+    let .Some(shared) = loader.parsed else { return .None }
     let .Some(entry) = shared.with_mutex({ parsed => parsed.find(key) }) else { return .None }
     defer std.sync.Shared.release(move entry)
     let first = loader.program.nodes.len()
-    let budget = loader.node_budget()
     entry.with { cached =>
         let file = cached.program
         let m = file.modules[0]
         if cached.source != source || m.sloppy_syntax || (m.imports.is_empty() && m.exports.is_empty()) ||
-            first + file.nodes.len() > budget { .None }
-        else {
-            let span = loader.program.sources.append(file.sources.clone(), path)
-            loader.program.nodes.reserve(file.nodes.len() + file.nodes.len() / 4)
+            (!cached.quiet && !loader.config.root.is_empty()) || file.nodes.len() > room { return .None }
+        let sources = loader.program.sources
+        let at = PrefixModule { module: m.clone(), first, nodes: file.nodes.len(), span: sources.spans.len(), spans: file.sources.spans.len(),
+            cut: sources.erased.len(), cuts: file.sources.erased.len(), file: sources.files.len() }
+        let span = loader.program.sources.append(file.sources.clone(), path)
+        loader.program.nodes.reserve(file.nodes.len() + file.nodes.len() / 4)
+        if !cached.quiet {
             loader.program.nodes.append_cloned(file.nodes)
-            .Some((m.clone(), span))
+            return .Some((m.clone(), first, loader.program.nodes.len(), span))
         }
+        for node in file.nodes {
+            let copy = node.clone()
+            copy.relocate(first, span)
+            loader.program.nodes.push(copy)
+        }
+        // Without its text a later program could not tell whether it changed.
+        if eager && loader.program.prefix.enabled && file.sources.files.len() == 1 { loader.program.prefix.copied.push((key.clone(), at)) }
+        .Some((m.clone(), first, first, span))
     }
 }
 

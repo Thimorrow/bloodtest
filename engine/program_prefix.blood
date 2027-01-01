@@ -1,0 +1,233 @@
+namespace bloodjs
+
+// Test files on one worker mostly load the same modules. Their nodes only
+// depend on the source and on their place in the program, so the next program
+// starts with them instead of copying and releasing them for every file.
+// A program is read-only once it runs. Resolution, linking, evaluation and all
+// caches by node number still belong to one file.
+struct PrefixModule {
+    module: Module, first: u64, nodes: u64, span: u64, spans: u64, cut: u64, cuts: u64, file: u64,
+    used: bool = false,
+}
+
+struct ProgramPrefix {
+    // Only a runner that keeps the program afterwards asks for this.
+    enabled: bool = false,
+    known: Map<str, u64> = Map.new(),
+    modules: Vec<PrefixModule> = [],
+    // The ends of the prefix in the program.
+    nodes: u64 = 0,
+    spans: u64 = 0,
+    cuts: u64 = 0,
+    files: u64 = 0,
+    // Nodes of the prefix that this program uses.
+    used: u64 = 0,
+    // Modules behind the prefix that the next program can start with.
+    copied: Vec<(str, PrefixModule)> = [],
+}
+
+struct ProgramStart { nodes: Vec<Node> = [], sources: FunctionSources = FunctionSources {}, prefix: ProgramPrefix = ProgramPrefix {} }
+
+fn empty_start() -> ProgramStart { ProgramStart { prefix: ProgramPrefix { enabled: true } } }
+
+// Bounds what a worker retains between two files that share nothing.
+priv const PREFIX_NODES: u64 = 131072
+priv const PREFIX_SLACK: u64 = 1024
+
+// Linking rewrites or records nothing in such a module. Names count anywhere,
+// which also covers strings and properties.
+fn Module.quiet(m: Module, nodes: Vec<Node>) -> bool {
+    for imp in m.imports { if framework(imp.source) { return false } }
+    for n in nodes {
+        if (n.op is "computed_import" | "dynamic_import" | "vite_glob") ||
+            (n.text is "WebAssembly" | "Deno" | "__dirname" | "__filename" | "require" | "jest" | "vi") { return false }
+    }
+    true
+}
+
+// Prefix nodes without a user must not count towards any limit.
+fn Program.size(p: Program) -> u64 { p.nodes.len() - (p.prefix.nodes - p.prefix.used) }
+
+fn Program.start_with(mut p: Program, move start: ProgramStart) {
+    p.nodes = move start.nodes
+    p.sources = move start.sources
+    p.prefix = move start.prefix
+}
+
+// The same result as append_cached. The nodes are in place, so none are left
+// to relocate.
+fn Program.use_prefix(mut p: Program, key: str, path: str, source: str) -> Option<(Module, u64, u64, u64)> {
+    let at = p.prefix.known.lookup(key) ?? return .None
+    let found = p.prefix.modules[at]
+    if found.used || p.sources.files[found.file] != source { return .None }
+    let result = (found.module.clone(), found.first, found.first, found.span)
+    let count = found.nodes
+    p.sources.paths.insert(path.clone(), found.file)
+    p.prefix.modules[at].used = true
+    p.prefix.used += count
+    .Some(result)
+}
+
+fn Node.relocate(mut n: Node, offset: u64, span_offset: u64) {
+    if n.source_span != 0 { n.source_span += span_offset }
+    if n.decorators != 0 { n.decorators += offset }
+    for child in mut n.children { child += offset }
+}
+
+// Take the finished program apart. The prefix stays where it is, and quiet
+// modules that were copied in from the cache move up behind it.
+fn Program.next_start(move p: Program) -> ProgramStart {
+    // Nodes of a DOM environment have to come first.
+    if !p.prefix.enabled || p.environment_end != 0 { return empty_start() }
+    let Program { nodes, sources, prefix, .. } = move p
+    let copied = std.mem.take(mut prefix.copied)
+    let used = prefix.used
+    for item in copied { used += item.1.nodes }
+    if prefix.nodes - prefix.used > used + PREFIX_SLACK { return empty_start() }
+    for item in move copied {
+        let (key, m) = item
+        if prefix.nodes + m.nodes > PREFIX_NODES || prefix.known.contains(key) { continue }
+        let down = m.first - prefix.nodes
+        let span_down = m.span - prefix.spans
+        for i in m.first..m.first + m.nodes {
+            if nodes[i].source_span != 0 { nodes[i].source_span -= span_down }
+            if nodes[i].decorators != 0 { nodes[i].decorators -= down }
+            for child in mut nodes[i].children { child -= down }
+            if down != 0 { nodes.swap(i - down, i) }
+        }
+        for i in 0..m.spans {
+            let span = sources.spans[m.span + i]
+            span.file = prefix.files
+            sources.spans[prefix.spans + i] = span
+        }
+        for i in 0..m.cuts {
+            let cut = sources.erased[m.cut + i]
+            cut.file = prefix.files
+            sources.erased[prefix.cuts + i] = cut
+        }
+        if m.file != prefix.files { sources.files.swap(prefix.files, m.file) }
+        m.first = prefix.nodes
+        m.span = prefix.spans
+        m.cut = prefix.cuts
+        m.file = prefix.files
+        prefix.nodes += m.nodes
+        prefix.spans += m.spans
+        prefix.cuts += m.cuts
+        prefix.files += 1
+        prefix.known.insert(key, prefix.modules.len())
+        prefix.modules.push(m)
+    }
+    nodes.truncate(prefix.nodes)
+    // One large file must not occupy its memory until the run ends. A vector
+    // doubles when it grows, so a file that adds little moves nothing.
+    if nodes.cap() > 2 * prefix.nodes + PREFIX_SLACK {
+        let kept = Vec.with_capacity<Node>(prefix.nodes)
+        for node in move nodes { kept.push(node) }
+        nodes = kept
+    }
+    sources.spans.truncate(prefix.spans)
+    sources.erased.truncate(prefix.cuts)
+    sources.files.truncate(prefix.files)
+    sources.paths = Map.new()
+    for m in mut prefix.modules { m.used = false }
+    prefix.used = 0
+    ProgramStart { nodes, sources, prefix }
+}
+
+priv fn same_tree(a: Program, x: u64, b: Program, y: u64) -> bool {
+    let left = a.nodes[x]
+    let right = b.nodes[y]
+    if left.op != right.op || left.form != right.form || left.text != right.text || left.line != right.line ||
+        left.children.len() != right.children.len() || (left.decorators == 0) != (right.decorators == 0) ||
+        (left.source_span == 0) != (right.source_span == 0) { return false }
+    if left.source_span != 0 && a.sources.extract(left.source_span) != b.sources.extract(right.source_span) { return false }
+    if left.decorators != 0 && !same_tree(a, left.decorators - 1, b, right.decorators - 1) { return false }
+    for i in 0..left.children.len() { if !same_tree(a, left.children[i], b, right.children[i]) { return false } }
+    true
+}
+
+priv fn same_modules(a: Program, b: Program) -> bool {
+    if a.modules.len() != b.modules.len() || a.size() != b.size() || a.sources.paths.len() != b.sources.paths.len() { return false }
+    for i in 0..a.modules.len() {
+        let (left, right) = (a.modules[i].clone(), b.modules[i].clone())
+        if left.path != right.path || left.exports.len() != right.exports.len() || !same_tree(a, left.body, b, right.body) { return false }
+        let (x, y) = (a.sources.paths.lookup(left.path), b.sources.paths.lookup(right.path))
+        if x.is_some() != y.is_some() { return false }
+        if x is .Some(at) && y is .Some(to) && a.sources.files[at] != b.sources.files[to] { return false }
+    }
+    true
+}
+
+// Load an entry after another program and compare it with an independent load.
+priv fn load_after(path: str, shared: std.sync.Shared<std.sync.Mutex<ParsedModules>>, move start: ProgramStart) -> Program needs { std.sys.Fs } fails { Issue } {
+    let inputs = LoadInputs { start: move start }
+    load_tracked(path, LoadOptions { test_entry: true, parsed: .Some(shared) }, mut inputs)?
+}
+
+test "a program that starts with the modules of an earlier one equals a fresh load" {
+    let shared = shared_modules()
+    defer release_modules(move shared)
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/base.ts", "export class Base { name: string = 'b'; get(): string { return this.name } }\nexport const twice = (n: number): number => n * 2;")?
+        std.sys.write_text("/left.ts", "import { Base } from './base';\nexport class Left extends Base { async run(a = 1) { for (let i = 0; i < a; i++) await i; return a } }")?
+        std.sys.write_text("/loud.ts", "export const later = () => import('./base');\nexport function named(x: number) { return x }")?
+        std.sys.write_text("/right.ts", "import { twice } from './base';\nexport * from './loud';\nexport function right(x: number) { return twice(x) }")?
+        std.sys.write_text("/one.test.ts", "import { Left } from './left'; import { right } from './right'; test('one', () => { right(new Left().get().length) });")?
+        std.sys.write_text("/two.test.ts", "const pad = [1, 2, 3].map(n => n + 1); import { right } from './right'; test('two', () => { right(pad[0]) });")?
+        std.sys.write_text("/three.test.ts", "import { Left } from './left'; test('three', () => { new Left() });")?
+        let start = empty_start()
+        let reused = 0u64
+        for _ in 0..3 {
+            for path in ["/one.test.ts", "/two.test.ts", "/three.test.ts"] {
+                let fresh = load_file(path, LoadOptions { test_entry: true })?
+                let p = load_after(path, shared, move start)?
+                assert same_modules(p, fresh)
+                reused += p.prefix.used
+                start = p.next_start()
+                assert start.nodes.len() == start.prefix.nodes && start.sources.files.len() == start.prefix.modules.len()
+            }
+        }
+        assert reused > 0
+        // The module with import() is linked for each program on its own.
+        assert start.prefix.modules.len() == 3
+        for m in start.prefix.modules { assert !m.used && !start.sources.files[m.file].contains("import('./base')") }
+
+        // A changed source never comes from an earlier program.
+        std.sys.write_text("/base.ts", "export class Base { get() { return 'new' } }\nexport const twice = (n: number) => n + n;")?
+        let p = load_after("/three.test.ts", shared, move start)?
+        assert same_modules(p, load_file("/three.test.ts", LoadOptions { test_entry: true })?)
+    }
+}
+
+test "a prefix without enough users is dropped and never exceeds its bound" {
+    let p = Program { nodes: [Node { op: "noop" }], prefix: ProgramPrefix { enabled: true, nodes: 1 } }
+    assert p.size() == 0 && p.clone().next_start().nodes.len() == 1
+    for _ in 0..PREFIX_SLACK { p.nodes.push(Node { op: "noop" }) }
+    p.prefix.nodes = p.nodes.len()
+    assert p.clone().next_start().nodes.is_empty()
+    p.prefix.used = p.prefix.nodes
+    assert p.clone().next_start().nodes.len() == p.prefix.nodes
+
+    let large = p.clone()
+    large.nodes.reserve(3 * PREFIX_NODES)
+    let kept = large.next_start()
+    assert kept.nodes.len() == p.prefix.nodes && kept.nodes.cap() < PREFIX_NODES
+
+    let module = Module { path: "", body: 0, imports: [], exports: [] }
+    let wide = PrefixModule { module, first: p.prefix.nodes, nodes: PREFIX_NODES, span: 0, spans: 0, cut: 0, cuts: 0, file: 0 }
+    p.prefix.copied.push(("wide", wide))
+    assert p.clone().next_start().prefix.modules.is_empty()
+    p.environment_end = 1
+    assert p.next_start().nodes.is_empty()
+}
+
+test "modules that linking looks into are not quiet" {
+    for source in ["export const a = () => import('./b')", "export const a = typeof require", "export const a = __dirname",
+        "export const a = Deno", "export const a = WebAssembly", "import { vi } from 'vitest'; export const a = vi",
+        "import { jest as j } from '@jest/globals'; export const a = j"] {
+        let p = parse_file(source, false)?
+        assert !p.modules[0].quiet(p.nodes)
+    }
+    let p = parse_file("import { b } from './b'; export const a = b.c(1)", false)?
+    assert p.modules[0].quiet(p.nodes)
+}
