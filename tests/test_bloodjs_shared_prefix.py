@@ -141,7 +141,8 @@ test("value", () => { console.log(value); writeFileSync(new URL("./value.ts", im
 
     def test_every_worker_looks_again_after_a_write(self):
         # A worker may load value.js once, and then waits for value.ts. All
-        # that it loads later has to come from there.
+        # that it loads later has to come from there, also while the file that
+        # wrote it still runs.
         self.write({"d/value.js": 'export const value = "old";'})
         workers = os.cpu_count() or 1
         count = 2 * workers + 2
@@ -150,14 +151,14 @@ import {{ value }} from "./value";
 const file = new URL("./value.ts", import.meta.url), late = existsSync(file), wait = ms => new Promise(done => setTimeout(done, ms));
 test("value", async () => {{
   console.log(value);
-  if ({n} === 0) {{ await wait(300); writeFileSync(file, 'export const value = "new";'); }}
-  else if (late) await wait(400); // leaves files for the other workers
-  else {{ while (!existsSync(file)) await wait(10); await wait(300); }}
+  if ({n} === 0) {{ await wait(300); writeFileSync(file, 'export const value = "new";'); await wait(400); }}
+  else if (!late) {{ while (!existsSync(file)) await wait(10); await wait(50); }}
 }});""" for n in range(count)})
         data = self.run_files("d")
         self.assertEqual((data["passed"], data["failed"]), (count, 0), data["errors"][:3])
         values = [line.split(" > ")[1] for line in data["logs"]]
         self.assertEqual(len(values), count)
+        self.assertLessEqual(set(values), {"old", "new"})
         self.assertLessEqual(values.count("old"), workers)
 
     def test_node_limit_ignores_modules_of_other_files(self):

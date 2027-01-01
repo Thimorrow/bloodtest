@@ -76,13 +76,15 @@ fn Machine.large_initialization(mut vm: Machine) {
     vm.test_steps = LARGE_TEST_STEPS
 }
 
-priv fn Results.file(mut r: Results, mut report: CaseFile, move program: Program, prefix: str, options: TestOptions, mut written: Written, mut next: ProgramStart) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+priv fn Results.file(mut r: Results, mut report: CaseFile, move program: Program, prefix: str, options: TestOptions, parsed: Option<view std.sync.Shared<std.sync.Mutex<ParsedModules>>>, mut written: Written, mut next: ProgramStart) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let root = std.sync.Shared.new(move program)
     let pool = program_pool()
+    let disk = if parsed is .Some(shared) { shared.with_mutex { parsed => parsed.disk.share() } } else { std.sync.Shared.new_mutex(DiskWrites {}) }
     let result = root.with({ code => try {
-        r.shared_file(mut report, code, root, pool, options.stack_units, prefix, options.filter, options.cpu_count, options.mocha, options.bun, options.test_steps(), options.config, options.bun_test_env, if options.package is .Some(known) { known.bun.clone() } else { "" }, mut written)?
+        r.shared_file(mut report, code, root, pool, options.stack_units, prefix, options.filter, options.cpu_count, options.mocha, options.bun, options.test_steps(), options.config, options.bun_test_env, if options.package is .Some(known) { known.bun.clone() } else { "" }, disk, mut written)?
     } })
     release_pool(move pool)
+    std.sync.Shared.release_mutex(move disk)
     match std.sync.Shared.try_unwrap(move root) {
         .Ok(finished) => next = finished.next_start(),
         .Err(shared) => std.sync.Shared.release(move shared),
@@ -90,8 +92,8 @@ priv fn Results.file(mut r: Results, mut report: CaseFile, move program: Program
     result?
 }
 
-priv fn Results.shared_file(mut r: Results, mut report: CaseFile, program: Program, root: view std.sync.Shared<Program>, pool: view std.sync.Shared<std.sync.Mutex<ProgramPool>>, stack: u64, prefix: str, filter: str, cpu_count: u64, mocha: bool, bun: bool, test_steps: u64, config: ViteConfig, bun_test_env: bool, bun_release: str, mut written: Written) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let vm = Machine { root: .Some(root), pool: .Some(pool), cpu_count, stack_units: stack, testing: true, filter: filter.clone(), mocha: Mocha { explicit: mocha } }
+priv fn Results.shared_file(mut r: Results, mut report: CaseFile, program: Program, root: view std.sync.Shared<Program>, pool: view std.sync.Shared<std.sync.Mutex<ProgramPool>>, stack: u64, prefix: str, filter: str, cpu_count: u64, mocha: bool, bun: bool, test_steps: u64, config: ViteConfig, bun_test_env: bool, bun_release: str, disk: view std.sync.Shared<std.sync.Mutex<DiskWrites>>, mut written: Written) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let vm = Machine { root: .Some(root), pool: .Some(pool), disk: .Some(disk), cpu_count, stack_units: stack, testing: true, filter: filter.clone(), mocha: Mocha { explicit: mocha } }
     vm.report_cases = !report.file.is_empty()
     vm.bun.explicit = bun || program.bun_package
     vm.bun.test_environment = bun_test_env && vm.bun.explicit
@@ -143,6 +145,7 @@ priv fn Results.shared_file(mut r: Results, mut report: CaseFile, program: Progr
         run.vm.close_sockets()
         run.vm.close_host()
         run.vm.report_written(mut written)
+        run.vm.finish_writes()
     }
     run.vm.run(program)?
     if run.vm.vitest || !run.vm.suite.pending.is_empty() { run.vm.vitest_collect(program, 0)? }
@@ -504,10 +507,10 @@ priv fn run_file(path: str, options: TestOptions, parsed: Option<view std.sync.S
     let report = CaseFile {}
     if options.report_cases { report.file = path.clone() }
     let result = Results { files: 1 }
-    let writes = if parsed is .Some(shared) { shared.with_mutex { parsed => parsed.writes } } else { 0u64 }
-    if start.prefix.paths.writes != writes { start.prefix.paths = KnownPaths { writes } }
+    let disk = if parsed is .Some(shared) { shared.with_mutex { parsed => parsed.disk.with_mutex { disk => disk } } } else { DiskWrites {} }
+    if disk.writing != 0 || start.prefix.paths.writes != disk.ended { start.prefix.paths = KnownPaths { writes: disk.ended } }
     let inputs = LoadInputs { start: std.mem.replace(mut start, empty_start()) }
-    inputs.start.prefix.paths.settled = options.once
+    inputs.start.prefix.paths.settled = options.once && disk.writing == 0
     let program = try { load_entry_tracked(path, loader, mut inputs)? } catch {
         e => {
             result.failure(e.description())
@@ -525,14 +528,11 @@ priv fn run_file(path: str, options: TestOptions, parsed: Option<view std.sync.S
     let packages = std.mem.take(mut program.watch_packages)
     let written = Written {}
     let pending = try {
-        result.file(mut report, move program, "", options, mut written, mut start)?
+        result.file(mut report, move program, "", options, parsed, mut written, mut start)?
     } catch {
         e => { result.failure(e.description()); false },
     }
-    if written.unseen || !written.paths.is_empty() {
-        start.prefix.paths = KnownPaths {}
-        if parsed is .Some(shared) { shared.with_mutex { mut parsed => parsed.writes += 1 } }
-    }
+    if written.unseen || !written.paths.is_empty() { start.prefix.paths = KnownPaths {} }
     FileReport {
         passed: result.passed,
         failed: result.failed,
@@ -612,7 +612,7 @@ priv fn try_file(path: str, options: TestOptions, parsed: Option<view std.sync.S
     if options.report_cases { report.file = path.clone() }
     let written = Written {}
     let pending = try {
-        result.file(mut report, move program, "", options, mut written, mut ProgramStart {})?
+        result.file(mut report, move program, "", options, parsed, mut written, mut ProgramStart {})?
     } catch {
         e => { result.failure(e.description()); false },
     }
@@ -642,7 +642,7 @@ priv fn Results.run_path(mut r: Results, mut report: CaseFile, path: str, option
         report.file = path.clone()
         if !name.is_empty() { report.project = .Some(name.clone()) }
     }
-    try { r.file(mut report, load_entry(path, loader)?, prefix, options, mut Written {}, mut ProgramStart {})? } catch {
+    try { r.file(mut report, load_entry(path, loader)?, prefix, options, parsed, mut Written {}, mut ProgramStart {})? } catch {
         e => { r.failure("$prefix${e.description()}"); false },
     }
 }
