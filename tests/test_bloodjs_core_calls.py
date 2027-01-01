@@ -45,6 +45,17 @@ return out.map(String);
 PRINT = "console.log(JSON.stringify(lines()));"
 
 
+REPLACED = r"""
+const util = require("node:util"), out = [];
+const big = () => (1n).toString(), ties = f => { let r; for (let k = 0; k < 1; k++) r = f.bind(null, 1); return typeof r === "string" ? r : typeof r; };
+const wrapped = [util.deprecate(() => 1, "old"), () => 1, [].map], calls = () => { const seen = new Set(); for (let i = 0; i < 3; i++) { seen.add(big()); for (const f of wrapped) seen.add(ties(f)); } return [...seen].join(); };
+out.push(calls()); const shown = BigInt.prototype.toString; BigInt.prototype.toString = () => "patched"; out.push(calls()); BigInt.prototype.toString = shown;
+const binds = Function.prototype.bind; Function.prototype.bind = () => "changed"; out.push(calls()); Function.prototype.bind = binds;
+for (const f of wrapped) f.bind = () => "own"; out.push(calls()); delete wrapped[2].bind;
+console.log(JSON.stringify(out));
+"""
+
+
 @unittest.skipUnless(NODE and (ROOT / "bloodjs").is_file() and (ROOT / "bloodtest").is_file(), "needs Node, bloodjs and bloodtest")
 class CoreCallTests(unittest.TestCase):
     def setUp(self):
@@ -64,6 +75,12 @@ class CoreCallTests(unittest.TestCase):
                 expected = self.lines(NODE, name)
                 self.assertGreater(len(expected), 100)
                 self.assertEqual(self.lines(ROOT / "bloodjs", name), expected)
+
+    def test_replaced_methods(self):
+        (self.root / "case.cjs").write_text(REPLACED, encoding="utf-8")
+        expected = self.lines(NODE, "case.cjs")
+        self.assertEqual(expected, ["1,function", "patched,function", "1,changed", "1,own"])
+        self.assertEqual(self.lines(ROOT / "bloodjs", "case.cjs"), expected)
 
     def test_sloppy_module_of_a_test(self):
         (self.root / "calls.js").write_text(LINES + "module.exports = lines;", encoding="utf-8")

@@ -12,6 +12,7 @@
 - Passing assertions and small tests take a shorter path in BloodJS. A file with 200,000 `expect` calls needs about half the instructions. Large projects change little.
 - Calls of small functions and of `Math.max`, `Math.floor` and the like need fewer instructions in BloodJS, above all in CommonJS modules of a test. A plain call takes about 40% fewer.
 - `bind` in BloodJS leaves the name and length of the new function until something reads them, and instances of derived classes get new fields on a shorter path. zod needs about 25% fewer instructions.
+- BloodJS calls a replaced `BigInt.prototype.toString`, and a replaced `bind` of functions from `util.deprecate`.
 - Callbacks of `map`, `filter`, `forEach`, `reduce`, `Array.from`, `sort` and of the `forEach` of Maps and Sets start directly in translated code in BloodJS, and short Maps find their keys without encoding them.
 - `sort` and `toSorted` in BloodJS call the comparator with the same pairs in the same order as Node, and only once per element for a sorted list. Stack traces name the right column of `list.map(...)` and similar calls after the first element, too.
 - A BloodJS worker remembers where relative imports lead until a test writes files, and a single run no longer checks every loaded file again at its end. 256 small test files need about 25% fewer instructions.

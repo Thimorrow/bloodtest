@@ -6,6 +6,7 @@ numbers nor leftover modules may show in results, sources or stack traces.
 """
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -137,6 +138,23 @@ import { value } from "./value";
 test("value", () => { console.log(value); writeFileSync(new URL("./value.ts", import.meta.url), 'export const value = "new";'); });""" for n in range(2)})
         data = self.run_files("--serial", "c")
         self.assertEqual((data["passed"], [line.split(" > ")[1] for line in data["logs"]]), (2, ["old", "new"]), data)
+
+    def test_every_worker_looks_again_after_a_write(self):
+        # Each worker first finds value.js. What it loads once the writer is
+        # done has to come from value.ts.
+        self.write({"d/value.js": 'export const value = "old";'})
+        count = 2 * (os.cpu_count() or 1) + 2
+        self.write({f"d/{n:03}.test.ts": f"""import {{ test, expect }} from "vitest"; import {{ existsSync, writeFileSync }} from "node:fs";
+import {{ value }} from "./value";
+const file = new URL("./value.ts", import.meta.url), late = existsSync(file), wait = ms => new Promise(done => setTimeout(done, ms));
+test("value", async () => {{
+  expect(value).toBe(late ? "new" : "old");
+  if ({n} === 0) {{ await wait(300); writeFileSync(file, 'export const value = "new";'); }}
+  else if (late) await wait(250); // leaves files for the other workers
+  else {{ while (!existsSync(file)) await wait(10); await wait(150); }}
+}});""" for n in range(count)})
+        data = self.run_files("d")
+        self.assertEqual((data["passed"], data["failed"]), (count, 0), data["errors"][:3])
 
     def test_node_limit_ignores_modules_of_other_files(self):
         # Each file fits on its own, whatever its worker holds from others.
