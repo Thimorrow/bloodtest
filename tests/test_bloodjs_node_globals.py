@@ -32,6 +32,36 @@ class NodeGlobals(unittest.TestCase):
         self.assertEqual(proc.returncode, status, proc)
         return proc.stdout
 
+    def test_intrinsics_are_fresh_in_every_file(self):
+        source = """
+            test("private intrinsics", () => {
+                const proto = Temporal.PlainDate.prototype;
+                const d = new Temporal.PlainDate(2024, 2, 29);
+                expect(d.year).toBe(2024);
+                expect(typeof Temporal.Now.instant).toBe("function");
+                expect(proto.extra).toBe(undefined);
+                expect(typeof Array).toBe("function");
+                expect(typeof console.warn).toBe("function");
+                expect(typeof ({}).toLocaleString).toBe("function");
+                console.warn = 1;
+                delete Object.prototype.toLocaleString;
+                expect(({}).toLocaleString).toBe(undefined);
+                expect(({}).hasOwnProperty("x")).toBe(false);
+                proto.extra = "local";
+                expect(d.extra).toBe("local");
+                delete proto.year;
+                expect(d.year).toBe(undefined);
+                Temporal.Now.instant = 5;
+                expect(Temporal.Now.instant).toBe(5);
+                globalThis.Array = 12;
+                expect(Array).toBe(12);
+            });
+        """
+        files = [self.write(f"case{i}.test.js", source) for i in range(8)]
+        for flags in (["--serial"], []):
+            result = json.loads(self.cli(CLI, "--test", "--json", *flags, *files))
+            self.assertEqual((result["files"], result["passed"], result["skipped"]), (8, 8, 0), result)
+
     def test_binary_strings_and_generic_array_search(self):
         source = r"""
             import {test, expect} from "vitest";

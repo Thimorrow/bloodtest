@@ -54,6 +54,56 @@ class GenericArrays(unittest.TestCase):
                     obj.reduce((a,b) => a-b), obj.reduceRight((a,b) => a-b)];
         """)
 
+    def test_callbacks_recheck_dense_slots_after_user_code(self):
+        self.compare("""
+            const log = [];
+            function visit(method) {
+                const a = [1, 2, 3, 4, 5, 6];
+                const parent = Object.create(Array.prototype);
+                Object.defineProperty(parent, 2, {get() {
+                    log.push(["inherited", this === a]);
+                    this[3] = 40;
+                    return 30;
+                }});
+                function read(v, i, src) {
+                    log.push([method, v, i, src === a]);
+                    if (i === 0) {
+                        Object.setPrototypeOf(src, parent);
+                        Object.defineProperty(src, 1, {get() {
+                            log.push(["own", this === a]);
+                            delete this[2];
+                            return 20;
+                        }});
+                        src.push(7);
+                    }
+                    if (i === 3) src.length = 5;
+                    if (i === 4) src[i] = 50;
+                    return v;
+                }
+                if (method === "reduce") return a.reduce((s,v,i,src) => s + read(v,i,src), 0);
+                const out = a[method](read);
+                return out && [out, Object.keys(out)];
+            }
+            return [visit("map"), visit("filter"), visit("reduce"), visit("forEach"), log];
+        """)
+
+    def test_reduce_right_from_sparse_tail_into_dense_prefix(self):
+        self.compare("""
+            const a = [1, 2, 3], log = [];
+            a[20000] = 5;
+            a[30000] = 7;
+            const sum = a.reduceRight((s, v, i, src) => {
+                log.push([s, v, i]);
+                if (i === 20000) {
+                    src[10000] = 4;
+                    delete src[1];
+                    Object.defineProperty(src, 0, {get() { log.push("first"); return 10; }});
+                }
+                return s + v;
+            });
+            return [sum, log];
+        """)
+
     def test_box_once_and_read_live_prototype(self):
         self.compare("""
             let first;
@@ -88,6 +138,62 @@ class GenericArrays(unittest.TestCase):
             const poison = {valueOf(){throw 42;}};
             try { a.indexOf(1, poison); } catch (e) { log.push(e); }
             return [found, last, [].indexOf(1, poison), a.at(start), log];
+        """)
+
+    def test_includes_holes_and_live_from_index(self):
+        self.compare("""
+            const key = {}, a = [NaN, , -0, key];
+            const found = [a.includes(NaN), a.includes(), a.indexOf(undefined),
+                           a.includes(+0, -2), a.includes({}), a.includes(key),
+                           Array.prototype.includes.call(a, undefined, 2)];
+            const shrink = [1, 2, 3];
+            const after = shrink.includes(undefined, {valueOf() {
+                shrink.length = 1;
+                return 1;
+            }});
+            const grow = [1, 2];
+            const extra = grow.includes(3, {valueOf() { grow.push(3); return 0; }});
+            const log = [];
+            const hit = a.includes(7, {valueOf() {
+                Object.defineProperty(a, 1, {get() { log.push(1); return 7; }});
+                Object.defineProperty(a, 2, {get() { throw new Error("past hit"); }});
+                return 1;
+            }});
+            const b = [0, , 2];
+            const inherited = b.includes(9, {valueOf() {
+                const proto = Object.create(Array.prototype);
+                proto[1] = 9;
+                Object.setPrototypeOf(b, proto);
+                return 0;
+            }});
+            return [found, after, extra, hit, log, inherited];
+        """)
+
+    def test_typed_search_boundaries_and_same_value_zero(self):
+        self.compare("""
+            const data = new Float64Array([99, -0, NaN, 5, 5, 99]);
+            const a = data.subarray(1, 5);
+            const signed = new Int16Array([-2, 5, -2]);
+            const wide = new BigInt64Array([2n, -3n]);
+            return [a.includes(99), a.includes(NaN), a.indexOf(NaN),
+                    a.lastIndexOf(NaN), a.indexOf(0), a.lastIndexOf(5, -2),
+                    a.includes("5"), a.includes(5, Infinity), a.includes(0, -Infinity),
+                    signed.lastIndexOf(-2), signed.indexOf(65534),
+                    wide.includes(2), wide.includes(2n), wide.indexOf(-3n)];
+        """)
+
+    def test_typed_search_after_resize(self):
+        self.compare("""
+            const buffer = new ArrayBuffer(8, {maxByteLength: 16});
+            const a = new Uint16Array(buffer);
+            a[3] = 77;
+            const shrunk = a.indexOf(77, {valueOf() { buffer.resize(4); return 0; }});
+            const grown = a.includes(88, {valueOf() {
+                buffer.resize(16);
+                a[6] = 88;
+                return 0;
+            }});
+            return [shrunk, grown, a.lastIndexOf(88)];
         """)
 
     def test_generic_length_and_order(self):

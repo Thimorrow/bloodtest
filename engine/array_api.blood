@@ -102,11 +102,14 @@ fn Machine.array_iteration(mut vm: Machine, p: Program, input: Value, name: str,
     let source = if input.object_like() { input.clone() } else { vm.object_construct(p, [input.clone()], line)? }
     let count = vm.array_like_length(p, source, line)?
     if args.is_empty() || !args[0].array_callback() { fail vm.node_error(line, "", "Expected a callable array callback")? }
+    let map = name == "map"
+    let filter = name == "filter"
+    let flat_map = name == "flatMap"
     let reduce = name is "reduce" | "reduceRight"
     let reverse = name is "findLast" | "findLastIndex" | "reduceRight"
     let find = name is "find" | "findIndex" | "findLast" | "findLastIndex"
     let search = find || (name is "some" | "every")
-    if count == 0 && (!(name is "map" | "filter" | "flatMap") || vm.default_array_species(source)) {
+    if count == 0 && (!(map || filter || flat_map) || vm.default_array_species(source)) {
         if reduce {
             if args.len() < 2 { fail vm.node_error(line, "", "Cannot reduce an empty array without an initial value")? }
             return args[1].clone()
@@ -122,12 +125,13 @@ fn Machine.array_iteration(mut vm: Machine, p: Program, input: Value, name: str,
     let rec = Record {}
     // Reserve the result before reentering JS. Nested callbacks must see
     // the remaining budget, including when the source is sparse.
-    let target: Option<Value> = if name is "map" | "filter" | "flatMap" {
-        vm.array_species_target(p, source, if name == "map" { count } else { 0u64 }, line)?
+    let target: Option<Value> = if map || filter || flat_map {
+        vm.array_species_target(p, source, if map { count } else { 0u64 }, line)?
     } else { .None }
     let written = 0u64
     let sparse_map = source.kind == Kind.Array && count > vm.heap[source.index].items.len()
-    let mapped = if name == "map" && target.is_none() {
+    let dense_map = map && target.is_none() && !sparse_map
+    let mapped = if map && target.is_none() {
         if count > 4294967295 { fail vm.node_error(line, "", "Invalid array length", "RangeError")? }
         if sparse_map { vm.record(Kind.Array, Record { sparse_length: count }, line)? }
         else {
@@ -135,7 +139,7 @@ fn Machine.array_iteration(mut vm: Machine, p: Program, input: Value, name: str,
             vm.data_array(count, line)?
         }
     } else { Value {} }
-    let flat = if name == "flatMap" { target.clone() ?? vm.data_array(0, line)? } else { Value {} }
+    let flat = if flat_map { target.clone() ?? vm.data_array(0, line)? } else { Value {} }
     let params: Vec<Value> = if reduce { [Value {}, Value {}, Value {}, source.clone()] } else { [Value {}, Value {}, source.clone()] }
     let step = 0u64
     let span = vm.gc_span()
@@ -148,18 +152,26 @@ fn Machine.array_iteration(mut vm: Machine, p: Program, input: Value, name: str,
         let cycles = vm.gc.cycles
         vm.gc_poll_held(mut span, accumulator, rec.items)
         vm.tick(line)?
-        if !find && (name != "map" || sparse_map || target.is_some()) {
-            step = vm.next_present(source, step, count, reverse, line)?
-            if step == count { break }
-        }
         let i = if reverse { count - 1 - step } else { step }
+        // A present own data slot shadows every prototype. Recheck the live
+        // slot after each call, and leave holes and accessors to array_visit.
+        let item = if source.kind == Kind.Array && i < vm.heap[source.index].items.len() &&
+            !vm.heap[source.index].items[i].hole() && !vm.heap[source.index].items[i].is_getter() {
+            vm.heap[source.index].items[i].clone()
+        } else {
+            if !find && !dense_map {
+                step = vm.next_present(source, step, count, reverse, line)?
+                if step == count { break }
+                i = if reverse { count - 1 - step } else { step }
+            }
+            vm.array_visit(p, source, i, find, line)?
+        }
         step += 1
-        let key = number(i.to_f64())
-        let item = vm.array_visit(p, source, i, find, line)?
         if item.hole() && !find {
-            if name == "map" && target.is_none() && !sparse_map { vm.heap[mapped.index].items.push(array_hole()) }
+            if dense_map { vm.heap[mapped.index].items.push(array_hole()) }
             continue
         }
+        let key = number(i.to_f64())
         if reduce {
             if !initialized { accumulator = item; initialized = true; continue }
             params[0] = accumulator
@@ -168,27 +180,28 @@ fn Machine.array_iteration(mut vm: Machine, p: Program, input: Value, name: str,
             accumulator = vm.call(p, args[0], params, line)?
             continue
         }
-        params[0] = item.element()
+        // Keep the visited value in the arguments until filter or find uses it.
+        params[0] = item
         params[1] = key
         let begun = vm.steps
         if before == begun + 1 && vm.gc.cycles == cycles { vm.leaf.again = begun }
         let result = vm.call(p, args[0], params, line, false, receiver)?
         vm.leaf.again = std.u64.MAX
         calm = each && vm.leaf.begun == begun && vm.leaf.level == vm.depth
-        if name == "map" || (name == "filter" && result.truth()) {
+        if map || (filter && result.truth()) {
             if target is .Some(dest) {
-                let at = if name == "map" { i } else { written }
-                let value = if name == "map" { result } else { item }
+                let at = if map { i } else { written }
+                let value = if map { result } else { params[0].clone() }
                 let output = if vm.collection_storage(dest) is .Some(data) && data.kind == Kind.Array { data } else { dest.clone() }
                 vm.define_species_item(p, dest, output, at, value, line)?
                 written += 1
-            } else if name == "map" && sparse_map { vm.store_element(mapped.index, i, "$i", result, line)? }
-            else if name == "map" { vm.heap[mapped.index].items.push(result) }
-            else { rec.items.push(item) }
-        } else if name == "flatMap" {
+            } else if map && sparse_map { vm.store_element(mapped.index, i, "$i", result, line)? }
+            else if map { vm.heap[mapped.index].items.push(result) }
+            else { rec.items.push(std.mem.replace(mut params[0], Value {})) }
+        } else if flat_map {
             written = vm.flatten_item(p, flat, target.is_some(), written, result, 1.0, line)?
         } else if search && result.truth() == (name != "every") {
-            if name is "find" | "findLast" { return item.element() }
+            if name is "find" | "findLast" { return params[0].element() }
             if find { return number(i.to_f64()) }
             return boolean(name == "some")
         }
@@ -198,9 +211,9 @@ fn Machine.array_iteration(mut vm: Machine, p: Program, input: Value, name: str,
         if !initialized { fail vm.node_error(line, "", "Cannot reduce an empty array without an initial value")? }
         return accumulator
     }
-    if name == "flatMap" { return flat }
+    if flat_map { return flat }
     if target is .Some(dest) { return dest }
-    if name == "map" { return mapped }
+    if map { return mapped }
     if name is "forEach" | "find" | "findLast" { return Value {} }
     if find { return number(-1.0) }
     if search { return boolean(name == "every") }
@@ -627,7 +640,7 @@ fn Machine.index_array_like(mut vm: Machine, p: Program, source: Value, name: st
     if source.nullish() { fail vm.node_error(line, "", "Array search needs a receiver")? }
     let includes = name == "includes"
     if !includes && source.kind == Kind.Array && !vm.slow_array(source) &&
-        vm.heap[source.index].prototype == std.u64.MAX && vm.simple_array_parent() &&
+        vm.heap[source.index].prototype == std.u64.MAX &&
         (args.len() < 2 || !args[1].object_like()) { return vm.array_api(source, name, args, line)? }
     if source.kind is .Number | .Boolean | .Symbol | .BigInt {
         let boxed = vm.object_construct(p, [source.clone()], line)?
@@ -646,6 +659,19 @@ fn Machine.index_array_like(mut vm: Machine, p: Program, source: Value, name: st
         } else { start = clamped_offset(offset, count) }
     }
     let needle = args.get_cloned(0) ?? Value {}
+    // Coercing fromIndex can resize the array or install a getter. Once
+    // checked, a plain array cannot run user code during the search.
+    if includes && source.kind == Kind.Array && vm.heap[source.index].items.len() >= count &&
+        vm.heap[source.index].prototype == std.u64.MAX && !vm.slow_array(source) {
+        for i in start..count {
+            vm.tick(line)?
+            let item = vm.heap[source.index].items[i]
+            if !item.text.is_empty() { spend_steps(mut vm.steps, item.text.len(), line)? }
+            // Holes have kind Undefined, which is exactly what includes reads.
+            if same_zero(item, needle) { return boolean(true) }
+        }
+        return boolean(false)
+    }
     let pos = start
     while pos < count {
         vm.tick(line)?
