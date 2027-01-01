@@ -166,6 +166,43 @@ class Callbacks(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn("4 passed", run.stdout + run.stderr)
 
+    def test_call_position_of_later_elements(self):
+        self.check(r"""
+function other(x) { return x + 1; }
+function place(e) { return e.stack.split("\n").filter(l => l.includes("callbacks.mjs")).map(l => /:(\d+:\d+)\)?$/.exec(l)[1]).join(" "); }
+for (const at of [1, 2, 3, 5]) {
+  try { [1, 2, 3, 4, 5].map(x => { other(other(x)); if (x === at) throw new Error("x"); return x; }); } catch (e) { console.log(place(e)); }
+}
+let calls = 0;
+try { [3, 1, 2, 5, 4].sort((a, b) => { other(a); if (++calls === 4) throw new Error("x"); return a - b; }); } catch (e) { console.log(place(e)); }
+""", ["5:73 5:25"] * 4 + ["8:75 8:23"])
+
+    def test_sort_follows_node(self):
+        """Comparator calls are visible, so their number and order count."""
+        self.check("""
+            let seed = 7;
+            const random = n => { seed = (seed * 1103515245 + 12345) % 2147483648; return Math.floor(seed / 65536) % n; };
+            const shapes = [(n, i) => random(n), (n, i) => i, (n, i) => n - i, (n, i) => i % 9, (n, i) => i < n * 0.8 ? i : random(n),
+                (n, i) => i < n / 2 ? i * 2 : i * 2 - n, () => random(3)];
+            const orders = [(a, b) => a.key - b.key, (a, b) => b.key - a.key, (a, b) => a.key < b.key, () => random(3) - 1];
+            for (const n of [2, 5, 33, 64, 150]) {
+                let calls = 0, hash = 7;
+                for (const shape of shapes) for (const order of orders) {
+                    const list = Array.from({ length: n }, (_, id) => ({ id, key: shape(n, id) }));
+                    list.sort((a, b) => { calls++; hash = (hash * 31 + a.id * 7 + b.id) % 1000000007; return order(a, b); });
+                    for (const item of list) hash = (hash * 31 + item.id) % 1000000007;
+                }
+                console.log(n, calls, hash);
+            }
+            const mixed = [3, undefined, 1, , "2", undefined, , 0], pairs = [];
+            mixed.sort((a, b) => { pairs.push(a + "" + b); return a - b; });
+            console.log(pairs.join(), JSON.stringify(mixed), 6 in mixed, 5 in mixed);
+            console.log([10, 9, 1, "b", undefined, "a", null, true].sort().join());
+        """, [
+            "2 28 591316931", "5 153 707074776", "33 2172 383950924", "64 4678 191623630", "150 12922 117561355",
+            '13,21,23,21,02,01 [0,1,"2",3,null,null,null,null] false true', "1,10,9,a,b,,true,",
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()

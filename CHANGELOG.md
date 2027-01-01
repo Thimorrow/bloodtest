@@ -17,6 +17,7 @@
 
 ## 0.3.0
 
+- `sort` and `toSorted` in BloodJS call the comparator with the same pairs in the same order as Node, and only once per element for a sorted list. Stack traces name the right column of `list.map(...)` and similar calls after the first element, too.
 - Assertion chains in BloodJS follow Chai 6, so `expect(list).to.be.an("array").that.includes(3)` checks the list. Some wrong chains passed before.
 - `toStrictEqual` in BloodJS tells a `Buffer` from a `Uint8Array`, as in Vitest and Jest. Tests that mix the two fail now.
 - BloodJS reports output that a test writes through `process.stdout`, `pipe(process.stdout)` or the descriptors 1 and 2. It used to get lost.

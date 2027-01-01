@@ -1,0 +1,338 @@
+namespace bloodjs
+
+// Array.prototype.sort. A comparator can see which pairs it is given and in
+// which order, so this follows the TimSort of V8 (third_party/v8/builtins/
+// array-sort.tq) comparison by comparison. Sorted input needs one pass.
+// The elements stay in place and only their positions move.
+
+priv const SORT_GALLOP: u64 = 7
+
+// A sorted stretch of the order that still has to be merged.
+@derive(Copy)
+struct SortRun { start: u64, count: u64 }
+
+struct ArraySort {
+    items: Vec<Value>,
+    // Without a comparator, the text of each element that is not a string.
+    keys: Vec<str> = [],
+    callback: Value,
+    params: Vec<Value> = [Value {}, Value {}],
+    line: u64,
+    place: CallPlace,
+    order: Vec<u64>,
+    // The run that a merge moved out of the way.
+    spare: Vec<u64> = [],
+    runs: Vec<SortRun> = [],
+    gallop: u64 = SORT_GALLOP,
+    span: GcSpan,
+}
+
+priv fn ArraySort.text(s: ArraySort, i: u64) -> view str from { s } {
+    if s.items[i].kind == Kind.String { s.items[i].text } else { s.keys[i] }
+}
+
+// Whether the element at position a belongs before the one at b.
+priv fn Machine.sort_less(mut vm: Machine, p: Program, mut s: ArraySort, a: u64, b: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if s.callback.kind == Kind.Undefined { return utf16_less(s.text(a), s.text(b)) }
+    // The elements are older than the span and the callback's result is gone.
+    vm.gc_poll(mut s.span, std.u64.MAX)
+    vm.charge(s.items[a].text.len() + s.items[b].text.len(), s.line)?
+    vm.call_at_place(s.place)
+    let c = vm.core_callback(p, s.callback, 2)
+    let result = if c.ready() {
+        if c.given > 0 { vm.core.regs[c.at] = s.items[a].clone() }
+        if c.given > 1 { vm.core.regs[c.at + 1] = s.items[b].clone() }
+        vm.core_run(p, c, s.callback, Value {}, s.line)?
+    } else {
+        s.params[0] = s.items[a].clone()
+        s.params[1] = s.items[b].clone()
+        vm.call_listed(p, c, s.callback, s.params, s.line, Value {})?
+    }
+    if result.kind == Kind.Number { return result.number < 0.0 }
+    vm.array_number(result, s.line)? < 0.0
+}
+
+// Sorts the positions in s.order.
+fn Machine.sort_positions(mut vm: Machine, p: Program, mut s: ArraySort) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let count = s.order.len()
+    if count < 2 { return }
+    let short = count
+    let odd = 0u64
+    while short >= 64 {
+        odd |= short & 1
+        short = short >> 1
+    }
+    short += odd
+    let low = 0u64
+    while low < count {
+        let size = vm.sort_run(p, mut s, low, count)?
+        if size < short {
+            let wanted = std.num.min(short, count - low)
+            vm.sort_insert(p, mut s, low, low + size, low + wanted)?
+            size = wanted
+        }
+        s.runs.push(SortRun { start: low, count: size })
+        vm.sort_collapse(p, mut s)?
+        low += size
+    }
+    while s.runs.len() > 1 {
+        let n = s.runs.len() - 2
+        if n > 0 && s.runs[n - 1].count < s.runs[n + 1].count { n -= 1 }
+        vm.sort_merge(p, mut s, n)?
+    }
+}
+
+// The length of the run at low. A strictly descending one is turned around.
+priv fn Machine.sort_run(mut vm: Machine, p: Program, mut s: ArraySort, low: u64, high: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if low + 1 == high { return 1 }
+    let falling = vm.sort_less(p, mut s, s.order[low + 1], s.order[low])?
+    let end = low + 2
+    while end < high {
+        if vm.sort_less(p, mut s, s.order[end], s.order[end - 1])? != falling { break }
+        end += 1
+    }
+    if falling {
+        let a = low
+        let b = end - 1
+        while a < b {
+            s.order.swap(a, b)
+            a += 1
+            b -= 1
+        }
+    }
+    end - low
+}
+
+// Binary insertion of everything from start on into the run at low.
+priv fn Machine.sort_insert(mut vm: Machine, p: Program, mut s: ArraySort, low: u64, start: u64, high: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    for at in start..high {
+        let pivot = s.order[at]
+        let left = low
+        let right = at
+        while left < right {
+            let mid = left + ((right - left) >> 1)
+            if vm.sort_less(p, mut s, pivot, s.order[mid])? { right = mid } else { left = mid + 1 }
+        }
+        let to = at
+        while to > left {
+            s.order[to] = s.order[to - 1]
+            to -= 1
+        }
+        s.order[left] = pivot
+    }
+}
+
+// Each run is longer than the next two together.
+priv fn ArraySort.balanced(s: ArraySort, n: u64) -> bool { n < 2 || s.runs[n - 2].count > s.runs[n - 1].count + s.runs[n].count }
+
+priv fn Machine.sort_collapse(mut vm: Machine, p: Program, mut s: ArraySort) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    while s.runs.len() > 1 {
+        let n = s.runs.len() - 2
+        if !s.balanced(n + 1) || !s.balanced(n) {
+            if s.runs[n - 1].count < s.runs[n + 1].count { n -= 1 }
+        } else if s.runs[n].count > s.runs[n + 1].count { return }
+        vm.sort_merge(p, mut s, n)?
+    }
+}
+
+// Merge the runs n and n + 1.
+priv fn Machine.sort_merge(mut vm: Machine, p: Program, mut s: ArraySort, n: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let a = s.runs[n]
+    let b = s.runs[n + 1]
+    s.runs[n].count = a.count + b.count
+    if n + 3 == s.runs.len() { s.runs[n + 1] = s.runs[n + 2] }
+    s.runs.truncate(s.runs.len() - 1)
+    // Leave out what is in place already at both ends.
+    let skip = vm.sort_gallop(p, mut s, s.order[b.start], false, a.start, a.count, 0, true)?
+    if skip == a.count { return }
+    let start = a.start + skip
+    let left = a.count - skip
+    let right = vm.sort_gallop(p, mut s, s.order[b.start - 1], false, b.start, b.count, b.count - 1, false)?
+    if right == 0 { return }
+    s.spare.clear()
+    if left <= right {
+        for i in start..b.start { s.spare.push(s.order[i]) }
+        vm.sort_merge_low(p, mut s, start, left, b.start, right)?
+    } else {
+        for i in b.start..b.start + right { s.spare.push(s.order[i]) }
+        vm.sort_merge_high(p, mut s, start, left, b.start, right)?
+    }
+}
+
+// How many of the count elements from base on belong before key, searching
+// from hint in growing steps. Equal ones are counted if after is set.
+priv fn Machine.sort_gallop(mut vm: Machine, p: Program, mut s: ArraySort, key: u64, spare: bool, base: u64, count: u64, hint: u64, after: bool) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let low = 0u64
+    let high = 0u64
+    let last = 0u64
+    let step = 1u64
+    if vm.sort_goes_before(p, mut s, key, spare, base + hint, after)? {
+        let most = count - hint
+        while step < most {
+            if !vm.sort_goes_before(p, mut s, key, spare, base + hint + step, after)? { break }
+            last = step
+            step = step * 2 + 1
+        }
+        low = hint + last + 1
+        high = hint + std.num.min(step, most)
+    } else {
+        let most = hint + 1
+        while step < most {
+            if vm.sort_goes_before(p, mut s, key, spare, base + hint - step, after)? { break }
+            last = step
+            step = step * 2 + 1
+        }
+        low = hint + 1 - std.num.min(step, most)
+        high = hint - last
+    }
+    while low < high {
+        let mid = low + ((high - low) >> 1)
+        if vm.sort_goes_before(p, mut s, key, spare, base + mid, after)? { low = mid + 1 } else { high = mid }
+    }
+    high
+}
+
+priv fn Machine.sort_goes_before(mut vm: Machine, p: Program, mut s: ArraySort, key: u64, spare: bool, at: u64, after: bool) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let other = if spare { s.spare[at] } else { s.order[at] }
+    if after { !vm.sort_less(p, mut s, key, other)? } else { vm.sort_less(p, mut s, other, key)? }
+}
+
+priv fn ArraySort.move_order(mut s: ArraySort, from: u64, to: u64, count: u64) {
+    if from < to { for i in 0..count { s.order[to + count - 1 - i] = s.order[from + count - 1 - i] } }
+    else { for i in 0..count { s.order[to + i] = s.order[from + i] } }
+}
+
+priv fn ArraySort.move_spare(mut s: ArraySort, from: u64, to: u64, count: u64) {
+    for i in 0..count { s.order[to + i] = s.spare[from + i] }
+}
+
+// Merge from the left. The shorter run a lies in s.spare. A comparator that
+// contradicts itself can use up either run first.
+priv fn Machine.sort_merge_low(mut vm: Machine, p: Program, mut s: ArraySort, start: u64, size: u64, second: u64, other: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let left = size
+    let right = other - 1
+    let to = start + 1
+    let a = 0u64
+    let b = second + 1
+    s.order[start] = s.order[second]
+    let gallop = s.gallop
+    while right > 0 && left > 1 {
+        let wins_a = 0u64
+        let wins_b = 0u64
+        while right > 0 && left > 1 && wins_a < gallop && wins_b < gallop {
+            if vm.sort_less(p, mut s, s.order[b], s.spare[a])? {
+                s.order[to] = s.order[b]
+                b += 1
+                right -= 1
+                wins_b += 1
+                wins_a = 0
+            } else {
+                s.order[to] = s.spare[a]
+                a += 1
+                left -= 1
+                wins_a += 1
+                wins_b = 0
+            }
+            to += 1
+        }
+        if right == 0 || left == 1 { break }
+        // One run keeps winning, so look for the end of its streak.
+        gallop += 1
+        let first = true
+        while first || wins_a >= SORT_GALLOP || wins_b >= SORT_GALLOP {
+            first = false
+            gallop = std.num.max(gallop - 1, 1)
+            s.gallop = gallop
+            wins_a = vm.sort_gallop(p, mut s, s.order[b], true, a, left, 0, true)?
+            s.move_spare(a, to, wins_a)
+            to += wins_a
+            a += wins_a
+            left -= wins_a
+            if wins_a > 0 && left <= 1 { break }
+            s.order[to] = s.order[b]
+            to += 1
+            b += 1
+            right -= 1
+            if right == 0 { break }
+            wins_b = vm.sort_gallop(p, mut s, s.spare[a], false, b, right, 0, false)?
+            s.move_order(b, to, wins_b)
+            to += wins_b
+            b += wins_b
+            right -= wins_b
+            if right == 0 { break }
+            s.order[to] = s.spare[a]
+            to += 1
+            a += 1
+            left -= 1
+            if left == 1 { break }
+        }
+        if right == 0 || left <= 1 { break }
+        gallop += 1
+        s.gallop = gallop
+    }
+    if right > 0 && left == 1 {
+        s.move_order(b, to, right)
+        s.order[to + right] = s.spare[a]
+    } else { s.move_spare(a, to, left) }
+}
+
+// Merge from the right. The shorter run b lies in s.spare.
+priv fn Machine.sort_merge_high(mut vm: Machine, p: Program, mut s: ArraySort, start: u64, size: u64, second: u64, other: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    // All positions here are one past the element they stand for.
+    let left = size - 1
+    let right = other
+    let to = second + other - 1
+    s.order[to] = s.order[start + left]
+    let gallop = s.gallop
+    while left > 0 && right > 1 {
+        let wins_a = 0u64
+        let wins_b = 0u64
+        while left > 0 && right > 1 && wins_a < gallop && wins_b < gallop {
+            if vm.sort_less(p, mut s, s.spare[right - 1], s.order[start + left - 1])? {
+                s.order[to - 1] = s.order[start + left - 1]
+                left -= 1
+                wins_a += 1
+                wins_b = 0
+            } else {
+                s.order[to - 1] = s.spare[right - 1]
+                right -= 1
+                wins_b += 1
+                wins_a = 0
+            }
+            to -= 1
+        }
+        if left == 0 || right == 1 { break }
+        gallop += 1
+        let first = true
+        while first || wins_a >= SORT_GALLOP || wins_b >= SORT_GALLOP {
+            first = false
+            gallop = std.num.max(gallop - 1, 1)
+            s.gallop = gallop
+            wins_a = left - vm.sort_gallop(p, mut s, s.spare[right - 1], false, start, left, left - 1, true)?
+            to -= wins_a
+            left -= wins_a
+            s.move_order(start + left, to, wins_a)
+            if left == 0 { break }
+            to -= 1
+            right -= 1
+            s.order[to] = s.spare[right]
+            if right == 1 { break }
+            wins_b = right - vm.sort_gallop(p, mut s, s.order[start + left - 1], true, 0, right, right - 1, false)?
+            to -= wins_b
+            right -= wins_b
+            s.move_spare(right, to, wins_b)
+            if wins_b > 0 && right <= 1 { break }
+            to -= 1
+            left -= 1
+            s.order[to] = s.order[start + left]
+            if left == 0 { break }
+        }
+        if left == 0 || right <= 1 { break }
+        gallop += 1
+        s.gallop = gallop
+    }
+    if left > 0 && right == 1 {
+        s.move_order(start, to - left, left)
+        s.order[to - left - 1] = s.spare[0]
+    } else { s.move_spare(0, to - right, right) }
+}
