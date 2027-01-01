@@ -65,6 +65,7 @@ fn Machine.append_local(mut vm: Machine, scope: u64, name: str, move slot: Slot)
     let previous = vm.scopes[scope].head
     if previous == std.u64.MAX {
         vm.scopes[scope].first = i
+        vm.gc.closed[i % vm.gc.closed.len()] = std.u64.MAX
     } else if i != previous + 1 {
         vm.scopes[scope].contiguous = false
     }
@@ -278,6 +279,7 @@ fn Machine.uninitialized(mut vm: Machine, name: str, line: u64) -> Issue {
 @inline(always)
 fn Machine.read_lexical(mut vm: Machine, i: u64, name: str, line: u64) -> Value fails { Issue } {
     if i != std.u64.MAX {
+        if vm.locals[i].slot.packed { vm.read_trees(i, line)? }
         let value = vm.locals[i].slot.value
         if value.kind == Kind.Pending { fail vm.uninitialized(name, line) }
         // A linked import is initialized, but its target may still be in the TDZ.
@@ -776,7 +778,9 @@ priv fn Machine.execute_let(mut vm: Machine, p: Program, id: u64, n: Node, scope
             vm.define(scope, "*mockDefault", Slot { value: value.clone() })?
         }
     }
-    vm.define_near(scope, id, n.text, Slot { value, writable: n.form == Form.Let })?
+    let tree_candidate = value.kind == Kind.Array && n.form == Form.Const && n.resource == ResourceMode.None &&
+        vm.scopes[scope].parameters != std.u64.MAX && !n.text.starts_with("*")
+    vm.define_near(scope, id, n.text, Slot { value, writable: n.form == Form.Let, tree_candidate })?
     return .None
 }
 
@@ -1016,6 +1020,10 @@ fn Value.equals_literal(v: Value, n: Node) -> Option<bool> {
 @inline(never)
 priv fn Machine.member_expression(mut vm: Machine, p: Program, n: Node, id: u64, scope: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if n.text == "length" && p.nodes[n.children[0]].form == Form.Name {
+        if vm.gc.cycles != 0 && vm.tree_slot(p, n.children[0], scope) is .Some(local) {
+            vm.visit(p.nodes[n.children[0]].line)?
+            return number(vm.heap[vm.locals[local].slot.value.index].items.len().to_f64())
+        }
         if p.nodes[n.children[0]].text == "arguments" && vm.scopes[scope].with_scope == std.u64.MAX {
             let slot = vm.near_slot(scope, n.children[0], "arguments")
             if slot == std.u64.MAX { slot = vm.find_slot(scope, "arguments") }
@@ -1050,8 +1058,49 @@ priv fn Machine.member_expression(mut vm: Machine, p: Program, n: Node, id: u64,
     return vm.read_member(p, left, n.text, line)?
 }
 
+// The lexer lowers a template into a left-associated chain whose first
+// operand is always a string literal. Build one string, converting each
+// substitution before evaluating the next one. Intermediate prefixes never
+// escape, even when a substitution calls back into JavaScript.
+@inline(never)
+priv fn Machine.append_template(mut vm: Machine, p: Program, n: Node, scope: u64, mut out: str) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let left = p.nodes[n.children[0]]
+    vm.visit(left.line)?
+    if left.binop == BinOp.Template {
+        vm.expr_depth += 1
+        defer { vm.expr_depth -= 1 }
+        vm.append_template(p, left, scope, mut out)?
+    } else {
+        vm.append_fragment(mut out, left.text, n.line)?
+    }
+    let part = vm.eval_node(p, n.children[1], scope)?
+    if !part.primitive() && !(part.kind is .BigInt | .Symbol) {
+        part = vm.to_primitive_default(p, part, n.line, "string")?
+    }
+    if part.kind == Kind.Symbol { fail vm.node_error(n.line, "", "Cannot convert a Symbol value to a string")? }
+    if part.kind is .String | .BigInt { vm.append_fragment(mut out, part.text, n.line)? }
+    else { vm.append_fragment(mut out, part.display(), n.line)? }
+}
+
+priv fn Machine.append_fragment(mut vm: Machine, mut out: str, part: str, line: u64) fails { Issue } {
+    vm.charge(part.len(), line)?
+    let join = part.starts_with(UNIT_PREFIX) && out.contains(UNIT_PREFIX)
+    out.push(part)
+    if join {
+        vm.spend_steps(out.len(), line)?
+        vm.charge(out.len(), line)?
+        out = join_units(out)
+    }
+}
+
 @inline(never)
 priv fn Machine.binary_expression(mut vm: Machine, p: Program, n: Node, scope: u64, line: u64, tail: Operand) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if n.binop == BinOp.Template {
+        vm.charge(16, line)?
+        let text = ""
+        vm.append_template(p, n, scope, mut text)?
+        return Value { kind: Kind.String, text }
+    }
     let left = vm.eval_node(p, n.children[0], scope)?
     if left.kind == Kind.Short { return left }
     match n.binop {
@@ -1116,8 +1165,6 @@ priv fn Machine.binary_expression(mut vm: Machine, p: Program, n: Node, scope: u
         }
     }
     match n.binop {
-        // Template substitutions use ToString even when lowered to +.
-        .Template => return vm.add_values(p, left, vm.to_primitive_default(p, right, line, "string")?, line)?,
         .Add => return vm.add_values(p, left, right, line)?,
         .StrictEq => {
             if left.kind == Kind.String && right.kind == Kind.String { return boolean(left.text == right.text) }
@@ -1169,6 +1216,12 @@ priv fn Machine.literal_expression(mut vm: Machine, p: Program, n: Node, scope: 
                 let count = vm.heap[input.index].items.len()
                 vm.spend_steps(count + 1, line)?
                 if data.items.len() + count > vm.bytes / 64 { fail Issue { line, message: "Array spread limit exceeded" } }
+                // For a leading spread the literal's initial capacity only
+                // counted the spread itself. Reserve the dense prefix and
+                // the remaining expressions together before copying it.
+                if data.items.is_empty() && count > data.items.cap() {
+                    data.items.reserve(count + n.children.len() - 1)
+                }
                 for j in 0..count { data.items.push(vm.heap[input.index].items[j].element()) }
                 continue
             }
@@ -1304,6 +1357,20 @@ fn Machine.assign_target(mut vm: Machine, p: Program, n: Node, target: Reference
     // A short-circuited logical assignment does not invoke a setter.
     if (n.text == "??=" && !old.nullish()) || (n.text == "&&=" && !old.truth()) ||
         (n.text == "||=" && old.truth()) { return old }
+    // The string returned by deref is already an independent copy. Use it
+    // as the builder, and only write back after all substitutions succeed.
+    let right = p.nodes[n.children[1]]
+    if n.text == "+=" && old.kind == Kind.String && right.binop == BinOp.Template {
+        vm.visit(right.line)?
+        vm.charge(old.text.len() + 16, line)?
+        let text = std.mem.take(mut old.text)
+        {
+            vm.expr_depth += 1
+            defer { vm.expr_depth -= 1 }
+            vm.append_template(p, right, scope, mut text)?
+        }
+        return vm.put_assignment(p, target, Value { kind: Kind.String, text }, scope, line)?
+    }
     let hint = if p.nodes[n.children[0]].form == Form.Name && !p.nodes[n.children[0]].grouped && (n.text is "=" | "??=" | "||=" | "&&=") { target.name.clone() } else { "" }
     let rhs = vm.eval_node(p, n.children[1], scope, .Ordinary, hint)?
     if !(n.text is "=" | "??=" | "||=" | "&&=") {
@@ -1677,6 +1744,9 @@ priv fn Machine.invoke_expression(mut vm: Machine, p: Program, n: Node, id: u64,
 
 @inline(never)
 priv fn Machine.index_expression(mut vm: Machine, p: Program, n: Node, id: u64, scope: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.gc.cycles != 0 && vm.tree_slot(p, n.children[0], scope) is .Some(local) {
+        if vm.tree_index(p, n, scope, local, line)? is .Some(item) { return item }
+    }
     if vm.long_text_unit(p, n.children[0], n.children[1], scope, "", line)? is .Some(value) { return value }
     let left = vm.eval_node(p, n.children[0], scope)?
     if left.kind == Kind.Short || (n.optional && left.nullish()) { return Value { kind: Kind.Short } }
@@ -1700,7 +1770,7 @@ priv fn Machine.index_expression(mut vm: Machine, p: Program, n: Node, id: u64, 
     return vm.read_member(p, left, name, line)?
 }
 
-priv fn collect_closure_refs(nodes: Vec<Node>, id: u64, params: Vec<str>, arrow: bool, mut refs: Vec<str>, mut budget: u64) -> bool {
+priv fn collect_closure_refs(nodes: Vec<Node>, id: u64, params: Vec<str>, arrow: bool, mut refs: Vec<str>, mut budget: u64, nested_only: bool = false) -> bool {
     if budget == 0 { return false }
     budget -= 1
     let n = nodes[id]
@@ -1711,24 +1781,132 @@ priv fn collect_closure_refs(nodes: Vec<Node>, id: u64, params: Vec<str>, arrow:
     if n.op == "call" && !n.children.is_empty() && nodes[n.children[0]].op == "id" && nodes[n.children[0]].text == "eval" {
         return false
     }
-    if arrow && n.op == "this" {
+    // A field initializer can run later without a function node around it.
+    if nested_only && n.op == "class" { return false }
+    if !nested_only && arrow && n.op == "this" {
         refs.push("this")
         return true
     }
     if n.op == "id" {
         if n.text is "*super*" | "*new.target*" | "*instance*" { return false }
-        if !params.contains(n.text) && !refs.contains(n.text) { refs.push(n.text.clone()) }
+        if !nested_only && !params.contains(n.text) && !refs.contains(n.text) { refs.push(n.text.clone()) }
         return true
     }
     let child_arrow = arrow && !n.owns_this()
+    let outside = nested_only && !n.function_node()
     for child in n.children {
-        if !collect_closure_refs(nodes, child, params, child_arrow, mut refs, mut budget) { return false }
+        if !collect_closure_refs(nodes, child, params, child_arrow, mut refs, mut budget, outside) { return false }
     }
     true
 }
 
-// Skip enclosing block and loop scopes that declare none of the closure's
-// referenced names so callbacks in loops do not pin per-iteration scopes.
+// A closure keeps its scope, but a completed call need not keep inputs
+// and scratch objects that only the call itself used. Count even shadowed
+// names as uses. Keep everything if a dynamic lookup could observe it.
+@inline(never)
+priv fn Machine.release_uncaptured(mut vm: Machine, p: Program, id: u64, scope: u64, parameters: bool) {
+    if vm.dyn_active != 0 || vm.dynamic.extended || vm.node_vm.active ||
+        vm.scopes[scope].with_scope != std.u64.MAX || vm.scopes[scope].size > 64 || vm.scopes[scope].size == 0 { return }
+    if !vm.gc.uncaptured.contains(id) {
+        let names: Vec<str> = []
+        let refs: Vec<str> = []
+        let budget = 2048u64
+        // Default arguments can themselves create closures on the parameter scope.
+        let safe = if parameters {
+            for child in p.nodes[id].children {
+                if !collect_closure_refs(p.nodes, child, [], true, mut refs, mut budget, true) { break false }
+            } else { true }
+        } else { collect_closure_refs(p.nodes, id, [], true, mut refs, mut budget, true) }
+        if safe {
+            let i = vm.scopes[scope].head
+            while i != std.u64.MAX {
+                let name = vm.locals[i].name
+                if name != "arguments" && !name.starts_with("*") && !refs.contains(name) {
+                    names.push(name.clone())
+                }
+                i = vm.locals[i].previous
+            }
+        }
+        vm.gc.uncaptured.insert(id, move names)
+    }
+    let first = vm.scopes[scope].first
+    let end = release_names(mut vm.locals, mut vm.scopes, scope, vm.gc.uncaptured, id, mut vm.gc.closed)
+    if vm.scopes[scope].size != 0 { vm.gc.closed[first % vm.gc.closed.len()] = scope }
+    if end == vm.locals.len() { return }
+    // A numeric kernel can cache absolute indices. Lexical offset hints
+    // validate the name on each use, but these guards need re-resolution.
+    for k in 0..vm.kernels.len() {
+        if vm.kernels[k].guard_locals > first { vm.kernels[k].guard_scope = std.u64.MAX }
+    }
+    vm.leave(vm.scopes.len(), end)
+    for i in first..end { vm.gc_stored(i) }
+}
+
+// A returned call can have closed-over frames above its own, in any
+// order after GC recycles scope indices. Only slide a bounded, contiguous
+// run of completed calls. Gaps and indexed layouts take the fallback.
+priv fn local_tail(scopes: Vec<Scope>, scope: u64, total: u64, closed: Vec<u64>) -> bool {
+    let s = scopes[scope]
+    if !s.contiguous || !s.index.is_empty() || s.head == std.u64.MAX || total - s.first > closed.len() { return false }
+    let at = s.head + 1
+    while at < total {
+        let j = closed[at % closed.len()]
+        if j >= scopes.len() { return false }
+        let younger = scopes[j]
+        if younger.first != at || !younger.contiguous || !younger.index.is_empty() { return false }
+        at = younger.head + 1
+    }
+    at == total
+}
+
+priv fn release_names(mut locals: Vec<Local>, mut scopes: Vec<Scope>, scope: u64, cache: Map<u64, Vec<str>>, id: u64, mut closed: Vec<u64>) -> u64 {
+    let .Some(names) = cache.get_view(id) else { return locals.len() }
+    if names.is_empty() { return locals.len() }
+    if local_tail(scopes, scope, locals.len(), closed) {
+        let first = scopes[scope].first
+        let after = scopes[scope].head + 1
+        let next = first
+        for i in first..after {
+            if !locals[i].slot.mapped && names.contains(locals[i].name) { continue }
+            if next != i {
+                locals.swap(next, i)
+                locals[next].previous = if next == first { std.u64.MAX } else { next - 1 }
+            }
+            next += 1
+        }
+        if next == after { return locals.len() }
+        scopes[scope].size = next - first
+        if next == first { scopes[scope].head = std.u64.MAX; scopes[scope].first = std.u64.MAX }
+        else { scopes[scope].head = next - 1 }
+        if after == locals.len() { return next }
+        let removed = after - next
+        let at = after
+        while at < locals.len() {
+            let j = closed[at % closed.len()]
+            closed[(at - removed) % closed.len()] = j
+            at = scopes[j].head + 1
+            scopes[j].first -= removed
+            scopes[j].head -= removed
+        }
+        for i in after..locals.len() {
+            locals.swap(next, i)
+            if locals[next].previous != std.u64.MAX { locals[next].previous -= removed }
+            next += 1
+        }
+        return next
+    }
+    let i = scopes[scope].head
+    while i != std.u64.MAX {
+        if !locals[i].slot.mapped && (locals[i].slot.value.kind is .Object | .Array | .String) && names.contains(locals[i].name) {
+            locals[i].slot.value = Value {}
+        }
+        i = locals[i].previous
+    }
+    locals.len()
+}
+
+// Skip scopes that declare none of the closure's referenced names. This
+// lets leave() reclaim a whole call even if its callback outlives it.
 priv fn Machine.hoist_closure_scope(mut vm: Machine, p: Program, id: u64, scope: u64) -> u64 {
     if vm.dynamic.extended || vm.node_vm.active || vm.scopes[scope].prog != vm.dyn_active ||
         id >= vm.addresses.len() || vm.addresses.len() != p.nodes.len() { return scope }
@@ -1762,7 +1940,17 @@ priv fn Machine.hoist_closure_scope(mut vm: Machine, p: Program, id: u64, scope:
         let s = vm.scopes[at]
         let parent = s.parent
         if parent == 0 || parent == std.u64.MAX || vm.scopes[parent].parent == std.u64.MAX { break }
-        if s.with_scope != std.u64.MAX || s.parameters != std.u64.MAX || s.initializer || s.catches || s.method { break }
+        if s.with_scope != std.u64.MAX || s.initializer || s.catches || s.method { break }
+        if s.parameters != std.u64.MAX {
+            // Only cross the current function's fully declared, shared
+            // parameter and body scope. Direct eval can still introduce
+            // names there and makes the parser mark uses_new_target.
+            if s.parameters != at || vm.frames.is_empty() { break }
+            let frame = vm.frames[vm.frames.len() - 1]
+            if frame.scope != at || !(frame.kind is .Call | .Test | .Construct) { break }
+            let owner = p.nodes[frame.node]
+            if !owner.simple_params || owner.uses_new_target { break }
+        }
         let ps = vm.scopes[parent]
         if s.strict != ps.strict || s.sloppy_script != ps.sloppy_script || s.prog != ps.prog || s.tail_returns != ps.tail_returns { break }
         let hit = for name in refs {
@@ -2421,6 +2609,10 @@ fn Machine.call_once(mut vm: Machine, p: Program, target: Value, args: Vec<Value
         return vm.async_start(p, f.children[count], body_scope, line)?
     }
     let result = vm.block(p, f.children[count], body_scope)? ?? Value {}
+    if vm.captured > scope && !f.asynchronous() && new_target.is_none() {
+        vm.release_uncaptured(p, f.children[count], body_scope, false)
+        if separate { vm.release_uncaptured(p, target.index, scope, true) }
+    }
     if new_target.is_some() {
         if result.object_like() { return result }
         // The constructor body has completed. Derived return and unbound

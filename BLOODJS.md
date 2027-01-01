@@ -369,10 +369,17 @@ configuration does not list still runs with its settings.
   usual limits, including functions and promises. The Vite plugins of a Vitest
   configuration run in BloodJS with their `config`, `configEnvironment`,
   `configResolved`, `resolveId`, `load` and `transform` hooks, their order,
-  filters and options, once per package. Built-in replacements stand in for the
-  React and `vite-tsconfig-paths` plugins. A plugin that fails is an error in
-  the report. Component styles are empty as in Vitest, except that CSS modules
-  and `test.css` fail.
+  filters and options. The loader transforms modules on demand and resolves
+  imports from the transformed syntax tree. Files in a batch share the plugin
+  compiler and its results by project and client or server environment.
+  Changing a source file invalidates its transform and its resolved imports.
+  The hooks requested by one file share its compiler initialization budget.
+  The in-process server passes event emitters to `configureServer` and emits
+  `close` before draining pending jobs. It does not listen on a network port.
+  Each test file still executes its own modules in a fresh VM. Built-in
+  replacements stand in for the React and `vite-tsconfig-paths` plugins.
+  A plugin that fails is an error in the report. Component styles are empty
+  as in Vitest, except that CSS modules and `test.css` fail.
 - Vitest: `include`, `exclude`, `dir`, `globals`, `environment`, `setupFiles`,
   `env`, `alias`, `define`, timeouts, mock resets, `resolve.alias`,
   `resolve.conditions`, `resolve.tsconfigPaths` and `projects` with inline

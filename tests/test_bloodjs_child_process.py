@@ -64,6 +64,28 @@ class ChildProcess(unittest.TestCase):
             time.sleep(0.02)
         self.fail(f"still running: {self.running(mark)}")
 
+    def test_serial_files_recheck_executables_on_path(self):
+        first = self.work / "first choice"
+        first.mkdir()
+        node = first / "node"
+        node.write_text("#!/bin/sh\nexit 0\n")
+        node.chmod(0o644)
+        self.environment["PATH"] = f'{first}:{self.environment["PATH"]}'
+        self.report({
+            "a.test.js": f"""
+                import fs from "node:fs";
+                test("skip a non-executable", () => {{
+                    expect(process.execPath).toBe({json.dumps(str(self.root / "bin/node"))});
+                    fs.chmodSync("first choice/node", 0o755);
+                }});
+            """,
+            "b.test.js": f"""
+                test("see the new executable", () => {{
+                    expect(process.execPath).toBe({json.dumps(str(node))});
+                }});
+            """,
+        }, 2, options=("--serial",))
+
     def test_synchronous_calls_have_the_result_and_error_shapes_of_node(self):
         self.script(r"""
             import {spawnSync, execSync, execFileSync} from "node:child_process";

@@ -63,25 +63,47 @@ struct Property {
 // Only wide scopes, wide objects and keyed collections need a hash
 // table. Keep the table itself out of every small arena entry.
 struct NameTable { slots: Map<str, u64>, shift: u64 = 0 }
-struct NameIndex { tables: Vec<NameTable> = [] }
+struct NameIndex { table: Option<std.Box<NameTable>> = .None }
 
 fn indexed_names(move slots: Map<str, u64>) -> NameIndex {
-    NameIndex { tables: [NameTable { slots }] }
+    NameIndex { table: .Some(std.Box.new(NameTable { slots })) }
 }
-fn NameIndex.is_empty(index: NameIndex) -> bool { index.tables.is_empty() }
+fn NameIndex.is_empty(index: NameIndex) -> bool { index.table.is_none() }
 fn NameIndex.lookup(index: NameIndex, name: str) -> Option<u64> {
-    if index.tables.is_empty() { return .None }
-    let position = index.tables[0].slots.lookup(name) ?? return .None
-    .Some(position - index.tables[0].shift)
+    let .Some(box) = index.table else { return .None }
+    let table = box.view()
+    let position = table.slots.lookup(name) ?? return .None
+    .Some(position - table.shift)
 }
 fn NameIndex.contains(index: NameIndex, name: str) -> bool { index.lookup(name).is_some() }
 fn NameIndex.insert(mut index: NameIndex, move name: str, offset: u64) {
-    if index.tables.is_empty() { index.tables = [NameTable { slots: Map.new<str, u64>() }] }
-    let position = offset + index.tables[0].shift
-    index.tables[0].slots.insert(name, position)
+    let box = index.table.take() ?? std.Box.new(NameTable { slots: Map.new<str, u64>() })
+    let table = box.view_of_mut()
+    let position = offset + table[0].shift
+    table[0].slots.insert(name, position)
+    index.table = .Some(box)
 }
-fn NameIndex.remove(mut index: NameIndex, name: str) {
-    if !index.tables.is_empty() { let _ = index.tables[0].slots.remove(name) }
+fn NameIndex.remove(mut index: NameIndex, name: str, shift: bool = false) {
+    let .Some(box) = index.table.take() else { return }
+    let table = box.view_of_mut()
+    let _ = table[0].slots.remove(name)
+    if shift { table[0].shift += 1 }
+    index.table = .Some(box)
+}
+
+// Only records with deleted lazy properties need a set. Keep one nullable
+// pointer in every other record, including arrays and plain objects.
+struct RemovedNames { names: Option<std.Box<Set<str>>> = .None }
+
+fn RemovedNames.contains(removed: RemovedNames, name: str) -> bool {
+    if removed.names is .Some(names) { names.view().contains(name) } else { false }
+}
+
+fn RemovedNames.insert(mut removed: RemovedNames, move name: str) {
+    let names = removed.names.take() ?? std.Box.new(Set.new<str>())
+    let set = names.view_of_mut()
+    let _ = set[0].insert(name)
+    removed.names = .Some(names)
 }
 
 @derive(Copy, std.Eq)
@@ -110,8 +132,9 @@ struct Record {
     raw_json: bool = false,
     // A deleted lazy property must not be reconstructed from its intrinsic
     // table. A later definition lives in properties at its new insertion point.
-    removed: NameIndex = NameIndex {},
+    removed: RemovedNames = RemovedNames {},
     fields: NameIndex = NameIndex {},
+    trees: Option<std.Box<PackedTrees>> = .None,
     properties: Vec<Property> = [],
     items: Vec<Value> = [],
     keys: Vec<Value> = [],
@@ -137,6 +160,9 @@ fn Record.set_field(mut r: Record, name: str, move value: Value) {
 @inline(always)
 fn Record.append_field(mut r: Record, name: str, move value: Value) {
     let i = r.properties.len()
+    // An initially empty dictionary often only gets one entry. A bare
+    // push would allocate several full descriptors on the first write.
+    if i == 0 && r.ordinary { r.properties.reserve(1) }
     r.properties.push(Property { name: name.clone(), value })
     // Some builtins start with a prebuilt property vector. When the
     // first named write creates an index, include all preexisting fields.
@@ -144,7 +170,7 @@ fn Record.append_field(mut r: Record, name: str, move value: Value) {
         for j in 0..r.properties.len() { r.fields.insert(r.properties[j].name.clone(), j) }
     } else if i > 11 { r.fields.insert(name.clone(), i) }
 }
-struct Slot { value: Value, writable: bool = false, mapped: bool = false, function_name: bool = false, deletable: bool = false, args_len: bool = false }
+struct Slot { value: Value, writable: bool = false, mapped: bool = false, function_name: bool = false, deletable: bool = false, args_len: bool = false, tree_candidate: bool = false, packed: bool = false }
 struct Local { name: str, slot: Slot, previous: u64 }
 struct Scope {
     tail_returns: bool = false,
@@ -682,6 +708,11 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, date_times: Map<u64, f64>, 
     let exact = strict && mode != Equality.Chai
     if budget == 0 || stack.len() > 96 { fail Issue { line: 0, message: "Comparison limit exceeded" } }
     budget -= 1
+    // Both sides must be primitive: the other operand could be a matcher.
+    // Node's legacy comparison can coerce values and charges its own steps.
+    if mode != Equality.Node && a.primitive() && b.primitive() && a.null_prototype == b.null_prototype {
+        return a.same(b, true)
+    }
     if a.kind == Kind.Import || b.kind == Kind.Import {
         return deep_equal(heap, locals, date_times, settled(locals, a), settled(locals, b), mode, mut budget, mut stack, node)?
     }
@@ -714,7 +745,7 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, date_times: Map<u64, f64>, 
         if exact && mode != Equality.Ava && a.has_null_parent(heap) != b.has_null_parent(heap) { return false }
     }
     if (a.kind == Kind.Buffer || a.byte_view()) && node is .Some(options) { return options.same_elements(a, b, mut budget)? }
-    if a.kind == Kind.Object && b.kind == Kind.Object {
+    if a.kind == Kind.Object && b.kind == Kind.Object && (!a.text.is_empty() || !b.text.is_empty()) {
         let x = boxed_primitive(heap, a)
         let y = boxed_primitive(heap, b)
         if x.is_some() != y.is_some() { return false }
@@ -860,20 +891,52 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, date_times: Map<u64, f64>, 
     }
     // Only enumerable own keys participate in structural equality. A
     // hidden property on the other side is equivalent to an absent one.
-    for prop in x.properties {
+    // For matching insertion order, each slot proves membership in both
+    // directions. Keep visiting the left side in order even after a mismatch.
+    let prefix = 0u64
+    for j in 0..x.properties.len() {
+        let prop = x.properties[j]
         if !prop.enumerable || (legacy && symbol_key(prop.name)) { continue }
         if prop.accessor { fail Issue { line: 0, message: "Unsupported getter during deep comparison" } }
-        if y.property(prop.name) is .Some(i) && y.properties[i].enumerable {
+        let at: Option<u64> = if j < y.properties.len() && prop.name == y.properties[j].name {
+            if j == prefix { prefix += 1 }
+            .Some(j)
+        } else { y.property(prop.name) }
+        if at is .Some(i) && y.properties[i].enumerable {
             if y.properties[i].accessor { fail Issue { line: 0, message: "Unsupported getter during deep comparison" } }
             if !deep_equal(heap, locals, date_times, prop.value, y.properties[i].value, mode, mut budget, mut stack, node)? { return false }
         } else if strict || prop.value.kind != Kind.Undefined { return false }
     }
-    for prop in y.properties {
+    for j in prefix..y.properties.len() {
+        let prop = y.properties[j]
         if !prop.enumerable || (legacy && symbol_key(prop.name)) || (!strict && prop.value.kind == Kind.Undefined) { continue }
         let .Some(i) = x.property(prop.name) else { return false }
         if !x.properties[i].enumerable { return false }
     }
     true
+}
+
+test "deep equality charges aligned leaves and checks the remaining keys" {
+    let vm = Machine {}
+    let a = vm.record(Kind.Object, Record {}, 1)?
+    let b = vm.record(Kind.Object, Record {}, 1)?
+    for i in [a.index, b.index] {
+        vm.heap[i].set_field("id", number(1.0))
+        vm.heap[i].set_field("value", string("two"))
+    }
+    let stack: Vec<(u64, u64)> = []
+    let budget = 2u64
+    let exhausted = try {
+        let _ = deep_equal(vm.heap, vm.locals, vm.date_times, a, b, Equality.Loose, mut budget, mut stack)?
+        false
+    } catch { Issue { message, .. } => message == "Comparison limit exceeded" }
+    assert exhausted && budget == 0 && stack.is_empty()
+    vm.heap[b.index].set_field("extra", Value {})
+    budget = 3
+    assert deep_equal(vm.heap, vm.locals, vm.date_times, a, b, Equality.Loose, mut budget, mut stack)?
+    assert budget == 0
+    budget = 3
+    assert !deep_equal(vm.heap, vm.locals, vm.date_times, a, b, Equality.Strict, mut budget, mut stack)?
 }
 
 // ToUint32 truncates toward zero and wraps modulo 2^32 before a shift.
@@ -1159,4 +1222,26 @@ fn Machine.add_values(mut vm: Machine, p: Program, left: Value, right: Value, li
     let x = if a.kind == Kind.Number { a.number } else { a.numeric(line)? }
     let y = if b.kind == Kind.Number { b.number } else { b.numeric(line)? }
     number(x + y)
+}
+
+test "small records grow from a single property into an indexed object" {
+    let r = Record { ordinary: true }
+    assert std.mem.size_of<Record>() <= 144
+    r.set_field("child", number(1.0))
+    assert r.properties.cap() == 1
+    r.set_field("child", number(2.0))
+    for i in 1..13 { r.set_field("field$i", number(i.to_f64())) }
+    assert r.properties.len() == 13 && !r.fields.is_empty()
+    assert r.property("child") == .Some(0) && r.properties[0].value.number == 2.0
+    for i in 1..13 { assert r.property("field$i") == .Some(i) }
+}
+
+test "cloned records keep deleted lazy names independently" {
+    let r = Record {}
+    assert !r.removed.contains("message")
+    r.removed.insert("message")
+    let copy = r.clone()
+    copy.removed.insert("stack")
+    assert copy.removed.contains("message") && copy.removed.contains("stack")
+    assert r.removed.contains("message") && !r.removed.contains("stack")
 }

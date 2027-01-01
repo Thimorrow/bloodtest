@@ -73,14 +73,14 @@ make
 python3 benchmarks/catalog/compare.py --self-test bloodtest bloodjs bun node
 python3 benchmarks/catalog/compare.py --cold --runs 21 --json bloodtest bun
 python3 benchmarks/catalog/compare.py --runs 21 --json bloodtest bloodjs bun node deno
-python3 benchmarks/catalog/watch.py --runs 21 --json bloodtest bloodtest-hot bun
+python3 benchmarks/catalog/watch.py --runs 21 --json bloodtest bloodtest-blood bloodtest-hot bun
 ```
 
 Named runners are required. Leave the names out to use the available built-ins. The `bloodjs` row runs the standalone tree interpreter on source. The `bloodtest` row uses `--native` and JavaScriptCore. Each row checks the reported engine, test counts and names of the failures. Follow the [external runner setup](benchmarks/catalog/EXTERNAL.md) to add Vitest, Jest, Rstest, Mocha or AVA to the fresh-process run.
 
 `compare.py` alternates fresh CLI processes with captured output. Its measurements include startup and teardown. Each framework uses its own registration, reporter and assertion implementation. Node and Deno use Node's strict deep equality. Disk caches can remain warm by default. The `--cold` option uses the same temporary directories per process as the suite harness. A failing process must exit with a nonzero status.
 
-`watch.py` starts each watcher separately. The clock runs from opening the imported module for a single fixed-length write through receiving a complete report. Each report must identify the exact edit. Timed edits alternate two equivalent stock comparisons. Watchers are measured in the requested order, so reverse that order on repeat runs. Keep `bloodtest-hot` separate because it reuses globals. Both scripts include the median, nearest-rank p95, range and individual samples in their timed JSON output.
+`watch.py` starts each watcher separately. The clock runs from opening the imported module for a single fixed-length write through receiving a complete report. Each report must identify the exact edit. Timed edits alternate two equivalent stock comparisons. Watchers are measured in the requested order, so reverse that order on repeat runs. The `bloodtest` and `bloodtest-blood` modes use isolated JavaScriptCore and BloodJS runs respectively. Each report must name the requested engine. Keep `bloodtest-hot` separate because it reuses globals. Both scripts include the median, nearest-rank p95, range and individual samples in their timed JSON output.
 
 ## Arithmetic
 

@@ -69,6 +69,39 @@ class RepeatedEvaluation(unittest.TestCase):
                     self.assertEqual([x.split(" > ")[-1] for x in result["logs"]],
                                      [f"log {i}" for i in order])
 
+    def test_serial_bloodjs_runs_files_in_order_with_fresh_globals(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "order").write_text("")
+            (root / "state.js").write_text("export const state = {count: 0};")
+            for i in range(8):
+                previous = "x" * i
+                (root / f"{i}.test.js").write_text(f"""
+                    import fs from "node:fs";
+                    import {{state}} from "./state.js";
+                    test("row {i}", () => {{
+                        expect(fs.readFileSync("order", "utf8")).toBe("{previous}");
+                        fs.appendFileSync("order", "x");
+                        expect(++state.count).toBe(1);
+                        expect(globalThis.visited).toBe(undefined);
+                        globalThis.visited = true;
+                        expect({i}).toBe({4 if i == 3 else i});
+                    }});
+                """)
+            proc = subprocess.run(
+                [ROOT / "bloodtest", "--blood", "--serial", "--json", "--test-ids", "."],
+                cwd=root, capture_output=True, timeout=15,
+            )
+            self.assertEqual(proc.returncode, 1, proc)
+            result = json.loads(proc.stdout)
+            self.assertEqual((result["engine"], result["passed"], result["failed"]), ("bloodjs", 7, 1))
+            self.assertEqual((root / "order").read_text(), "x" * 8)
+            self.assertEqual(
+                [(t["titles"], t["status"]) for t in result["tests"]],
+                [([f"row {i}"], "failed" if i == 3 else "passed") for i in range(8)],
+            )
+            self.assertIn("expected 3 toBe 4", result["errors"][0])
+
     def test_reordered_fields_and_overwrites(self):
         self.compare("""
             let calls = 0;

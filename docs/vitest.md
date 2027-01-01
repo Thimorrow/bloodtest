@@ -127,6 +127,8 @@ Imports that need generated modules require existing Kit development output in `
 
 `ssr.external` accepts a list of packages and takes precedence over `ssr.noExternal` for those packages. Tailwind and Lingui plugin declarations are recognized for tests without CSS generation or catalog compilation. The runner reports these limitations on stderr and rejects catalog imports requiring compilation. A literal `?raw` import still reads the source text.
 
+With `react({ plugins: [["@lingui/swc-plugin", {}]] })` from `@vitejs/plugin-react-swc`, the native compiler expands named `t`, `msg` and `defineMessage` imports from `@lingui/core/macro`. Tagged templates and literal descriptors support simple variable substitutions. `t` calls the project's `@lingui/core` runtime. Other SWC plugins, custom macro options, plural and JSX macros still require the project runner. This transform is unavailable with `--blood`.
+
 ## Local Vite plugins
 
 A local object plugin can supply declarative `config`, `resolveId`, `load` and `transform` hooks. For example, add this object to the configuration's `plugins` array to provide a virtual module.

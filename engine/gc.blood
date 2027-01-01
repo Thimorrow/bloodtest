@@ -122,6 +122,12 @@ const GC_TEXT: u64 = 4096
 const GC_TEXTS: u64 = 134217728
 
 struct Gc {
+    // Root-program bodies and parameter lists, keyed by AST node.
+    // The names are never observed by nested functions.
+    uncaptured: Map<u64, Vec<str>> = Map.new(),
+    // Recent completed frames, indexed by first local modulo table size.
+    // Check the owner and bounds again before sliding a frame.
+    closed: Vec<u64> = Vec.filled<u64>(256, std.u64.MAX),
     // Creation stamp of every heap slot. It advances when a span opens.
     epoch: u64 = 1,
     born: Vec<u64> = [],
@@ -495,6 +501,12 @@ priv fn GcMarker.value(mut m: GcMarker, vm: Machine, v: Value) {
             if !vm.error_stacks.traces.is_empty() && vm.error_stacks.traces.get_view(v.index) is .Some(trace) && trace.held > 0 { m.slot(trace.held - 1) }
             return
         },
+        // A Promise's index is the record itself. It is not a one-based
+        // reference or a lexical environment. The payload is a JS value.
+        .BunPromise if v.scope == 0 && v.number == 0.0 => { m.slot(v.index, true); return },
+        // These continuation steps store a syntax node and a cursor, not
+        // object handles. Only their lexical environment is a GC edge.
+        .Pending if v.text is "eval" | "block" | "stmt" | "await" | "return" | "loop" | "next" | "item" | "sequence" | "append" | "collect" => { m.scope(v.scope); return },
         .Import => { m.binding(v.index); m.raw(v.scope); return },
         .Map | .Set => {
             m.slot(v.index, true)
@@ -535,7 +547,8 @@ priv fn GcMarker.table(mut m: GcMarker, vm: Machine, table: Map<str, Value>) {
 priv fn GcMarker.header(mut m: GcMarker, vm: Machine, rec: Record) {
     let slots = std.num.max(rec.items.len(), std.num.min(rec.range_paid.to_u64(), rec.items.cap()))
     m.bytes += (slots + rec.keys.len()) * 64
-    if !rec.fields.is_empty() { m.bytes += rec.fields.tables[0].slots.len() * 96 }
+    if rec.fields.table is .Some(table) { m.bytes += table.view().slots.len() * 96 }
+    if rec.trees is .Some(trees) { m.bytes += trees.view().storage() }
     m.slot(rec.prototype)
     if rec.private_store < vm.heap.len() {
         m.slot(rec.private_store)
@@ -773,8 +786,8 @@ priv fn GcMarker.lines(mut m: GcMarker, lines: Vec<str>) {
 }
 
 priv fn GcMarker.names(mut m: GcMarker, index: NameIndex) {
-    if index.is_empty() { return }
-    for name in index.tables[0].slots.keys_view() { m.bytes += 96 + name.len() }
+    let .Some(table) = index.table else { return }
+    for name in table.view().slots.keys_view() { m.bytes += 96 + name.len() }
 }
 
 priv fn GcMarker.results(mut m: GcMarker, results: Vec<CaseResult>) {
@@ -1086,7 +1099,7 @@ priv fn GcMarker.weak_entries(mut m: GcMarker, vm: Machine) {
     }
 }
 
-priv fn Machine.gc_mark(vm: Machine, span: GcSpan, scope: u64) -> GcMarker {
+fn Machine.gc_mark(vm: Machine, span: GcSpan, scope: u64) -> GcMarker {
     let m = GcMarker {
         identity: span.identity, heap: Vec.filled<bool>(vm.heap.len(), false),
         scopes: Vec.filled<bool>(vm.scopes.len(), false), owner: Vec.filled<u64>(vm.locals.len(), std.u64.MAX),
@@ -1261,9 +1274,11 @@ fn Machine.grant_reserve(mut vm: Machine, most: u64) {
 // change, and the budget follows the live size exactly.
 priv fn Machine.gc_collect(mut vm: Machine, mut span: GcSpan, scope: u64) {
     vm.gc.text_from = 0
+    for i in 0..vm.gc.closed.len() { vm.gc.closed[i] = std.u64.MAX }
     if vm.gc.born.len() != vm.heap.len() || vm.bytes == 0 { span.threshold = 0; return }
     let started = std.perf.now_ns()
     let work = vm.heap.len() + vm.scopes.len() + vm.locals.len()
+    vm.pack_local_trees(span, scope)
     let m = vm.gc_mark(span, scope)
     vm.gc_prune_weak(m)
     vm.gc_prune_tables(m)
@@ -1393,4 +1408,21 @@ test "Date aliases retain own fields and unreachable Date records are pruned" {
     assert vm.heap[fields].properties[0].value.index == child.index
     assert vm.gc.born[child.index] != GC_FREE
     assert vm.date_fields.lookup(dead.index).is_none()
+}
+
+test "await nodes and promise slots do not retain unrelated weak targets" {
+    let vm = Machine {}
+    let mark = GcMarker {
+        identity: 0, heap: Vec.filled<bool>(12, false),
+        scopes: Vec.filled<bool>(12, false), owner: [],
+    }
+    mark.value(vm, Value { kind: Kind.Pending, text: "block", index: 7, scope: 3, number: 10.0 })
+    assert mark.scopes[3] && mark.frames.len() == 1
+    assert mark.work.is_empty()
+    mark.value(vm, Value { kind: Kind.BunPromise, index: 6 })
+    assert mark.heap[6] && !mark.heap[5]
+    assert mark.work.len() == 1 && mark.frames.len() == 1
+    // Adoption uses a one-based reference stored inside the record.
+    mark.value(vm, Value { kind: Kind.Pending, index: 9 })
+    assert mark.heap[8]
 }

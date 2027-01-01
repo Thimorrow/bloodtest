@@ -83,6 +83,11 @@ test("repeated not",()=>{expect(false).not.to.be.ok.and.not.equal(pick(true,fals
 test("kept flag",()=>{expect({a:1}).to.be.deep.ok.and.equal({a:pick(1,2)})});
 test("negated by",()=>{const x={n:1},f=()=>x.n+=3;expect(f).to.increase(x,"n").but.not.by(2).and.equal(pick(x,f))});
 test("negative",()=>{assert.notDeepEqual({a:1},{a:pick(2,1)})});
+test("class prototype",()=>{class C {} expect(C).to.respondTo(pick("toString","missing"))});
+test("null prototype",()=>{class C extends null {} expect(pick(C,class {})).not.to.respondTo("toString")});
+test("promise",()=>{expect(Promise.resolve()).to.respondsTo(pick("toString","missing"))});
+test("promise subclass",()=>{class P extends Promise {} expect(P.resolve()).to.respondTo(pick("valueOf","missing"))});
+test("shadowed method",()=>{class C {} C.prototype.toString=pick(null,()=>1);expect(C).not.to.respondTo("toString")});
 """
 
 

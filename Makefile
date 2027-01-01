@@ -6,7 +6,7 @@ CGO_ENV = CGO_CFLAGS='-O2'
 WATCH = native/watch_linux.c
 ARCHIVE = bloodtest-linux-x86_64
 SHA256 = sha256sum
-JSC_HEADERS = build/include/JavaScriptCore/JavaScript.h
+JSC_HEADERS = build/jsc-api.h
 LTO_LINKER := $(shell command -v ld.lld)
 else
 CGO_ENV = CGO_CFLAGS='-O2 -mmacosx-version-min=15.0' CGO_LDFLAGS='-mmacosx-version-min=15.0'
@@ -72,7 +72,16 @@ build/include/JavaScriptCore/JavaScript.h:
 	dir="$$(pkg-config --variable=includedir javascriptcoregtk-4.1)" && \
 		cp -RL "$$dir/webkitgtk-4.1/JavaScriptCore" build/include/
 
-TEST_SOURCES = build/libtransform.a build/runtime.h $(JSC_HEADERS) native/jsc.c native/node.h native/node-host.h native/fs.h native/binary.h native/vm.h native/jit.plist $(WATCH) package.blood $(wildcard *.blood) $(ENGINE_SOURCES)
+JSC_SOURCES = build/libtransform.a build/runtime.h native/jsc.c native/node.h native/node-host.h native/fs.h native/binary.h native/vm.h
+
+# Linux loads JavaScriptCore only if the run needs it. Collect the bridge's
+# imports before replacing them with calls through the generated table.
+build/jsc-api.h: $(JSC_SOURCES) build/include/JavaScriptCore/JavaScript.h tools/jsc_api.py
+	$(CC) -Ibuild/include -DBT_LIST_JSC -c native/jsc.c -o build/jsc-api.o
+	python3 tools/jsc_api.py build/jsc-api.o > $@.tmp
+	mv $@.tmp $@
+
+TEST_SOURCES = $(JSC_SOURCES) $(JSC_HEADERS) native/jit.plist $(WATCH) package.blood $(wildcard *.blood) $(ENGINE_SOURCES)
 
 # The CLI leaves with _exit: macOS keeps the counters in the mapped file (%c),
 # on Linux bt_quit writes them.

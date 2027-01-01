@@ -39,7 +39,7 @@ priv const LEAF_NONE: u64 = std.u64.MAX
 @derive(Copy, std.Eq)
 priv enum LeafCode {
     Fail, Own, This, Outer, Const, Member, Item, Not, And, Or, Nullish, Same, Loose, Instance, In,
-    Less, LessEqual, More, MoreEqual, TypeOf, Choose, Call, CallMember, CallItem, Test, Assign, Step,
+    Less, LessEqual, More, MoreEqual, TypeOf, Choose, Call, CallMember, CallItem, Classify, Test, Assign, Step,
     Return, If, Block, Loop, Discard, Default, Count, Argument, List, Fields, Push, Spread, Unmatched,
 }
 
@@ -55,11 +55,12 @@ struct LeafPlan {
     pending: u32,
     // Steps charged for one run or one turn of a loop.
     cost: u32,
-    strict: bool, score: u32, key: u64,
+    strict: bool, score: u32, key: u64, predicate: u64 = 0,
 }
 
 struct LeafCalls {
     plans: Vec<LeafPlan> = [],
+    predicates: Vec<Predicate> = [],
     ops: Vec<LeafOp> = [],
     lists: Vec<u32> = [],
     texts: Vec<str> = [],
@@ -156,9 +157,21 @@ priv fn Machine.leaf_translate(mut vm: Machine, p: Program, target: Value) -> u3
         vm.leaf.ops.truncate(first)
         return LEAF_NEVER
     }
+    let predicate = 0u64
+    if count == 1 && f.simple_params && !f.uses_arguments && !b.rebound && b.names.len() == 1 {
+        for i in first..vm.leaf.ops.len() {
+            if vm.leaf.ops[i].code != LeafCode.Call { continue }
+            if recursive_predicate(p, body, b.names[0]) is .Some(code) {
+                if !vm.predicate_self(target, code.callee) { break }
+                vm.leaf.predicates.push(code)
+                predicate = vm.leaf.predicates.len()
+            }
+            break
+        }
+    }
     vm.leaf.plans.push(LeafPlan {
         root, params: count.to_u32(), locals: (b.names.len() - count).to_u32(), pending, cost: b.nodes.to_u32(),
-        strict: strict_directive(p.nodes, body), score: LEAF_SCORE / 2, key: vm.leaf_key(target),
+        predicate, strict: strict_directive(p.nodes, body), score: LEAF_SCORE / 2, key: vm.leaf_key(target),
     })
     (vm.leaf.dropped + vm.leaf.plans.len() - 1).to_u32()
 }
@@ -271,7 +284,11 @@ priv fn Machine.leaf_step(mut vm: Machine, p: Program, id: u64, mut b: LeafBuild
         .Method if !n.optional => {
             let prop = p.nodes[n.children[0]]
             let owner = p.nodes[prop.children[0]]
-            if !prop.optional && prop.form == Form.Member && prop.text == "test" && owner.op == "pattern" && !owner.flags.global && !owner.flags.sticky && n.children.len() == 2 {
+            if !prop.optional && prop.form == Form.Member && owner.form == Form.Name && n.children.len() == 2 &&
+                ((owner.text == "Array" && prop.text == "isArray") || (owner.text == "Number" && (prop.text is "isFinite" | "isInteger"))) &&
+                b.slot(owner.text) == 0 {
+                op = LeafOp { code: LeafCode.Classify, a: vm.leaf_step(p, n.children[1], mut b), b: vm.leaf.text(owner.text), c: vm.leaf.text(prop.text) }
+            } else if !prop.optional && prop.form == Form.Member && prop.text == "test" && owner.op == "pattern" && !owner.flags.global && !owner.flags.sticky && n.children.len() == 2 {
                 // Nobody else can see the expression, so it needs no record.
                 let re = Value { kind: Kind.Pattern, text: owner.text.clone(), flags: owner.flags }
                 op = LeafOp { code: LeafCode.Test, a: vm.leaf_step(p, n.children[1], mut b), b: vm.leaf.constant(re) }
@@ -287,6 +304,13 @@ priv fn Machine.leaf_step(mut vm: Machine, p: Program, id: u64, mut b: LeafBuild
                 let args = vm.leaf_list(p, n.children, 1, mut b)
                 op = LeafOp { code: if prop.form == Form.Member { LeafCode.CallMember } else { LeafCode.CallItem }, a: method, b: args.0, c: args.1 }
             }
+        },
+        .Assign if (n.text is "??=" | "&&=" | "||=") && p.nodes[n.children[0]].form == Form.Name => {
+            // A short-circuited assignment only reads its binding. On the
+            // writing branch bail out before even evaluating the RHS.
+            let code = if n.text == "??=" { LeafCode.Nullish } else if n.text == "&&=" { LeafCode.And } else { LeafCode.Or }
+            let left = vm.leaf_step(p, n.children[0], mut b)
+            op = LeafOp { code, a: left, b: vm.leaf.op(LeafOp { code: LeafCode.Fail }) }
         },
         .Assign | .Update | .PrefixUpdate | .PostfixUpdate => {
             let place = p.nodes[n.children[0]]
@@ -424,6 +448,16 @@ fn Machine.leaf_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
         vm.leaf.slots.push(vm.leaf.values.len())
         vm.leaf.values.push(args[i].clone())
     }
+    let plan = vm.leaf.plans[k]
+    if plan.predicate != 0 && args.len() == 1 {
+        if vm.run_predicate(vm.leaf.predicates[plan.predicate - 1], target, vm.leaf.slots[1], plan.cost.to_u64(), vm.steps) is .Some(result) {
+            vm.leaf.slots.truncate(0)
+            vm.leaf.values.truncate(0)
+            vm.tick(line)?
+            vm.spend_steps(result.1, line)?
+            return .Some(boolean(result.0))
+        }
+    }
     vm.leaf.fuel = LEAF_FUEL
     let place = vm.leaf_run(k, target.scope, 0)
     if place != LEAF_NONE {
@@ -454,6 +488,7 @@ fn Machine.leaf_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
 priv fn Machine.leaf_reset(mut vm: Machine) {
     vm.leaf.dropped += vm.leaf.plans.len()
     vm.leaf.plans.clear()
+    vm.leaf.predicates.clear()
     vm.leaf.ops.clear()
     vm.leaf.lists.clear()
     vm.leaf.texts.clear()
@@ -481,7 +516,7 @@ priv fn Record.field_at(r: Record, i: u64) -> view Value from { r } { r.properti
 priv fn Record.item_at(r: Record, i: u64) -> view Value from { r } { r.items[i] }
 
 @inline(always)
-priv fn Machine.leaf_at(vm: Machine, place: u64) -> view Value from { vm } {
+fn Machine.leaf_at(vm: Machine, place: u64) -> view Value from { vm } {
     let i = place & LEAF_INDEX
     if place < LEAF_CONST { return vm.leaf.values[i] }
     if place < LEAF_FIELD { return vm.leaf.consts[i] }
@@ -599,6 +634,13 @@ priv fn Machine.leaf_test(mut vm: Machine, step: u32, frame: LeafFrame) -> u64 {
 }
 
 priv fn Machine.leaf_compare(mut vm: Machine, step: u32, code: LeafCode, a: u32, b: u32, frame: LeafFrame) -> u64 {
+    // Comparing typeof against a literal needs no temporary JS string.
+    if code == LeafCode.Same && vm.leaf.ops[a.to_u64()].code == LeafCode.TypeOf && vm.leaf.ops[b.to_u64()].code == LeafCode.Const {
+        let value = vm.leaf_operand(vm.leaf.ops[a.to_u64()].a, frame)
+        if value == LEAF_NONE { return value }
+        let literal = vm.leaf.consts[vm.leaf.ops[b.to_u64()].a.to_u64()]
+        return leaf_bool((literal.kind == Kind.String && vm.leaf_at(value).type_name() == literal.text) != vm.leaf.ops[step.to_u64()].no)
+    }
     let l = vm.leaf_operand(a, frame)
     if l == LEAF_NONE { return l }
     let r = vm.leaf_operand(b, frame)
@@ -746,6 +788,19 @@ priv fn Machine.leaf_value(mut vm: Machine, step: u32, frame: LeafFrame) -> u64 
             if b == 1 { from } else { place }
         },
         .Call | .CallMember | .CallItem => vm.leaf_apply(vm.leaf.ops[k], frame),
+        .Classify => {
+            let c = vm.leaf.ops[k].c.to_u64()
+            if vm.realm != 0 || !vm.predicate_builtin(frame.outer, vm.leaf.texts[b.to_u64()]) ||
+                !vm.original_method(vm.leaf.texts[b.to_u64()], vm.leaf.texts[c]) { return LEAF_NONE }
+            let at = vm.leaf_operand(a, frame)
+            if at == LEAF_NONE { return at }
+            let value = vm.leaf_at(at)
+            if vm.leaf.texts[c] == "isArray" {
+                if value.kind == Kind.Proxy || value.kind == Kind.Builtin || value.instance() { return LEAF_NONE }
+                return leaf_bool(value.kind == Kind.Array)
+            }
+            leaf_bool(value.kind == Kind.Number && value.number.is_finite() && (vm.leaf.texts[c] == "isFinite" || value.number.trunc() == value.number))
+        },
         .Test => {
             let at = vm.leaf_operand(a, frame)
             if at == LEAF_NONE { return at }
@@ -832,7 +887,7 @@ priv fn Machine.leaf_outer(mut vm: Machine, step: u32, op: LeafOp, outer: u64) -
     }
     for _ in 0..3 {
         let slot = vm.locals[i].slot
-        if slot.mapped || slot.args_len || (slot.value.kind is .Pending | .Date) { return LEAF_NONE }
+        if slot.mapped || slot.args_len || slot.packed || (slot.value.kind is .Pending | .Date) { return LEAF_NONE }
         if slot.value.kind != Kind.Import { return LEAF_LOCAL + i }
         i = slot.value.index
         if i >= vm.locals.len() { break }
@@ -900,6 +955,17 @@ priv fn Machine.leaf_item(mut vm: Machine, step: u32, op: LeafOp, base: u64, key
     vm.leaf_read(step, op.hint, base, at)
 }
 
+// Predicate runs cannot enter a getter, even one with a leaf plan.
+fn Machine.predicate_field(vm: Machine, base: u64, key: str) -> Option<u64> {
+    let value = vm.leaf_at(base)
+    if value.index == vm.object_proto.index { return .None }
+    let at = vm.plain_slot(value, key) ?? return .None
+    if at.0 == MISSING { return .Some(LEAF_UNDEFINED) }
+    if !vm.heap[at.0].properties[at.1].leaf_field() { return .None }
+    let place = leaf_place(LEAF_FIELD, at.0, at.1)
+    if place == LEAF_NONE { .None } else { .Some(place) }
+}
+
 // A data property, undefined for a proven miss or the result of a getter.
 priv fn Machine.leaf_read(mut vm: Machine, step: u32, hint: Address, base: u64, at: PlainSlot) -> u64 {
     if vm.leaf_at(base).index == vm.object_proto.index { return LEAF_NONE }
@@ -928,7 +994,7 @@ priv fn Machine.leaf_apply(mut vm: Machine, op: LeafOp, frame: LeafFrame) -> u64
         method = if op.code == LeafCode.CallMember {
             let kind = vm.leaf_at(base).kind
             if kind == Kind.Pattern { return vm.leaf_pattern(op, member, base, frame) }
-            if kind == Kind.Map { return vm.leaf_map(op, member, base, frame) }
+            if kind is .Map | .Set { return vm.leaf_collection(op, member, base, frame) }
             vm.leaf_member(op.a, member, base)
         } else {
             let key = vm.leaf_operand(member.b, frame)
@@ -960,6 +1026,17 @@ priv fn Machine.leaf_apply(mut vm: Machine, op: LeafOp, frame: LeafFrame) -> u64
         if at == LEAF_NONE { return at }
         vm.leaf.slots.push(at)
     }
+    // A small subtree can finish in its caller's plan. If it needs more
+    // fuel, let the ordinary call enter the predicate directly.
+    if !host && vm.leaf.plans[k].predicate != 0 {
+        if vm.leaf.slots.len() != first + 2 { return LEAF_NONE }
+        let plan = vm.leaf.plans[k]
+        let result = vm.run_predicate(vm.leaf.predicates[plan.predicate - 1], vm.leaf_at(method),
+            vm.leaf.slots[first + 1], plan.cost.to_u64(), vm.leaf.fuel) ?? return LEAF_NONE
+        vm.leaf.fuel -= result.1
+        vm.leaf.slots.truncate(first)
+        return leaf_bool(result.0)
+    }
     if !host { return vm.leaf_run(k, outer, first) }
     let result = vm.leaf_host(method, first)
     vm.leaf.slots.truncate(first)
@@ -988,14 +1065,24 @@ priv fn Machine.leaf_pattern(mut vm: Machine, op: LeafOp, member: LeafOp, base: 
     vm.leaf_match(re, at)
 }
 
-// Map.prototype.get and has.
-priv fn Machine.leaf_map(mut vm: Machine, op: LeafOp, member: LeafOp, base: u64, frame: LeafFrame) -> u64 {
+// Reads cannot collect a weak key or change iteration order. Small sets
+// store members directly until their first promotion to an index.
+priv fn Machine.leaf_collection(mut vm: Machine, op: LeafOp, member: LeafOp, base: u64, frame: LeafFrame) -> u64 {
     let name = vm.leaf.texts[member.b.to_u64()].clone()
     if !(name is "get" | "has") || op.c != 1 { return LEAF_NONE }
     let at = vm.leaf_operand(vm.leaf.lists[op.b.to_u64()], frame)
     if at == LEAF_NONE { return at }
     let map = vm.leaf_at(base)
-    if !map.text.is_empty() || map.realm != vm.realm || !vm.heap[map.index].properties.is_empty() || vm.changed_prototype(map, name).is_some() { return LEAF_NONE }
+    if map.realm != vm.realm || !vm.heap[map.index].properties.is_empty() || vm.heap[map.index].prototype != std.u64.MAX { return LEAF_NONE }
+    if !vm.builtin_spies.is_empty() {
+        let proto = if map.kind == Kind.Map { if map.text.is_empty() { "Map.prototype" } else { "WeakMap.prototype" } }
+            else { if map.text.is_empty() { "Set.prototype" } else { "WeakSet.prototype" } }
+        if !vm.original_method(proto, name) { return LEAF_NONE }
+    }
+    if map.kind == Kind.Set {
+        if name != "has" { return LEAF_NONE }
+        if vm.heap[map.index].fields.is_empty() { return leaf_bool(small_has(vm.heap[map.index], vm.leaf_at(at))) }
+    }
     let hit = vm.map_slot(map, vm.leaf_at(at))
     if name == "has" { return leaf_bool(hit.is_some()) }
     let slot = hit ?? return LEAF_UNDEFINED

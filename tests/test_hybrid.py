@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess as sp
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -185,6 +186,29 @@ class Hybrid(unittest.TestCase):
         self.assertEqual((native_report["engine"], native_report["passed"], native_report["failed"]), ("blood", 2, 0), native_report)
         self.assertNotIn("bloodjs_files", native_report)
         self.assertNotIn("jsc_files", native_report)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux dynamic loader")
+    def test_load_javascriptcore_only_when_needed(self):
+        self.js.write_text('test("plain", () => expect(7).toBe(7));')
+        self.jsc.write_text('test("eval", () => expect(eval("3+4")).toBe(7));')
+        for flags, files, loaded in [
+            (["--blood"], [self.js], False),
+            ([], [self.js], False),
+            (["--hybrid"], [self.js, self.jsc], True),
+            (["--native"], [self.js], True),
+        ]:
+            with self.subTest(flags=flags):
+                proc = sp.run(
+                    [BIN, *flags, "--json", *files], cwd=self.root, capture_output=True,
+                    text=True, timeout=20, env={"PATH": "", "HOME": str(self.root), "LD_DEBUG": "libs"},
+                )
+                self.assertEqual(proc.returncode, 0, proc)
+                report = json.loads(proc.stdout)
+                self.assertEqual((report["passed"], report["failed"]), (len(files), 0), report)
+                self.assertEqual("libjavascriptcoregtk-4.1.so" in proc.stderr, loaded, proc.stderr)
+                if flags == ["--hybrid"]:
+                    self.assertEqual(report["bloodjs_files"], [str(self.js)])
+                    self.assertEqual(report["jsc_files"], [str(self.jsc)])
 
     def test_conflicting_flags(self):
         for flag in ("--native", "--blood", "--project", "--parallel",
