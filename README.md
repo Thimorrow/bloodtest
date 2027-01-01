@@ -17,6 +17,19 @@ npx bloodtest
 
 Isolated built-in tests try BloodJS first. A file that needs unsupported features can use JavaScriptCore in automatic mode. Projects that need their own framework setup can use their installed runner. Use `--blood` to require BloodJS throughout. `npx bloodtest doctor` shows the choice and the reason without running tests. The npm package contains the `bloodtest` command only. [Build from source](#run-the-examples) for the standalone tools.
 
+## Install from PyPI
+
+Use Python 3.9+ on macOS 15+ (Apple Silicon) or Linux x86-64 (glibc 2.38+).
+On Ubuntu 24.04, install `libjavascriptcoregtk-4.1-0` first. Project runners
+may also require Node.js or another runtime.
+
+Run once with `uvx bloodtest`, or install in a virtual environment:
+
+```sh
+python -m pip install bloodtest
+bloodtest --version
+```
+
 ## Run the examples
 
 Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Go 1.27.4, Node.js 24.22.2 with npm (see [.node-version](.node-version)), and Python 3.9 or later. Bun is optional for the examples.
