@@ -49,7 +49,7 @@ def versions(names):
     if set(names) & {"jsc", "standalone"}:
         info["blood"] = read("blood", "--version")
         info["go"] = read("go", "version")
-        require(info["blood"].split()[1] == "0.0.25", "need Blood 0.0.25")
+        require(info["blood"].split()[1] == "0.0.30", "need Blood 0.0.30")
         require(info["go"].split()[2] == "go1.27.4", "need Go 1.27.4")
         for name, tool in (("jsc", "bloodtest"), ("standalone", "bloodjs")):
             if name in names:

@@ -55,14 +55,17 @@ shareable extern service Engine {
     fn selection_finish() -> i64 = "bt_selection_finish"
     fn selection_copy(mut out: [u8]) = "bt_selection_copy"
     fn record_failures(run: [u8]) = "bt_record_failures"
+    fn start_go() = "bt_start_go"
+    fn go_running() -> i32 = "bt_go_running"
     fn stop() = "bt_stop"
     fn stopped() -> i32 = "bt_stopped"
 }
 
 // Bun.build of BloodJS, on top of its other host calls. Every worker thread
 // can bundle, so each answer has its own number.
-layer BundleFs: std.sys.Fs needs { std.sys.Fs, Engine } {
+layer BundleFs: std.sys.Fs needs { std.sys.Fs, Engine, std.tasks.Tasks } {
     fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        if path == bloodjs.CPU_COUNT { into.push_u64(std.tasks.Tasks.width()); return }
         if !path.starts_with("\0bun.build\0") { return std.sys.Fs.read_into(path, mut into)? }
         let answer = Engine.bun_build(path["\0bun.build\0".len()..path.len()]).to_u64()
         let size = answer & 0xffffffff
@@ -758,7 +761,6 @@ struct Work {
     allow_bloodjs: bool = true,
     large: bool = false,
     pngjs: bool = false,
-    cpu_count: u64 = 0,
     vite_config: bloodjs.ViteConfig = bloodjs.ViteConfig {},
     interpreted: bool = false,
     written: bloodjs.Written = bloodjs.Written {},
@@ -837,7 +839,6 @@ priv fn unresolved(parent: str, name: str) -> str {
 
 priv fn Work.interpretation(work: Work) -> bloodjs.TestOptions {
     bloodjs.TestOptions {
-        cpu_count: work.cpu_count,
         report_cases: work.test_ids, bun_test_env: work.bun_test_env,
         once: work.mode.once(),
         infer: work.blood && work.framework.is_empty(),
@@ -883,6 +884,13 @@ priv fn interpret(mut work: Work, parsed: Option<view std.sync.Shared<std.sync.M
         titles,
         statuses,
     }
+    work.written = r.written
+    if work.fail_fast && work.report.failed > 0 { Engine.stop() }
+    // Only another round compares the inputs with their state now.
+    if work.mode.once() {
+        work.file = File { id: work.file.id, valid: true }
+        return
+    }
     let inputs: Vec<Input> = []
     let seen = Set.new<str>()
     for path in r.modules {
@@ -913,8 +921,6 @@ priv fn interpret(mut work: Work, parsed: Option<view std.sync.Shared<std.sync.M
         }
     }
     work.file = File { id: work.file.id, inputs, valid: true, late: true }
-    work.written = r.written
-    if work.fail_fast && work.report.failed > 0 { Engine.stop() }
 }
 
 priv fn interpret_chunk(mut chunk: [Work], parsed: Option<view std.sync.Shared<std.sync.Mutex<bloodjs.ParsedModules>>>) needs { Engine, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Threads } {
@@ -1638,6 +1644,8 @@ priv fn clear_files(mut files: Map<str, File>) needs { Engine } {
 
 struct Session {
     blood_first: bool = false,
+    // See failure_file.
+    failures: str = "",
     files: Map<str, File> = Map.new(),
     missing: Option<str> = .None,
     // Clean VMs prepared between edits.
@@ -2012,6 +2020,11 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
     // checks the directories and manifests that its targets depend on.
     if !once { if wake.scope is .All { Engine.flush() } else { Engine.keep_packages() } }
     defer { if !once { Engine.flush_sources() } }
+    if once && o.blood && Engine.go_running() == 0 {
+        session.failures = failure_file(o)
+        // Go starts on its own thread while the tests run.
+        if saved_failures(session.failures) { Engine.start_go() }
+    }
     let total = Summary {}
     if o.blood { total.engine = "bloodjs" }
     else if o.hybrid { total.engine = "hybrid" }
@@ -2188,7 +2201,7 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
             }
             let rebuild = modified || !file.valid || (session.echoes.lookup(key) ?? 0u64) >= ECHO_LIMIT
             if rebuild { total.rebuilt += 1 }
-            jobs.push(Work { path: path.clone(), watch: o.watch, blood: o.blood, bun_test_env: o.bun_test_env, hybrid: use_hybrid, allow_bloodjs: session.allow_bloodjs, large: o.large, pngjs: o.pngjs, cpu_count: std.tasks.Tasks.width(), vite_config: vite_config.clone(), file, rebuild, mode, filter: o.filter.clone(), settings: project.settings.clone(), framework: o.framework.clone(), test_ids: o.test_ids, fail_fast: o.fail_fast })
+            jobs.push(Work { path: path.clone(), watch: o.watch, blood: o.blood, bun_test_env: o.bun_test_env, hybrid: use_hybrid, allow_bloodjs: session.allow_bloodjs, large: o.large, pngjs: o.pngjs, vite_config: vite_config.clone(), file, rebuild, mode, filter: o.filter.clone(), settings: project.settings.clone(), framework: o.framework.clone(), test_ids: o.test_ids, fail_fast: o.fail_fast })
         }
         selections.push(Selection { id, name: project.name, serial: o.serial || project.serial, shared: o.shared || project.shared, separate: project.separate.clone(), first: ready, setup: project.setup, jobs })
     }
@@ -2236,7 +2249,7 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
     session.record(globals.written)
     add_globals(mut total, globals)
     if o.blood { add_types(mut total, session.blood_config, o) }
-    if !tests.is_empty() {
+    if !tests.is_empty() && records_failures(session) {
         Engine.record_failures("{\"options\":${std.json.encode(o)},\"tests\":${std.json.encode(tests)},\"results\":${std.json.encode(session.outcomes)},\"shared\":${session.config.shares_files()}}")
     }
     if once { finish_setups(mut session, mut total) }
@@ -2247,6 +2260,45 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
     let code = finish(mut total, o.json, start, pending_only, compact_blood)?
     if o.blood && o.framework == "mocha" && total.failed != 0 { return bloodjs.test_exit(total.failed, true) }
     code
+}
+
+// JSON writes this text the same way in Go and here.
+priv fn plain_json(text: str) -> bool {
+    let bytes: [u8] = text
+    for b in bytes { if b < 32 || b > 126 || b is '"' | '\\' | '<' | '>' | '&' { return false } }
+    true
+}
+
+// The name of the saved failures, like failureKey in compiler/selection.go.
+priv fn failure_key(root: str, o: Options) -> str {
+    std.enc.hex_str(std.crypto.sha256("[1,\"$root\",\"${o.framework}\",\"${o.config}\",\"\",\"\",false,false,\"bloodjs\"]"))
+}
+
+// Where Go keeps the failures of this project, or nothing if only Go can tell.
+priv fn failure_file(o: Options) -> str needs { std.sys.Env, std.sys.Fs } {
+    let root = std.sys.Fs.resolve(".") ?? return ""
+    // Go prefers PWD if it names the same directory, perhaps by another mount.
+    if std.sys.Env.var("PWD") is .Some(pwd) && pwd.starts_with("/") {
+        let named = std.sys.Fs.resolve(pwd) ?? root.clone()
+        if named != root && metadata(named) == metadata(root) { return "" }
+    }
+    if !plain_json(root) || !plain_json(o.framework) || !plain_json(o.config) { return "" }
+    let cache = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if cache.is_empty() { cache = "${std.sys.Env.var("HOME") ?? ""}/.cache" }
+    "$cache/bloodtest/last-failed/${failure_key(root, o)}"
+}
+
+priv fn saved_failures(file: str) -> bool needs { std.sys.Fs } {
+    if file.is_empty() { return true }
+    try { let _ = std.sys.Fs.stat(file)?; true } catch { std.sys.IoError { kind, .. } => kind != .NotFound }
+}
+
+// A run that passes only has to replace earlier failures. Without any, do not
+// start Go to find that out. Look again, since another run can have failed.
+priv fn records_failures(session: Session) -> bool needs { Engine, std.sys.Fs } {
+    if Engine.go_running() != 0 { return true }
+    for outcome in session.outcomes { if outcome.failed { return true } }
+    saved_failures(session.failures)
 }
 
 // An entry may have different graphs and results in different projects.
@@ -2423,7 +2475,7 @@ priv fn run_selection(o: Options, mut session: Session, mut total: Summary, move
     let use_hybrid = o.hybrid || session.blood_first
     let once = !o.watch && !o.stdin
     let id = selection.id
-    if id != 0 { Engine.select_vitest(id) }
+    if id != 0 && !o.blood { Engine.select_vitest(id) }
     let prefix = if selection.name.is_empty() { "" } else { "[${selection.name}] " }
     let serial = selection.serial
     let first = selection.first
@@ -2472,8 +2524,11 @@ priv fn run_selection(o: Options, mut session: Session, mut total: Summary, move
                 jobs[slots[at]].outcome = std.mem.replace(mut outcomes[at], .None)
             }
         }
-        if parallel {
+        if parallel && (o.fail_fast || o.watch) {
             std.tasks.par_for_chunks_mut(mut jobs, 1) { _, mut chunk => interpret_chunk(mut chunk, parsed) }
+        } else if parallel {
+            // Everything has run. Copying the results needs no second pool.
+            interpret_chunk(mut jobs, parsed)
         }
     }
     let pending = 0u64
@@ -2641,7 +2696,7 @@ priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks, std.sys.Threa
     if o.error.is_empty() { o.error = selection_error(o) }
     if !o.error.is_empty() { std.sys.Stdio.eprintln(o.error); return 2 }
     if o.version {
-        std.sys.Stdio.write_out("bloodtest 0.3.0\n")?
+        std.sys.Stdio.write_out("bloodtest 0.4.0\n")?
         return 0
     }
     if o.help {
@@ -2671,7 +2726,7 @@ priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks, std.sys.Threa
         bun_env = selection.env.clone()
     }
     if o.blood && o.report_cases {
-        let options = bloodjs.TestOptions { cpu_count: std.tasks.Tasks.width(), report_cases: true, bun_test_env: o.bun_test_env, pngjs: o.pngjs, large: o.large,
+        let options = bloodjs.TestOptions { report_cases: true, bun_test_env: o.bun_test_env, pngjs: o.pngjs, large: o.large,
             infer: o.framework.is_empty(), filter: o.filter.clone(), json: o.json, serial: o.serial, mocha: o.framework == "mocha", jest: o.framework == "jest", bun: o.framework == "bun", config: bloodjs.ViteConfig { process_env: bun_env } }
         let projects: Vec<Vec<str>> = []
         let paths: Vec<str> = []
@@ -2758,7 +2813,7 @@ priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks, std.sys.Threa
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.Unsafe } {
-        provide { Engine, bloodjs.HostSys, bloodjs.HostSql, bloodjs.HostFs, bloodjs.HostSqlFs, BundleFs, std.tasks.PoolTasks, std.sys.Threads.Live } {
+        provide { Engine, bloodjs.HostSys, bloodjs.HostSql, bloodjs.HostFs, bloodjs.HostSqlFs, std.tasks.PoolTasks, BundleFs, std.sys.Threads.Live } {
             try { cli()? } catch {
                 std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("IO error: $path"); 2 },
             }

@@ -116,23 +116,76 @@ fn is_js_whitespace(c: std.text.Char) -> bool {
         c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
 }
 
+@inline(always)
+priv fn is_ascii_js_ws(b: u8) -> bool {
+    b == 0x20 || (b >= 0x09 && b <= 0x0d)
+}
+
+@overflow(wrap)
 priv fn js_trim(text: str, trim_left: bool, trim_right: bool) -> str {
+    let b: [u8] = text
     let start = 0u64
-    let end = text.len()
-    if trim_left {
-        while start < end {
-            let ch = std.text.decode_char(text, start)
-            if !is_js_whitespace(ch.c) { break }
-            start += ch.len
+    let end = b.len
+    if trim_left && start < end {
+        let first = b[start]
+        if first <= 0x20 || first >= 0x80 {
+            let v_sp = std.simd.u8x16.splat(0x20u8)
+            let v_false = std.simd.boolx16.splat(false)
+            while start < end {
+                let c = b[start]
+                if c < 0x80 {
+                    if !is_ascii_js_ws(c) { break }
+                    start += 1
+                    if start + 16 <= end && is_ascii_js_ws(b[start]) {
+                        while start + 16 <= end {
+                            let v = std.simd.u8x16.load(b, start)
+                            let ws = (v == v_sp) | std.simd.u8x16.in_range(v, 0x09u8, 0x0du8)
+                            let non_ws = (ws == v_false).bitmask()
+                            if non_ws == 0u32 { start += 16; continue }
+                            start += non_ws.trailing_zeros().to_u64()
+                            break
+                        }
+                    }
+                    while start < end && is_ascii_js_ws(b[start]) { start += 1 }
+                } else {
+                    let ch = std.text.decode_char(text, start)
+                    if !is_js_whitespace(ch.c) { break }
+                    start += ch.len
+                }
+            }
         }
     }
-    if trim_right {
-        while end > start {
-            let at = end - 1
-            while at > start && (text.byte(at) & 0xC0) == 0x80 { at -= 1 }
-            let ch = std.text.decode_char(text, at)
-            if !is_js_whitespace(ch.c) { break }
-            end = at
+    if trim_right && end > start {
+        let last = b[end - 1]
+        if last <= 0x20 || last >= 0x80 {
+            let v_sp = std.simd.u8x16.splat(0x20u8)
+            let v_false = std.simd.boolx16.splat(false)
+            while end > start {
+                let c = b[end - 1]
+                if c < 0x80 {
+                    if !is_ascii_js_ws(c) { break }
+                    end -= 1
+                    if end >= start + 16 && is_ascii_js_ws(b[end - 1]) {
+                        while end >= start + 16 {
+                            let base = end - 16
+                            let v = std.simd.u8x16.load(b, base)
+                            let ws = (v == v_sp) | std.simd.u8x16.in_range(v, 0x09u8, 0x0du8)
+                            let non_ws = (ws == v_false).bitmask()
+                            if non_ws == 0u32 { end = base; continue }
+                            let hi = 31u64 - non_ws.leading_zeros().to_u64()
+                            end = base + hi + 1
+                            break
+                        }
+                    }
+                    while end > start && is_ascii_js_ws(b[end - 1]) { end -= 1 }
+                } else {
+                    let at = end - 1
+                    while at > start && (b[at] & 0xC0) == 0x80 { at -= 1 }
+                    let ch = std.text.decode_char(text, at)
+                    if !is_js_whitespace(ch.c) { break }
+                    end = at
+                }
+            }
         }
     }
     text[start..end].clone()
@@ -163,7 +216,11 @@ fn Machine.string_dispatch(mut vm: Machine, p: Program, receiver: Value, name: s
             }
         }
     }
-    let base = vm.string_operand(p, receiver, line)?
+    if receiver.kind == Kind.String { return vm.string_apply(p, receiver, name, args, line)? }
+    vm.string_apply(p, vm.string_operand(p, receiver, line)?, name, args, line)?
+}
+
+priv fn Machine.string_apply(mut vm: Machine, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if name == "split" {
         let limit = vm.string_position(p, offline_arg(args, 1), line)?
         let sep = offline_arg(args, 0)
@@ -203,15 +260,16 @@ fn Machine.string_dispatch(mut vm: Machine, p: Program, receiver: Value, name: s
         return vm.string_method(base.text, name, [needle, pos], line)?
     }
     if name is "slice" | "substring" | "substr" | "charAt" | "charCodeAt" | "codePointAt" | "at" | "repeat" {
+        let used = if name is "slice" | "substring" | "substr" { 2u64 } else { 1u64 }
+        if args.len() <= used && (for arg in args { if !(arg.kind is .Number | .Undefined) { break false } } else { true }) {
+            return vm.string_part(base.text, name, args, line)?
+        }
         let bounds: Vec<Value> = []
         if !args.is_empty() { bounds.push(vm.string_position(p, args[0], line)?) }
-        if args.len() > 1 && (name is "slice" | "substring" | "substr") {
+        if args.len() > 1 && used == 2 {
             bounds.push(vm.string_position(p, args[1], line)?)
         }
-        if name != "repeat" && name != "substr" && vm.utf16_has_unit_prefix(base.text) {
-            return vm.unit_method(base.text, name, bounds, line)?
-        }
-        return vm.string_method(base.text, name, bounds, line)?
+        return vm.string_part(base.text, name, bounds, line)?
     }
     if name is "match" | "search" | "matchAll" {
         // RegExpCreate converts the pattern to a string, then Invoke observes
@@ -223,11 +281,17 @@ fn Machine.string_dispatch(mut vm: Machine, p: Program, receiver: Value, name: s
         let symbol = protocol_symbol(name) ?? fail Issue { line, message: "Missing $name symbol" }
         let method = vm.read_member(p, matcher, symbol.property_key(line)?, line)?
         if !method.host_callable() { fail vm.node_error(line, "", "Symbol.$name must be callable")? }
-        return vm.call(p, method, [base], line, false, matcher)?
+        return vm.call(p, method, [base.clone()], line, false, matcher)?
     }
     if name == "normalize" { return vm.normalize_text(p, base.text, args, line)? }
     if vm.string_html(p, base.text, name, args, line)? is .Some(html) { return html }
     return vm.string_method(base.text, name, args, line)?
+}
+
+// Positions that are numbers already.
+priv fn Machine.string_part(mut vm: Machine, text: str, name: str, bounds: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if name != "repeat" && name != "substr" && vm.utf16_has_unit_prefix(text) { return vm.unit_method(text, name, bounds, line)? }
+    vm.string_method(text, name, bounds, line)?
 }
 
 priv fn Machine.string_position(mut vm: Machine, p: Program, value: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -254,11 +318,11 @@ fn Machine.string_method(mut vm: Machine, text: str, name: str, args: Vec<Value>
             vm.charge(part.len(), line)?
             result.push(part)
         }
-        return Value { kind: Kind.String, text: result }
+        return joined_text(result)
     }
     if name == "charCodeAt" || name == "codePointAt" { return vm.code_at(text, args, name == "codePointAt", line)? }
     if (name == "replace" || name == "replaceAll") && args.len() == 2 && args[0].kind == Kind.Pattern {
-        if args[1].kind != Kind.String || (name == "replaceAll" && !args[0].flags.global) {
+        if args[1].kind != Kind.String || (name == "replaceAll" && !args[0].flags.open().global) {
             fail Issue { line, message: "Unsupported pattern or replacement for '$name'" }
         }
         if extended_pattern(args[0].text) || args[1].text.contains("$$") {
@@ -274,7 +338,14 @@ fn Machine.string_method(mut vm: Machine, text: str, name: str, args: Vec<Value>
     }
     if name == "toLocaleLowerCase" { return vm.string_locale_case(text, args, false, line)? }
     if name == "toLocaleUpperCase" { return vm.string_locale_case(text, args, true, line)? }
-    if name is "toLowerCase" | "toUpperCase" { return vm.string_locale_case(text, [], name == "toUpperCase", line)? }
+    if name is "toLowerCase" | "toUpperCase" {
+        if text.is_ascii() {
+            vm.charge(text.len() * 2 + 1, line)?
+            vm.spend_steps(text.len() / 64 + 1, line)?
+            return string(if name == "toUpperCase" { std.text.ascii_upper_str(text) } else { std.text.ascii_lower_str(text) })
+        }
+        return vm.string_locale_case(text, [], name == "toUpperCase", line)?
+    }
     if name is "trim" | "trimEnd" | "trimRight" | "trimStart" | "trimLeft" {
         vm.charge(text.len() + 1, line)?
         vm.spend_steps(text.len(), line)?
@@ -284,22 +355,36 @@ fn Machine.string_method(mut vm: Machine, text: str, name: str, args: Vec<Value>
     }
     if name == "replace" && args.len() == 2 && args[1].kind == Kind.String {
         let first = args[0]
-        let found: Option<(u64, u64)> = if first.kind == Kind.String {
-            try { let i = text.find(first.text)?; .Some((i, i + first.text.len())) } catch { std.NotFound { .. } => .None }
-        } else { fail Issue { line, message: "Unsupported search value" } }
-        if found is .Some(range) {
-            vm.charge(text.len(), line)?
-            let result = text[0..range.0].clone()
-            if args[1].text.contains("$$") {
+        if first.kind != Kind.String { fail Issue { line, message: "Unsupported search value" } }
+        let b: [u8] = text
+        let nb: [u8] = first.text
+        let n = b.len
+        let hit = if nb.len == 0 { 0u64 } else if nb.len == 1 { std.bytes.find_byte(b, 0, n, nb[0]) } else { std.bytes.find(b, 0, n, nb) }
+        if hit < n || nb.len == 0 {
+            let end_hit = hit + nb.len
+            vm.charge(n, line)?
+            let repl = args[1].text
+            if repl.contains("$$") {
+                let result = text[0..hit].clone()
                 // A literal search has byte offsets and only the full match.
                 let doc = RegexText { text }
-                vm.expand_replacement(mut result, doc, [], [range.0, range.1], args[1].text, line)?
-            } else {
-                vm.charge(args[1].text.len(), line)?
-                result.push(args[1].text)
+                vm.expand_replacement(mut result, doc, [], [hit, end_hit], repl, line)?
+                result.push(text[end_hit..n])
+                return joined_text(result)
             }
-            result.push(text[range.1..text.len()])
-            return string(result)
+            vm.charge(repl.len(), line)?
+            let out_len = n - nb.len + repl.len()
+            if out_len <= 23 {
+                let result = text[0..hit].clone()
+                result.push(repl)
+                result.push(text[end_hit..n])
+                return joined_text(result)
+            }
+            let out = std.text.Builder.with_capacity(out_len)
+            if hit > 0 { out.push_str(text[0..hit]) }
+            out.push_str(repl)
+            if end_hit < n { out.push_str(text[end_hit..n]) }
+            return joined_text(out.finish())
         }
         return string(text)
     }
@@ -317,15 +402,35 @@ fn Machine.method_target(mut vm: Machine, p: Program, base: Value, prop: Node, s
         } else if vm.plain_property(base, prop.text) is .Some(method) { return method }
         if vm.plain_static(base, prop.text) is .Some(method) { return method }
     }
+    let key = if computed { vm.eval_node(p, prop.children[1], scope)? } else { Value {} }
+    vm.method_of(p, base, prop, computed, key, line)?
+}
+
+// What method_of answers with the pending marker, for receivers that nothing
+// has changed. It needs no copy of the receiver.
+fn Machine.native_method(vm: Machine, base: Value, name: str) -> bool {
+    if !vm.builtin_spies.is_empty() { return false }
+    match base.kind {
+        .String => string_prototype_key(name) && !(name is "hasOwnProperty" | "propertyIsEnumerable" | "isPrototypeOf"),
+        .Array => base.realm == vm.realm && vm.heap[base.index].properties.is_empty() && vm.heap[base.index].keys.is_empty() && array_proto_method(name),
+        .Map => base.realm == vm.realm && vm.heap[base.index].properties.is_empty() && vm.heap[base.index].prototype == std.u64.MAX && collection_proto_method(base, name),
+        .Set => base.realm == vm.realm && vm.heap[base.index].properties.is_empty() && vm.heap[base.index].keys.is_empty() && collection_proto_method(base, name),
+        _ => false,
+    }
+}
+
+// The rest of the lookup, once a computed key is known.
+fn Machine.method_of(mut vm: Machine, p: Program, base: Value, prop: Node, computed: bool, key: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !computed && base.kind == Kind.Expect && frequent_matcher(prop.text) {
+        return Value { kind: Kind.Matcher, index: base.index, scope: base.scope, number: base.number, text: prop.text.clone() }
+    }
     let name = if computed {
-        let key = vm.eval_node(p, prop.children[1], scope)?
         let slot = vm.element_slot(base, key)
         if slot != std.u64.MAX { return vm.heap[base.index].items[slot].clone() }
-        vm.to_property_key(p, vm.fresh_date(key), line)?
+        vm.to_property_key(p, vm.fresh_date(key.clone()), line)?
     } else { prop.text.clone() }
     if base.realm != vm.realm && (base.kind is .Array | .Date | .Map | .Set) { return vm.read_member(p, base, name, line)? }
-    if vm.compact_prototype(base).is_some() || (base.kind == Kind.Array && vm.heap[base.index].ordinary && !vm.heap[base.index].keys.is_empty() &&
-        !vm.heap[base.index].keys[0].same(builtin("Array.prototype"), true)) { return vm.read_member(p, base, name, line)? }
+    if vm.compact_prototype(base).is_some() || vm.custom_prototype(base) { return vm.read_member(p, base, name, line)? }
     if (base.kind == Kind.Date && vm.application_has(base, name)) || ((base.kind is .Date | .String) && (name is "hasOwnProperty" | "propertyIsEnumerable" | "isPrototypeOf")) {
         return vm.read_member(p, base, name, line)?
     }
@@ -349,7 +454,9 @@ fn Machine.method_target(mut vm: Machine, p: Program, base: Value, prop: Node, s
     if base.is_buffer() && vm.buffer_own(base, name) is .Some(own) && own.text != "Buffer.prototype.$name" { return vm.read_member(p, base, name, line)? }
     if base.kind == Kind.DataView || base.is_buffer() || base.generator_iterator() || (base.kind is .Url | .Params) ||
         (!computed && ((base.kind == Kind.Object && (base.text is "node.hash" | "node.keyObject" | "node.sign" | "node.verify" | "node.x509" | "node.storage")) ||
-            (base.kind is .Array | .Map | .Set | .Iterator | .Date) || (base.kind == Kind.String && string_prototype_key(name)))) {
+            (base.kind == Kind.Array && array_proto_method(name)) ||
+            ((base.kind is .Map | .Set) && collection_proto_method(base, name)) ||
+            (base.kind is .Iterator | .Date) || (base.kind == Kind.String && string_prototype_key(name)))) {
         return Value { kind: Kind.Pending, text: name }
     }
     let method = vm.read_member(p, base, name, line)?
@@ -471,7 +578,7 @@ fn Machine.method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec
                 return vm.match_text(args[0].text, base, name, line)?
             }
             if name == "test" && args.len() == 1 && args[0].kind == Kind.String {
-                if !base.flags.global && !base.flags.sticky && !base.flags.ignore_case && literal_pattern(base.text) {
+                if !base.flags.open().global && !base.flags.open().sticky && !base.flags.open().ignore_case && literal_pattern(base.text) {
                     let text = args[0].text
                     vm.spend_steps(base.text.len() + text.len() / 64 + 1, line)?
                     return boolean(vm.test_regexp_literal(text, base.text, line)?)

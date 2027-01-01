@@ -4,7 +4,7 @@ Bloodtest's original source is [MIT licensed](LICENSE). The following projects s
 
 | Component | Source and version | Notices |
 | --- | --- | --- |
-| Blood runtime and standard library | [Blood 0.0.25](https://github.com/anomalyco/blood/tree/v0.0.25) | [MIT](licenses/blood.txt), [upstream notices](licenses/blood-notices.md), [Unicode](licenses/unicode.txt) |
+| Blood runtime and standard library | [Blood 0.0.30](https://github.com/anomalyco/blood/tree/v0.0.30) | [MIT](licenses/blood.txt), [upstream notices](licenses/blood-notices.md), [Unicode](licenses/unicode.txt) |
 | Go runtime and standard library | [Go 1.27.4](https://github.com/golang/go/tree/go1.27.4) | [BSD](licenses/go.txt) |
 | Node.js behavior, events, streams, `buffer`, `util.inspect`, Windows paths, legacy URLs, HTTP, `readline`, `util.parseArgs`, `util.MIMEType` and build-time API constants | [Node.js 24.22.2](https://github.com/nodejs/node/tree/v24.22.2) | [MIT](licenses/node.txt) |
 | Temporal time zone data | [IANA tzdb 2026f](https://www.iana.org/time-zones) via the generator in [temporal_zones.blood](engine/temporal_zones.blood) | Public domain |

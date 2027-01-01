@@ -62,6 +62,9 @@ struct Node {
     // A member written as x["name"]. Tools that rewrite x.name leave it alone.
     quoted: bool = false,
     grouped: bool = false,
+    // What the parser proved about the tree, see Node.plain and Node.loopless.
+    // Zero claims nothing. Two bytes keep the node at its size.
+    proved: u16 = 0,
     flags: RegexFlags = RegexFlags {},
     children: Vec<u64> = [],
     line: u64 = 0,
@@ -70,6 +73,28 @@ struct Node {
 // Parentheses terminate short circuiting but preserve a property Reference.
 fn method_property(nodes: Vec<Node>, callee: u64) -> u64 {
     if nodes[callee].op == "chain" { nodes[callee].children[0] } else { callee }
+}
+
+fn Form.loops(form: Form) -> bool { form is .For | .While | .Do | .ForOf | .ForIn }
+priv const LOOPLESS: u16 = 32768
+
+// No loop outside nested functions.
+@inline(always)
+fn Node.loopless(n: Node) -> bool { n.proved >= LOOPLESS }
+// The size of a tree without closures or anything that could look up a name
+// at run time, at most 32767. Otherwise zero.
+@inline(always)
+fn Node.plain(n: Node) -> u64 { (if n.proved >= LOOPLESS { n.proved - LOOPLESS } else { n.proved }).to_u64() }
+
+// Whether a tree without other functions can use names that do not appear in it.
+fn dynamic_lookup(form: Form, op: str, text: str) -> bool {
+    match form {
+        .Name => text.starts_with("*"),
+        .FnExpr => true,
+        .Noop => op is "fn" | "generator_decl",
+        .Other => op.starts_with("private_") || (op is "class" | "with" | "new_target" | "assign_private" | "linked_import" | "computed_import" | "dynamic_import"),
+        _ => false,
+    } || text.starts_with("#")
 }
 
 fn Node.generator(n: Node) -> bool { n.op is "generator" | "generator_decl" | "private_generator" }
@@ -145,6 +170,8 @@ fn FunctionSources.append(mut sources: FunctionSources, move added: FunctionSour
 
 struct Program {
     sources: FunctionSources = FunctionSources {},
+    // Nodes at the start that an earlier test file on this worker left here.
+    prefix: ProgramPrefix = ProgramPrefix {},
     byte_sources: Vec<Vec<u8>> = [],
     // Set by the loader, independently of dependency and setup ordering.
     entry_path: str = "",
@@ -278,7 +305,7 @@ fn Parser.early(p: Parser, message: str) -> Issue {
 }
 fn Parser.at(p: Parser, text: str) -> bool {
     let token = p.tokens[p.pos]
-    (token.kind == "op" || (token.kind == "id" && !token.escaped)) && token.text == text
+    token.text == text && (token.kind == "op" || (token.kind == "id" && !token.escaped))
 }
 fn Parser.eat(mut p: Parser, text: str) -> bool {
     if !p.at(text) { return false }
@@ -293,10 +320,12 @@ fn Parser.need_early(mut p: Parser, text: str) fails { Issue } {
     if !p.eat(text) { fail p.early("Expected '$text', got '${p.tokens[p.pos].text}'") }
 }
 priv fn reserved(name: str) -> bool {
-    for word in ["let","const","var","return","if","else","while","for","in","switch","case","class","new","this","super","yield","function","import","export","default","await","break","continue","throw","try","catch","finally","delete","void","debugger","do","with","null","true","false","typeof","instanceof","extends","enum","implements","interface","package","private","protected","public","static","arguments","eval"] {
-        if name == word { return true }
-    }
-    false
+    name is "let" | "const" | "var" | "return" | "if" | "else" | "while" | "for" |
+        "in" | "switch" | "case" | "class" | "new" | "this" | "super" | "yield" |
+        "function" | "import" | "export" | "default" | "await" | "break" | "continue" | "throw" |
+        "try" | "catch" | "finally" | "delete" | "void" | "debugger" | "do" | "with" |
+        "null" | "true" | "false" | "typeof" | "instanceof" | "extends" | "enum" | "implements" |
+        "interface" | "package" | "private" | "protected" | "public" | "static" | "arguments" | "eval"
 }
 priv fn Parser.has_strict_directive(p: Parser, start: u64) -> bool {
     let i = start
@@ -366,7 +395,11 @@ fn Parser.put(mut p: Parser, op: str, line: u64, text: str = "", move children: 
     let uses_arguments_object = contains_arguments || op == "with" || (op == "var" && text == "arguments")
     let uses_new_target = op == "new_target"
     let uses_super = op == "id" && text == "*super*"
+    let loopless = true
+    let plain = 1u64
     for child in children {
+        loopless = loopless && (p.nodes[child].loopless() || p.nodes[child].function_node())
+        plain = if plain == 0 || p.nodes[child].plain() == 0 { 0 } else { plain + p.nodes[child].plain() }
         if op == "block" && p.nodes[child].form == Form.Const && p.nodes[child].resource != ResourceMode.None { owns_resources = true }
         // Arrows capture the surrounding arguments binding, ordinary
         // functions and methods supply their own.
@@ -496,7 +529,10 @@ fn Parser.put(mut p: Parser, op: str, line: u64, text: str = "", move children: 
     // here whether the call site is strict, since a class body always is.
     let evaluates = form == Form.Call && op == "call" && p.nodes[children[0]].op == "id" && p.nodes[children[0]].text == "eval"
     if evaluates { uses_arguments = true; uses_arguments_object = true; uses_new_target = true; uses_super = true }
-    p.nodes.push(Node { form, binop, simple_params, sloppy_function, suspends, owns_resources, uses_arguments, uses_arguments_object, contains_arguments, uses_new_target, uses_super, op: op.clone(), text: text.clone(), numeric, line, children })
+    loopless = loopless && !form.loops()
+    if uses_super || uses_new_target || dynamic_lookup(form, op, text) { plain = 0 }
+    let proved = std.num.min(plain, 32767).to_u16() + if loopless { LOOPLESS } else { 0u16 }
+    p.nodes.push(Node { proved, form, binop, simple_params, sloppy_function, suspends, owns_resources, uses_arguments, uses_arguments_object, contains_arguments, uses_new_target, uses_super, op: op.clone(), text: text.clone(), numeric, line, children })
     if source_start != std.u64.MAX {
         p.spans.push(SourceSpan { file: 0, start: source_start, end: p.tokens[p.pos - 1].end })
         p.nodes[id].source_span = p.spans.len()
@@ -1777,6 +1813,7 @@ fn Parser.decorator_list(mut p: Parser) -> u64 fails { Issue } {
 fn Parser.attach_decorators(mut p: Parser, id: u64, decorators: u64) {
     if decorators == 0 { return }
     p.nodes[id].decorators = decorators
+    p.nodes[id].proved = 0
     let list = p.nodes[decorators - 1].clone()
     if p.heights[decorators - 1] >= p.heights[id] { p.heights[id] = p.heights[decorators - 1] + 1 }
     if list.uses_arguments { p.nodes[id].uses_arguments = true }
@@ -2105,7 +2142,7 @@ priv fn Parser.class_value(mut p: Parser, anonymous: bool, abstract_class: bool 
             // existing behavior of ordinary JS methods with repeated keys.
             let id = "$op:$key"
             if implementations.get_view(id) is .Some(prior) {
-                if prior.to_owned() || overload.is_some() { fail p.error("Duplicate implementation for '$key'") }
+                if prior || overload.is_some() { fail p.error("Duplicate implementation for '$key'") }
             }
             implementations.insert(id, overload.is_some())
         }
@@ -3757,6 +3794,11 @@ fn parse_file(source: str, typed: bool) -> Program fails { Issue } {
 }
 
 fn Parser.program(move p: Parser, source: str) -> Program fails { Issue } {
+    // Most expressions produce about one node per two tokens. Type-only
+    // input may produce almost none, so cap the speculative reservation.
+    let capacity = std.num.min(p.tokens.len() / 2, 16384)
+    p.nodes.reserve(capacity)
+    p.heights.reserve(capacity)
     let body = p.module_body()?
     p.place_calls(source)
     // Package type is resolved by the loader, outside the shared parse cache.

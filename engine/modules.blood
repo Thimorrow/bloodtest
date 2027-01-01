@@ -50,7 +50,6 @@ struct Loader {
     owned: Set<str> = Set.new(),
     require_depth: u64 = 0,
     parsed: Option<view std.sync.Shared<std.sync.Mutex<ParsedModules>>> = .None,
-    directories: Map<str, str> = Map.new(),
     // Only transformed parents dispatch their imports to Vite.
     plugin_parents: Set<str> = Set.new(),
     plugin_resolver: bool = false,
@@ -234,6 +233,17 @@ fn Loader.find_module(mut loader: Loader, parent: str, spec: str) -> str needs {
         if target is .Some(path) { return "$path${spec[spec.len() - 4..spec.len()]}" }
         fail Issue { line: 0, message: "$parent: cannot resolve '$spec'" }
     }
+    if !loader.program.prefix.paths.settled { return loader.find_file(parent, dir, spec)? }
+    // A test environment resolves without the extensions of the project.
+    let place = "$dir\0$spec"
+    for ending in loader.config.extensions { place.push("\0$ending") }
+    if loader.program.prefix.paths.targets.get_cloned(place) is .Some(known) { return known }
+    let target = loader.find_file(parent, dir, spec)?
+    loader.program.prefix.paths.targets.insert(place, target.clone())
+    target
+}
+
+priv fn Loader.find_file(mut loader: Loader, parent: str, dir: str, spec: str) -> str needs { std.sys.Fs } fails { Issue } {
     let base = std.path.join(dir, spec)
     if spec.ends_with(".json") {
         loader.program.watch_candidates.push(std.path.normalize(base))
@@ -268,12 +278,9 @@ fn Loader.find_module(mut loader: Loader, parent: str, spec: str) -> str needs {
     fail Issue { line: 0, message: "$parent: cannot resolve '$spec'" }
 }
 
-fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 needs { std.sys.Fs } fails { Issue } {
-    if loader.active.len() + loader.require_depth >= 64 { fail graph_limit(path, "depth", 64) }
-    if loader.module_count() >= loader.module_limit { fail graph_limit(path, "modules", loader.module_limit) }
-    if loader.bytes + source.len() > loader.graph_budget() { fail graph_limit(path, "graph-bytes", loader.graph_budget()) }
-    loader.bytes += source.len()
-    if !loader.active.insert(path.clone()) { fail Issue { line: 0, message: "Cyclic import of $path" } }
+// The module, its first node, the end of the nodes that Loader.add relocates,
+// and the offset of its spans.
+priv fn Loader.attach(mut loader: Loader, path: str, source: str, typed: bool) -> (Module, u64, u64, u64) needs { std.sys.Fs } fails { Issue } {
     let empty_export = false
     let file = if data_type(path) == "bytes" {
         let program = asset_program("")
@@ -287,6 +294,11 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
         asset_program(source)
     } else if path.ends_with(".json") { json_module(path, source)? }
     else {
+        if loader.append_cached(path, source, typed) is .Some(hit) {
+            let (m, first, end, span) = hit
+            m.path = path.clone()
+            return (m, first, end, span)
+        }
         try {
             let parsed = loader.parse_package_module(path, source, typed)?
             empty_export = parsed.1
@@ -320,24 +332,44 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
     if path == loader.test_entry { m.link_awaits(mut file.nodes, !loader.config.root.is_empty()) }
     let offset = loader.program.nodes.len()
     let budget = loader.node_budget()
-    if offset + file.nodes.len() > budget { fail Issue { line: 0, message: "Program too large [reason=graph-nodes limit=$budget]" } }
+    if loader.program.size() + file.nodes.len() > budget { fail Issue { line: 0, message: "Program too large [reason=graph-nodes limit=$budget]" } }
     if path.ends_with(".json") && file.nodes[0].op == "json" {
         if loader.program.commonjs.json_sources.lookup(path) is .Some(id) { file.nodes[0].label = id + 1 }
         else { loader.program.commonjs.json_sources.insert(path.clone(), offset) }
     }
-    let standalone = loader.test_entry.is_empty() || loader.standalone_await
     let span_offset = loader.program.sources.append(move file.sources, path)
-    for node in move file.nodes {
-        if node.source_span != 0 { node.source_span += span_offset }
-        if node.decorators != 0 { node.decorators += offset }
+    // Keep an explicit reservation (e.g. jsdom). Otherwise the first file
+    // can supply the program arena. Leave room for smaller dependencies
+    // after a large batch so the very next import needn't copy it again.
+    if loader.program.nodes.cap() == 0 { loader.program.nodes = move file.nodes }
+    else {
+        let count = file.nodes.len()
+        loader.program.nodes.reserve(count + count / 4)
+        for node in move file.nodes { loader.program.nodes.push(node) }
+    }
+    (m, offset, loader.program.nodes.len(), span_offset)
+}
+
+fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 needs { std.sys.Fs } fails { Issue } {
+    if loader.active.len() + loader.require_depth >= 64 { fail graph_limit(path, "depth", 64) }
+    if loader.module_count() >= loader.module_limit { fail graph_limit(path, "modules", loader.module_limit) }
+    if loader.bytes + source.len() > loader.graph_budget() { fail graph_limit(path, "graph-bytes", loader.graph_budget()) }
+    loader.bytes += source.len()
+    if !loader.active.insert(path.clone()) { fail Issue { line: 0, message: "Cyclic import of $path" } }
+    let (m, offset, end, span_offset) = loader.attach(path, source, typed)?
+    let standalone = loader.test_entry.is_empty() || loader.standalone_await
+    for i in offset..end {
+        let node = loader.program.nodes[i]
         if node.op == "computed_import" || ((standalone || loader.jest) && node.op == "dynamic_import") { loader.program.computed_imports = true }
         if node.form == Form.Name && node.text == "Deno" { loader.program.uses_deno = true }
         if node.text == "WebAssembly" { loader.program.uses_wasm = true }
         if node.form == Form.Name && (node.text is "__dirname" | "__filename" | "require") { m.path_globals = true }
-        for child in mut node.children { child += offset }
-        loader.program.nodes.push(node)
+        if node.source_span != 0 { loader.program.nodes[i].source_span += span_offset }
+        if offset != 0 {
+            if loader.program.nodes[i].decorators != 0 { loader.program.nodes[i].decorators += offset }
+            for child in mut loader.program.nodes[i].children { child += offset }
+        }
     }
-    let end = loader.program.nodes.len()
     m.body += offset
     if path == loader.test_entry { loader.prepare_mocks(mut m)? }
     let previous = ""
@@ -633,9 +665,8 @@ priv fn Loader.dyn_helper(mut loader: Loader, target_idx: u64, ancestor_path: st
         return found
     }
     let helper_idx = loader.program.modules.len()
-    let base = loader.program.nodes.len()
     let budget = loader.node_budget(1)
-    if loader.module_count() >= loader.module_limit || base + 9 > budget {
+    if loader.module_count() >= loader.module_limit || loader.program.size() + 9 > budget {
         fail Issue { line: 0, message: "Program too large [reason=graph-nodes limit=$budget]" }
     }
     let invoke_id = push_node(mut loader.program.nodes, Node { op: "id", form: Form.Name, text: "*invoke", line })
@@ -1015,6 +1046,8 @@ struct LoadInputs {
     candidates: Vec<str> = [],
     manifests: Vec<str> = [],
     packages: Vec<PackageProbe> = [],
+    // The load also takes what the program of the previous file left.
+    start: ProgramStart = ProgramStart {},
 }
 
 fn Loader.failed(mut loader: Loader, mut inputs: LoadInputs) {
@@ -1028,6 +1061,7 @@ fn Loader.failed(mut loader: Loader, mut inputs: LoadInputs) {
 
 fn load_tracked(path: str, options: LoadOptions, mut inputs: LoadInputs) -> Program needs { std.sys.Fs } fails { Issue } {
     let loader = Loader { standalone_await: options.standalone_await, dynamic_root: options.dynamic_root.clone(), dynamic_temp: options.dynamic_temp.clone(), pngjs: options.pngjs, jest: options.jest, bun: options.bun, vitest: options.vitest, config: options.config.clone(), parsed: options.parsed, plugins: options.plugins }
+    loader.program.start_with(std.mem.replace(mut inputs.start, ProgramStart {}))
     try { loader.load_entry_file(path, options)? } catch {
         e => {
             loader.failed(mut inputs)

@@ -24,6 +24,23 @@ struct RegexFlags {
     sticky: bool = false,
 }
 
+// The same flags in one byte, for every JS value.
+@derive(Copy, std.Eq)
+struct FlagBits { bits: u8 = 0 }
+
+fn RegexFlags.pack(f: RegexFlags) -> FlagBits {
+    let bits = 0u8
+    for on in [f.has_indices, f.global, f.ignore_case, f.multiline, f.dot_all, f.unicode, f.sets, f.sticky] { bits = bits * 2 + (if on { 1u8 } else { 0u8 }) }
+    FlagBits { bits }
+}
+
+fn FlagBits.open(f: FlagBits) -> RegexFlags {
+    RegexFlags {
+        has_indices: f.bits & 128 != 0, global: f.bits & 64 != 0, ignore_case: f.bits & 32 != 0, multiline: f.bits & 16 != 0,
+        dot_all: f.bits & 8 != 0, unicode: f.bits & 4 != 0, sets: f.bits & 2 != 0, sticky: f.bits & 1 != 0,
+    }
+}
+
 fn RegexFlags.names(flags: RegexFlags) -> str {
     let result = ""
     if flags.has_indices { result.push("d") }
@@ -289,9 +306,23 @@ priv fn binary_matches(active: u32, c: u32, fold: bool) -> bool {
     false
 }
 
+// No character outside of ASCII belongs to this class.
+fn PatternAtom.ascii(atom: PatternAtom) -> bool {
+    // Long s and the Kelvin sign count as their ASCII letters under /iu.
+    !atom.negated && (atom.extra & 7) == 0 && ((atom.extra & 8) == 0 || (atom.high & 0x8080000000000) == 0) &&
+        atom.range_end == atom.range_start && atom.categories == 0 && atom.binary == 0
+}
+
+// The bytes come from RegexText.bytes, so that a loop looks them up once.
 @inline(always)
-fn PatternAtom.accepts(atom: PatternAtom, ranges: Vec<u64>, input: RegexText, i: u64) -> bool {
-    let b = input.byte(i)
+fn PatternAtom.accepts(atom: PatternAtom, ranges: Vec<u64>, input: RegexText, bytes: [u8], i: u64) -> bool {
+    let b = bytes[i]
+    if b >= 128 { return atom.accepts_other(ranges, input, i, b) }
+    (((if b < 64 { atom.low } else { atom.high }) >> (b & 63).to_u64()) & 1 != 0) != atom.negated
+}
+
+priv fn PatternAtom.accepts_other(atom: PatternAtom, ranges: Vec<u64>, input: RegexText, i: u64, symbol: u8) -> bool {
+    let b = symbol
     if b >= 131 {
         b = if (atom.extra & 8) == 0 { 128u8 } else if b == 131 { 115u8 } else { 107u8 }
     }
@@ -654,6 +685,109 @@ priv fn PatternCursor.atom(mut pos: PatternCursor, s: str) -> PatternAtom fails 
 
 struct PatternSequence {
     atoms: Vec<PatternAtom>, ranges: Vec<u64>, range_work: u64,
+    lead: RegexLead = RegexLead {},
+    // The longest repetition is the only candidate, as in \d+\.\d+ but not \w+d.
+    direct: bool = false,
+    place: PatternPlace = PatternPlace {},
+}
+
+priv fn PatternAtom.disjoint(atom: PatternAtom, other: PatternAtom) -> bool {
+    let a = RegexLead {}
+    let b = RegexLead {}
+    a.add(atom)
+    b.add(other)
+    (a.low & b.low) == 0 && (a.high & b.high) == 0 && !(a.other && b.other)
+}
+
+// Giving back a part of a repetition leaves one of its characters next. The
+// remaining atoms must not be able to accept it, nor to match before it.
+priv fn PatternSequence.settled(sequence: PatternSequence, at: u64, multiline: bool) -> bool {
+    for i in at + 1..sequence.atoms.len() {
+        let atom = sequence.atoms[i]
+        if atom.op == 'z' || (atom.op == '$' && !multiline) { return true }
+        if atom.op != 0 && !(atom.op is '*' | '+' | '?') { return false }
+        if !sequence.atoms[at].disjoint(atom) { return false }
+        if atom.op is 0 | '+' { return true }
+    }
+    true
+}
+
+priv fn PatternSequence.plan(mut sequence: PatternSequence, multiline: bool) {
+    sequence.direct = for i in 0..sequence.atoms.len() {
+        if (sequence.atoms[i].op is '*' | '+' | '?') && !sequence.settled(i, multiline) { break false }
+    } else { true }
+    for atom in sequence.atoms {
+        // Only the first position passes, and that one is always tried.
+        if atom.op == 'A' || (atom.op == '^' && !multiline) { sequence.lead.finish(); break }
+        if atom.op != 0 && !(atom.op is '*' | '+' | '?') { continue }
+        sequence.lead.add(atom)
+        if atom.op is 0 | '+' { sequence.lead.finish(); break }
+    }
+}
+
+// The end of the match at this position, or miss.
+priv fn PatternSequence.match_at(sequence: PatternSequence, input: RegexText, bytes: [u8], start: u64, miss: u64, multiline: bool, mut work: u64) -> u64 {
+    let pos = start
+    defer { work = work.saturating_sub(pos - start + sequence.atoms.len()) }
+    for atom in sequence.atoms {
+        if atom.op != 0 && !(atom.op is '*' | '+' | '?') {
+            if !pattern_boundary(atom, input, pos, multiline) { return miss }
+            continue
+        }
+        let first = pos
+        if pos < bytes.len() && atom.accepts(sequence.ranges, input, bytes, pos) {
+            pos += 1
+            if atom.op is '*' | '+' {
+                while pos < bytes.len() && atom.accepts(sequence.ranges, input, bytes, pos) { pos += 1 }
+            }
+        }
+        if pos == first && (atom.op is 0 | '+') { return miss }
+    }
+    pos
+}
+
+// Tries one start after the other. Repeated runs can make this slower than
+// the rows below, so give up once the work is used up.
+priv fn PatternSequence.search_direct(sequence: PatternSequence, input: RegexText, flags: RegexFlags, from: u64, mut work: u64) -> Option<(u64, u64)> {
+    let bytes = input.bytes()
+    let miss = bytes.len() + 1
+    let start = from
+    while start < miss && work != 0 {
+        if sequence.lead.known && start != 0 && !flags.sticky {
+            let next = sequence.lead.find(bytes, start)
+            work = work.saturating_sub((next - start) / 8)
+            start = next
+        }
+        let end = sequence.match_at(input, bytes, start, miss, flags.multiline, mut work)
+        if end != miss { return .Some((start, end)) }
+        if flags.sticky { return .None }
+        start += 1
+    }
+    .None
+}
+
+// The matches of a simple pattern in the order of the input.
+struct PatternScan {
+    sequence: PatternSequence,
+    // The preferred end for every start, once the direct search gave up.
+    ends: Vec<u32> = [],
+    work: u64,
+}
+
+fn PatternScan.next(mut scan: PatternScan, input: RegexText, flags: RegexFlags, from: u64) -> Option<(u64, u64)> {
+    if scan.ends.is_empty() {
+        if scan.sequence.direct {
+            let hit = scan.sequence.search_direct(input, flags, from, mut scan.work)
+            if hit.is_some() || scan.work != 0 { return hit }
+        }
+        scan.ends = scan.sequence.ends(input, flags)
+    }
+    for at in from..scan.ends.len() {
+        let end = scan.ends[at].to_u64()
+        if end < scan.ends.len() { return .Some((at, end)) }
+        if flags.sticky { break }
+    }
+    .None
 }
 
 priv fn pattern_atoms(pattern: str, line: u64, flags: RegexFlags) -> PatternSequence fails { Issue } {
@@ -661,14 +795,22 @@ priv fn pattern_atoms(pattern: str, line: u64, flags: RegexFlags) -> PatternSequ
     let pos = PatternCursor { line, flags }
     let atoms: Vec<PatternAtom> = []
     while pos.at < pattern.len() { atoms.push(pos.atom(pattern)?) }
-    PatternSequence { atoms, ranges: move pos.ranges, range_work: pos.range_work }
+    let sequence = PatternSequence { atoms, ranges: move pos.ranges, range_work: pos.range_work }
+    sequence.plan(flags.multiline)
+    sequence
 }
 
 // A pattern in recent use. Parsing it again would cost more than most matches.
 struct RecentPattern {
     text: str, flags: RegexFlags, extended: bool, large: bool,
+    // Counts the patterns that had this place, from one.
+    turn: u64 = 0,
     atoms: Option<PatternSequence> = .None, code: Option<RegexCode> = .None,
 }
+
+// Turn zero belongs to a pattern that is too large to keep.
+@derive(Copy)
+struct PatternPlace { at: u64 = 0, turn: u64 = 0 }
 
 // The place of a pattern among the recent ones. Another one may lose it.
 fn Machine.recent_pattern(mut vm: Machine, text: str, flags: RegexFlags) -> u64 {
@@ -679,17 +821,24 @@ fn Machine.recent_pattern(mut vm: Machine, text: str, flags: RegexFlags) -> u64 
     while vm.recent_patterns.len() <= at { vm.recent_patterns.push(RecentPattern { text: "", flags: RegexFlags {}, extended: false, large: vm.large }) }
     let known = vm.recent_patterns[at]
     if known.flags != flags || known.large != vm.large || known.text != text {
-        vm.recent_patterns[at] = RecentPattern { text: text.clone(), flags, extended: extended_pattern(text), large: vm.large }
+        vm.recent_patterns[at] = RecentPattern { text: text.clone(), flags, extended: extended_pattern(text), large: vm.large, turn: known.turn + 1 }
     }
     at
 }
 
-priv fn Machine.pattern_sequence(mut vm: Machine, re: Value, line: u64) -> PatternSequence fails { Issue } {
-    let at = vm.recent_pattern(re.text, re.flags)
-    if vm.recent_patterns[at].atoms is .Some(known) { return known.clone() }
-    let sequence = pattern_atoms(re.text, line, re.flags)?
-    if sequence.atoms.len() + sequence.ranges.len() <= 1024 { vm.recent_patterns[at].atoms = .Some(sequence.clone()) }
+// Takes the atoms out of the recent patterns. Without keep_sequence the next
+// match parses them again.
+fn Machine.pattern_sequence(mut vm: Machine, re: Value, line: u64) -> PatternSequence fails { Issue } {
+    let at = vm.recent_pattern(re.text, re.flags.open())
+    if std.mem.take(mut vm.recent_patterns[at].atoms) is .Some(known) { return known }
+    let sequence = pattern_atoms(re.text, line, re.flags.open())?
+    if sequence.atoms.len() + sequence.ranges.len() <= 1024 { sequence.place = PatternPlace { at, turn: vm.recent_patterns[at].turn } }
     sequence
+}
+
+fn Machine.keep_sequence(mut vm: Machine, move sequence: PatternSequence) {
+    let place = sequence.place
+    if place.turn != 0 && vm.recent_patterns[place.at].turn == place.turn { vm.recent_patterns[place.at].atoms = .Some(sequence) }
 }
 
 // Preserve long s and Kelvin sign until the active modifier scope is known.
@@ -766,6 +915,11 @@ fn RegexText.len(input: RegexText) -> u64 {
 }
 
 @inline(always)
+fn RegexText.bytes(input: RegexText) -> [u8] {
+    if input.symbols.is_empty() { input.text } else { input.symbols }
+}
+
+@inline(always)
 fn RegexText.byte(input: RegexText, i: u64) -> u8 {
     if input.symbols.is_empty() { input.text.byte(i) } else { input.symbols[i] }
 }
@@ -805,7 +959,7 @@ priv fn pattern_step(sequence: PatternSequence, input: RegexText, start: u64, mi
         if atom.op is '^' | '$' | 'b' | 'B' | 'A' | 'z' | 'Z' {
             if pattern_boundary(atom, input, start, multiline) { end = skip }
         } else {
-            if start < input.len() && atom.accepts(sequence.ranges, input, start) {
+            if start < input.len() && atom.accepts(sequence.ranges, input, input.bytes(), start) {
                 // Greedy order: repeat, consume once, then try zero.
                 end = if (atom.op is '*' | '+') && again != miss { again } else { after }
             }
@@ -846,30 +1000,35 @@ priv fn pattern_match_ends(pattern: str, input: RegexText, line: u64, mut steps:
     sequence_ends(pattern_atoms(pattern, line, flags)?, input, line, mut steps, flags)?
 }
 
-fn Machine.pattern_ends(mut vm: Machine, re: Value, input: RegexText, line: u64) -> Vec<u32> fails { Issue } {
+fn Machine.pattern_scan(mut vm: Machine, re: Value, input: RegexText, line: u64) -> PatternScan fails { Issue } {
     spend_pattern_parse(re.text, line, mut vm.steps)?
     let sequence = vm.pattern_sequence(re, line)?
-    sequence_ends(sequence, input, line, mut vm.steps, re.flags)?
+    let work = sequence.charge(input, line, mut vm.steps)?
+    PatternScan { sequence, work }
 }
 
 priv fn sequence_ends(sequence: PatternSequence, input: RegexText, line: u64, mut steps: u64, flags: RegexFlags) -> Vec<u32> fails { Issue } {
-    let atoms = sequence.atoms
+    let _ = sequence.charge(input, line, mut steps)?
+    sequence.ends(input, flags)
+}
+
+// A scan pays for a row per start, even if it does not need them. Returns
+// how much a direct search may cost before the rows are cheaper.
+fn PatternSequence.charge(sequence: PatternSequence, input: RegexText, line: u64, mut steps: u64) -> u64 fails { Issue } {
     let count = input.len() + 1
     let limit = if steps > 100000000 { 64000000u64 } else { 16000000u64 }
-    if atoms.is_empty() {
-        if count > limit { fail Issue { line, message: "Regular expression work limit exceeded" } }
-        if count > steps { steps = 0; fail Issue { line, message: "BloodJS execution limit exceeded" } }
-        steps -= count
-        let result = Vec.with_capacity<u32>(count)
-        for i in 0..count { result.push(i.to_u32()) }
-        return result
-    }
-    if count > limit / atoms.len() { fail Issue { line, message: "Regular expression work limit exceeded" } }
-    let work = count * atoms.len() + sequence.range_work
+    let rows = std.num.max(1u64, sequence.atoms.len())
+    if count > limit / rows { fail Issue { line, message: "Regular expression work limit exceeded" } }
+    let work = count * rows + sequence.range_work
     if work > steps { steps = 0; fail Issue { line, message: "BloodJS execution limit exceeded" } }
     steps -= work
+    2 * work + 64
+}
+
+priv fn PatternSequence.ends(sequence: PatternSequence, input: RegexText, flags: RegexFlags) -> Vec<u32> {
+    let count = input.len() + 1
     let miss = count
-    let ends = Vec.filled<u64>(atoms.len() + 1, miss)
+    let ends = Vec.filled<u64>(sequence.atoms.len() + 1, miss)
     let result = Vec.filled<u32>(count, miss.to_u32())
     let start = miss
     while start > 0 {
@@ -909,11 +1068,12 @@ priv fn pattern_search(sequence: PatternSequence, input: RegexText, line: u64, f
     if fixed {
         if atoms.len() > input.len() - from { return .None }
         let last = if flags.sticky { from } else { input.len() - atoms.len() }
+        let bytes = input.bytes()
         for start in from..(last + 1) {
             let matched = for i in 0..atoms.len() {
                 if steps == 0 { fail Issue { line, message: "BloodJS execution limit exceeded" } }
                 steps -= 1
-                if !atoms[i].accepts(sequence.ranges, input, start + i) { break false }
+                if !atoms[i].accepts(sequence.ranges, input, bytes, start + i) { break false }
             } else { true }
             if matched { return .Some((start, start + atoms.len())) }
         }
@@ -922,6 +1082,11 @@ priv fn pattern_search(sequence: PatternSequence, input: RegexText, line: u64, f
     let cost = rows * atoms.len()
     if steps < cost { steps = 0; fail Issue { line, message: "BloodJS execution limit exceeded" } }
     steps -= cost
+    if sequence.direct {
+        let work = 2 * cost + 64
+        let hit = sequence.search_direct(input, flags, from, mut work)
+        if hit.is_some() || work != 0 { return hit }
+    }
 
     // ends[j] holds the preferred end for atoms[j..] at the current start.
     // Work backwards so consuming another byte can reuse the previous row.
@@ -943,20 +1108,23 @@ priv fn pattern_search(sequence: PatternSequence, input: RegexText, line: u64, f
 // past it instead, so a global scan always terminates.
 fn Machine.search_pattern(mut vm: Machine, re: Value, text: str, line: u64) -> Option<(u64, u64)> fails { Issue } {
     vm.check_regex_input(text, line)?
-    let input = regex_input(text, re.flags)
-    if vm.recent_patterns[vm.recent_pattern(re.text, re.flags)].extended {
-        let code = vm.pattern_code(re, line)?
-        let .Some(hit) = vm.regex_find(input, code, re)? else { return .None }
+    let input = regex_input(text, re.flags.open())
+    let recent = vm.recent_pattern(re.text, re.flags.open())
+    if vm.recent_patterns[recent].extended {
+        let code = vm.recent_code(recent, re, line)?
+        defer { vm.keep_code(move code) }
+        let .Some(hit) = vm.regex_find(input, mut code, re)? else { return .None }
         return .Some((hit[0], hit[1]))
     }
     vm.search_document(re, input, line)?
 }
 
 priv fn Machine.search_document(mut vm: Machine, re: Value, input: RegexText, line: u64) -> Option<(u64, u64)> fails { Issue } {
-    let update = re.flags.global || re.flags.sticky
+    let update = re.flags.open().global || re.flags.open().sticky
     let from = if update { input.start(vm.heap[re.index].properties[0].value.number) } else { 0u64 }
     spend_pattern_parse(re.text, line, mut vm.steps)?
     let sequence = vm.pattern_sequence(re, line)?
+    defer { vm.keep_sequence(move sequence) }
     let atoms = sequence.atoms
     if atoms.len() * 32 + sequence.ranges.len() * 8 > vm.bytes { fail Issue { line, message: "Regular expression allocation limit exceeded" } }
     // A row scan can spend most of a callback on a single short match.
@@ -967,10 +1135,11 @@ priv fn Machine.search_document(mut vm: Machine, re: Value, input: RegexText, li
     if work <= 16000000 && work > 8192 && rows * 48 < vm.bytes / 2 && atoms[0].op == 0 &&
         (for atom in atoms { if atom.op != 0 { break true } } else { false }) {
         let code = vm.pattern_code(re, line)?
-        let .Some(hit) = vm.regex_find(input, code, re)? else { return .None }
+        defer { vm.keep_code(move code) }
+        let .Some(hit) = vm.regex_find(input, mut code, re)? else { return .None }
         return .Some((hit[0], hit[1]))
     }
-    let range = pattern_search(sequence, input, line, re.flags, from, mut vm.steps)?
+    let range = pattern_search(sequence, input, line, re.flags.open(), from, mut vm.steps)?
     if update {
         let next = if range is .Some(hit) { input.position(hit.1).to_f64() } else { 0.0 }
         vm.regexp_update(re, next, line)?
@@ -982,9 +1151,9 @@ priv fn Machine.search_document(mut vm: Machine, re: Value, input: RegexText, li
 fn Machine.replace_pattern(mut vm: Machine, input: str, re: Value, replacement: str, line: u64) -> Value fails { Issue } {
     let result = ""
     vm.check_regex_input(input, line)?
-    let doc = regex_input(input, re.flags)
+    let doc = regex_input(input, re.flags.open())
     let copied = 0u64
-    if !re.flags.global {
+    if !re.flags.open().global {
         let .Some(hit) = vm.search_document(re, doc, line)? else { return string(input) }
         vm.push_regex_slice(mut result, doc, 0, hit.0, line)?
         vm.charge(replacement.len(), line)?
@@ -996,24 +1165,19 @@ fn Machine.replace_pattern(mut vm: Machine, input: str, re: Value, replacement: 
             vm.bytes = 0
             fail Issue { line, message: "BloodJS allocation limit exceeded" }
         }
-        // Compute all preferred end offsets once, even for empty matches.
-        let ends = vm.pattern_ends(re, doc, line)?
+        let scan = vm.pattern_scan(re, doc, line)?
         let at = 0u64
         let last: Option<(u64, u64)> = .None
         while at <= doc.len() {
-            let end = ends[at].to_u64()
-            if end > doc.len() {
-                if re.flags.sticky { break }
-                at += 1
-                continue
-            }
-            vm.push_regex_slice(mut result, doc, copied, at, line)?
+            let .Some(hit) = scan.next(doc, re.flags.open(), at) else { break }
+            vm.push_regex_slice(mut result, doc, copied, hit.0, line)?
             vm.charge(replacement.len(), line)?
             result.push(replacement)
-            copied = end
-            last = .Some((at, end))
-            at = if end > at { end } else { at + 1 }
+            copied = hit.1
+            last = .Some(hit)
+            at = if hit.1 > hit.0 { hit.1 } else { hit.1 + 1 }
         }
+        vm.keep_sequence(move scan.sequence)
         if last is .Some(range) { vm.save_regexp(doc, [range.0, range.1], line)? }
     }
     vm.charge(1, line)?
@@ -1185,7 +1349,7 @@ test "Unicode code point ranges retain full endpoints and leave ASCII storage em
         assert code.steps[i].atom.range_start == 0 && code.steps[i].atom.range_end == 1
     }
     let bytes = code.steps.len() * 96 + code.ranges.cap() * 8
-    let re = Value { kind: Kind.Pattern, text: source, flags }
+    let re = Value { kind: Kind.Pattern, text: source, flags: flags.pack() }
     let vm = Machine { bytes: bytes - 1 }
     let limited = try {
         let _ = vm.pattern_code(re, 8)?

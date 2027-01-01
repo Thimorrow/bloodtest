@@ -1,0 +1,3030 @@
+namespace bloodjs
+
+// Functions that run more than once are translated into register code. Their
+// variables live in registers, and a call from one translated function to
+// another needs no native recursion. Whatever has no translation stays a node
+// that the interpreter evaluates, so both tiers share one set of semantics.
+//
+// A variable that a closure or such a node mentions lives in an ordinary
+// scope instead. Around those nodes the code enters exactly the scopes the
+// interpreter would, which keeps cached distances valid in both tiers.
+
+@derive(Copy, std.Eq)
+priv enum CoreCode {
+    Undef, Null, Bool, Num, Str, Move, This, Outer, SetOuter, Declare, Init, Hoist, Enter, Leave, Turn, Separate,
+    Add, Sub, Mul, Div, Mod, AddI, Binary, Not, Truth, Typeof, Unary, Step, ToNumber,
+    Jump, JTrue, JFalse, JNullish, JDefined, JNotUndef, JLt, JLe, JGt, JGe, JEq, JNe, JLtI, JLeI, JGtI, JGeI, JEqI, JNeI,
+    Field, Key, Index, SetField, SetIndex, Named, Delete,
+    Method, MethodKey, Call, New, Spread, Apply,
+    Object, Array, Item, Append, Copy, Put, Finish,
+    Text, AddText, AddPart,
+    Closure, Eval, Free, Exec, Done,
+    Iterate, Next, Close, Slot, Tail, Rest, Object2,
+    Try, EndTry, Throw, Dead, Fixed,
+    Poll, Loop, Charge, Return, Nothing, Properties,
+    Lend, Peek, JText, JType,
+}
+
+// A jump keeps its target in c.
+@derive(Copy)
+priv struct CoreOp { code: CoreCode, flag: bool = false, a: u32 = 0, b: u32 = 0, c: u32 = 0, node: u32 = 0 }
+
+@derive(Copy)
+priv struct CoreUnit {
+    start: u64, regs: u64, params: u64, node: u64, cost: u64,
+    // The function needs a scope of its own.
+    scoped: bool, own_this: bool, rest: bool, separate: bool, strict: bool,
+    // The number kernel can only win back the cost of its call with a loop.
+    loops: bool,
+}
+
+@derive(Copy)
+struct CoreFrame {
+    pc: u64, base: u64, scope: u64, unit: u64,
+    // Where the caller wants the result.
+    out: u64,
+    scopes: u64, tries: u64,
+    // How the activation began, for the end of a constructor.
+    construct: bool = false, derived: bool = false, foreign: bool = false,
+    root: u64 = std.u64.MAX,
+}
+
+@derive(Copy)
+struct CoreScope { scope: u64, parent: u64 }
+
+// An open try block, or an iterator to close when an exception passes.
+@derive(Copy)
+priv struct CoreTry { frame: u64, scopes: u64, pc: u64, reg: u64, scope: u64, iterator: bool, line: u64 }
+
+struct Core {
+    ops: Vec<CoreOp> = [],
+    units: Vec<CoreUnit> = [],
+    // The name each unit's function has in the source.
+    names: Vec<str> = [],
+    regs: Vec<Value> = [],
+    frames: Vec<CoreFrame> = [],
+    scopes: Vec<CoreScope> = [],
+    tries: Vec<CoreTry> = [],
+    // Registers that hold a lent text.
+    held: Vec<u64> = [],
+}
+
+// Address.leaf of a function body: never called, called once, no translation,
+// or the number of its unit.
+priv const CORE_SEEN: u32 = 4294967294
+priv const CORE_NEVER: u32 = 4294967293
+priv const CORE_NONE: u32 = std.u32.MAX
+// Register zero holds the function or new.target, register one this.
+priv const CORE_THIS: u32 = 1
+priv const CORE_FIRST: u32 = 2
+// Node throws after about this many calls of a small function.
+priv const CORE_DEPTH: u64 = 10000
+// A translated node costs a fraction of an interpreted one.
+priv const CORE_RATE: u64 = 8
+// A round of a small loop costs one step, as in the number kernel.
+priv const CORE_ROUND: u64 = 32
+
+// How an expression uses the text of a variable or property. Reading one unit
+// or appending to it then needs no copy. Peek is for the very next operation.
+priv const LEND_READ: u32 = 1
+priv const LEND_WRITE: u32 = 2
+priv const LEND_PEEK: u32 = 3
+// Texts up to this size are stored in the value itself.
+priv const LEND_BYTES: u64 = 24
+// The Value.text_mark of a text whose UTF-16 indices are byte offsets.
+priv const CORE_ASCII: u32 = std.u32.MAX
+
+priv struct CoreName { name: str, reg: u32 = 0, scoped: bool = false, writable: bool = true, ready: bool = true }
+priv struct CoreLoop {
+    label: u64, loops: bool, names: bool = false,
+    scopes: u64, tries: u64, iterator: u32 = CORE_NONE,
+    breaks: Vec<u64> = [], continues: Vec<u64> = [],
+}
+
+priv struct CoreBuilder {
+    ops: Vec<CoreOp> = [],
+    names: Vec<CoreName> = [],
+    captured: Set<str> = Set.new(),
+    // Nodes whose subtree holds a closure or an interpreted node.
+    deep: Set<u64> = Set.new(),
+    next: u32 = CORE_FIRST,
+    most: u32 = CORE_FIRST,
+    // Where a short-circuited optional chain ends.
+    chains: Vec<Vec<u64>> = [],
+    loops: Vec<CoreLoop> = [],
+    scopes: u64 = 0,
+    tries: u64 = 0,
+    label: u64 = 0,
+    nodes: u64 = 0,
+    own_this: bool = false,
+    late_this: bool = false,
+    // Whether the block being translated has a scope at run time. Without one
+    // no closure can see its names, whatever they are called.
+    real: bool = false,
+}
+
+priv fn CoreBuilder.emit(mut b: CoreBuilder, op: CoreOp) -> u64 fails { std.NotFound } {
+    if b.ops.len() >= 65536 { fail std.NotFound {} }
+    b.ops.push(op)
+    b.ops.len() - 1
+}
+
+priv fn CoreBuilder.here(mut b: CoreBuilder) -> u64 { b.label = b.ops.len(); b.label }
+
+priv fn CoreBuilder.land(mut b: CoreBuilder, jumps: Vec<u64>) {
+    if jumps.is_empty() { return }
+    let at = b.here()
+    for i in jumps { b.ops[i].c = at.to_u32() }
+}
+
+priv fn CoreBuilder.temp(mut b: CoreBuilder) -> u32 fails { std.NotFound } {
+    let reg = b.next
+    if reg >= 2000 { fail std.NotFound {} }
+    b.next += 1
+    if b.next > b.most { b.most = b.next }
+    reg
+}
+
+priv fn CoreCode.computes(code: CoreCode) -> bool {
+    code is .Undef | .Null | .Bool | .Num | .Str | .Move | .This | .Outer | .Add | .Sub | .Mul | .Div | .Mod | .AddI | .Binary | .Not | .Truth |
+        .Typeof | .Unary | .ToNumber | .Field | .Key | .Index | .Named | .Delete | .Call | .New | .Apply | .Object | .Array | .Closure | .Eval | .Free
+}
+
+// Move a value. If the last operation computed it, let that write the target.
+priv fn CoreBuilder.into(mut b: CoreBuilder, out: u32, from: u32) fails { std.NotFound } {
+    if out == from { return }
+    let last = b.ops.len()
+    if from >= b.next && last > 0 && b.label < last && b.ops[last - 1].a == from && b.ops[last - 1].code.computes() {
+        b.ops[last - 1].a = out
+        return
+    }
+    let _ = b.emit(CoreOp { code: .Move, a: out, b: from })?
+}
+
+priv fn CoreBuilder.find(b: CoreBuilder, name: str) -> Option<u64> {
+    let i = b.names.len()
+    while i > 0 {
+        i -= 1
+        if b.names[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn super_name(n: Node) -> bool { n.form == Form.Name && n.text == "*super*" }
+
+// What the builder translates itself. Everything else is left to the
+// interpreter together with all nodes below it.
+priv fn core_native(nodes: Vec<Node>, id: u64) -> bool {
+    let n = nodes[id]
+    if n.decorators != 0 || n.resource != ResourceMode.None || n.owns_resources { return false }
+    match n.form {
+        .Name => !n.text.starts_with("*"),
+        .Number | .String | .Bool | .Null | .This | .Binary | .Ternary | .FlatBinding | .Fields => true,
+        .Member => !super_name(nodes[n.children[0]]),
+        .Index => !super_name(nodes[n.children[0]]),
+        .Unary => match n.text {
+            "!" | "-" | "+" | "~" | "void" | "typeof" => true,
+            "delete" => (nodes[n.children[0]].form is .Member | .Index) && !super_name(nodes[nodes[n.children[0]].children[0]]),
+            _ => false,
+        },
+        .PrefixUpdate | .PostfixUpdate | .Update => core_place(nodes, n.children[0]),
+        .Assign => core_place(nodes, n.children[0]),
+        .Call => n.op == "call" && !super_name(nodes[n.children[0]]) && nodes[n.children[0]].text != "eval",
+        .Construct => n.op == "construct",
+        .Method => {
+            let prop = nodes[n.children[0]]
+            (prop.form is .Member | .Index) && !super_name(nodes[prop.children[0]])
+        },
+        .Array | .Object => for child in n.children {
+            let item = nodes[child]
+            if n.form == Form.Object && !(item.op is "pair" | "spread") { break false }
+            if item.op == "pair" && nodes[item.children[0]].concise_method && nodes[item.children[0]].uses_super { break false }
+        } else { true },
+        .Stmt => !core_codes(nodes, nodes[n.children[0]]),
+        .PlainBlock | .Block | .Return | .If | .For | .While | .Do | .Break | .Continue | .Throw | .Noop | .Labeled | .ForList | .Switch => true,
+        .Let | .Const => !n.text.starts_with("*"),
+        .Var => n.children.is_empty(),
+        .ForOf | .ForIn => core_target(nodes, n),
+        .Try => nodes[n.children[2]].op == "noop",
+        .Unpack | .VarUnpack => core_pattern(nodes, n.children[0]),
+        .Other => n.op is "chain" | "sequence" | "spread" | "pair" | "case" | "binding" | "field" | "default" | "pattern_default" | "rest" | "elision" | "pattern" | "bigint" | "rest_param" | "rest_pattern" | "fn" | "noop",
+        _ => false,
+    }
+}
+
+// text += String.fromCodePoint.apply(null, units), which append_intrinsic does
+// without the arguments and with an index that later searches rely on.
+priv fn core_codes(nodes: Vec<Node>, n: Node) -> bool {
+    if n.form != Form.Assign || n.text != "+=" || nodes[n.children[1]].form != Form.Method { return false }
+    let prop = nodes[nodes[n.children[1]].children[0]]
+    prop.form == Form.Member && prop.text == "apply" && nodes[prop.children[0]].form == Form.Member && (nodes[prop.children[0]].text is "fromCodePoint" | "fromCharCode")
+}
+
+priv fn core_place(nodes: Vec<Node>, id: u64) -> bool {
+    let place = nodes[id]
+    match place.form {
+        .Name => !place.text.starts_with("*"),
+        .Member => !place.optional && place.text != "__proto__" && !super_name(nodes[place.children[0]]),
+        .Index => !place.optional && !super_name(nodes[place.children[0]]),
+        _ => false,
+    }
+}
+
+priv fn core_target(nodes: Vec<Node>, n: Node) -> bool {
+    let target = nodes[n.children[0]]
+    if n.op == "for_await" { return false }
+    if n.text.is_empty() { return core_place(nodes, n.children[0]) || (target.op == "binding" && core_pattern(nodes, n.children[0])) }
+    target.form == Form.Name || core_pattern(nodes, n.children[0])
+}
+
+priv fn core_pattern(nodes: Vec<Node>, id: u64) -> bool {
+    let n = nodes[id]
+    if n.op is "id" | "default" { return !n.text.starts_with("*") }
+    if n.op is "rest_pattern" | "pattern_default" { return core_pattern(nodes, n.children[0]) }
+    if n.op != "binding" { return false }
+    for child in n.children {
+        let item = nodes[child]
+        if item.op == "elision" { continue }
+        if !(item.op is "field" | "rest") || !core_pattern(nodes, item.children[0]) { return false }
+    }
+    true
+}
+
+// Collect every name an interpreted subtree could look up.
+priv fn CoreBuilder.capture(mut b: CoreBuilder, nodes: Vec<Node>, id: u64, mut left: u64) fails { std.NotFound } {
+    if left == 0 { fail std.NotFound {} }
+    left -= 1
+    let n = nodes[id]
+    if n.form == Form.Name && n.text == "eval" { fail std.NotFound {} }
+    if n.op == "with" { fail std.NotFound {} }
+    if n.text == "*super*" { b.late_this = true }
+    if !(n.form is .Member | .String | .Number) && !n.text.is_empty() && !b.captured.contains(n.text) { let _ = b.captured.insert(n.text.clone()) }
+    for child in n.children { b.capture(nodes, child, mut left)? }
+}
+
+// The interpreter packs the trees of a local list during a collection the
+// script asks for.
+priv fn interpreter_path(nodes: Vec<Node>, n: Node) -> bool {
+    if n.form != Form.Method { return false }
+    let prop = nodes[n.children[0]]
+    prop.form == Form.Member && prop.text == "gc" && nodes[prop.children[0]].form == Form.Name && nodes[prop.children[0]].text == "Bun"
+}
+
+// Returns whether the subtree needs the scopes around it.
+priv fn CoreBuilder.scan(mut b: CoreBuilder, nodes: Vec<Node>, id: u64, mut left: u64) -> bool fails { std.NotFound } {
+    if left == 0 { fail std.NotFound {} }
+    left -= 1
+    b.nodes += 1
+    let n = nodes[id]
+    if (n.form == Form.Name && (n.text is "eval" | "arguments")) || interpreter_path(nodes, n) { fail std.NotFound {} }
+    if n.function_node() || n.op == "fn" || !core_native(nodes, id) {
+        b.capture(nodes, id, mut left)?
+        let _ = b.deep.insert(id)
+        return true
+    }
+    let deep = false
+    for child in n.children { if b.scan(nodes, child, mut left)? { deep = true } }
+    if deep { let _ = b.deep.insert(id) }
+    deep
+}
+
+// Expressions.
+
+priv fn CoreBuilder.out(mut b: CoreBuilder, want: u32) -> u32 fails { std.NotFound } {
+    if want == CORE_NONE { b.temp()? } else { want }
+}
+
+// Evaluate into some register. A variable is returned where it lives.
+priv fn CoreBuilder.value(mut b: CoreBuilder, vm: Machine, p: Program, id: u64, want: u32 = CORE_NONE, inferred: u64 = 0) -> u32 fails { std.NotFound } {
+    let n = p.nodes[id]
+    let node = id.to_u32()
+    if !core_native(p.nodes, id) || n.form == Form.FnExpr {
+        let out = b.out(want)?
+        let code = if n.form == Form.FnExpr && !n.generator() && !n.asynchronous() { CoreCode.Closure } else { CoreCode.Eval }
+        let _ = b.emit(CoreOp { code, a: out, b: inferred.to_u32(), node })?
+        return out
+    }
+    match n.form {
+        .Name => {
+            if b.find(n.text) is .Some(i) && !b.names[i].scoped {
+                if !b.names[i].ready { let _ = b.emit(CoreOp { code: .Dead, node })? }
+                let reg = b.names[i].reg
+                if want == CORE_NONE { return reg }
+                let _ = b.emit(CoreOp { code: .Move, a: want, b: reg })?
+                return want
+            }
+            let out = b.out(want)?
+            let _ = b.emit(CoreOp { code: .Outer, a: out, b: 0, c: CORE_NONE, node })?
+            return out
+        },
+        .Number => {
+            let out = b.out(want)?
+            let bits = n.numeric.to_bits()
+            let _ = b.emit(CoreOp { code: .Num, a: out, b: (bits & 0xffffffff).to_u32(), c: (bits >> 32).to_u32() })?
+            return out
+        },
+        .String => { let out = b.out(want)?; let _ = b.emit(CoreOp { code: .Str, a: out, node })?; return out },
+        .Bool => { let out = b.out(want)?; let _ = b.emit(CoreOp { code: .Bool, a: out, flag: n.text == "true" })?; return out },
+        .Null => { let out = b.out(want)?; let _ = b.emit(CoreOp { code: .Null, a: out })?; return out },
+        .This => {
+            if b.own_this && !b.late_this {
+                if want == CORE_NONE { return CORE_THIS }
+                let _ = b.emit(CoreOp { code: .Move, a: want, b: CORE_THIS })?
+                return want
+            }
+            let out = b.out(want)?
+            let _ = b.emit(CoreOp { code: .This, a: out, node })?
+            return out
+        },
+        .Binary => return b.binary(vm, p, id, want)?,
+        .Ternary => {
+            let out = b.out(want)?
+            let other: Vec<u64> = []
+            b.branch(vm, p, n.children[0], false, mut other)?
+            let _ = b.value(vm, p, n.children[1], out)?
+            let done: Vec<u64> = [b.emit(CoreOp { code: .Jump })?]
+            b.land(other)
+            let _ = b.value(vm, p, n.children[2], out)?
+            b.land(done)
+            return out
+        },
+        .Unary => return b.unary(vm, p, id, want)?,
+        .Member | .Index => return b.member(vm, p, id, want)?,
+        .Assign => return b.assign(vm, p, id, want)?,
+        .PrefixUpdate | .PostfixUpdate => return b.update(vm, p, id, want, false)?,
+        .Call | .Construct | .Method => return b.call(vm, p, id, want)?,
+        .Fields => {
+            let out = b.out(want)?
+            let mark = b.next
+            let first = b.next
+            for child in n.children {
+                let reg = b.temp()?
+                let _ = b.value(vm, p, p.nodes[child].children[0], reg, child + 1)?
+            }
+            let _ = b.emit(CoreOp { code: .Object, a: out, b: first, node })?
+            b.next = mark
+            return out
+        },
+        .Array | .Object => return b.literal(vm, p, id, want)?,
+        .Other => {
+            match n.op {
+                "chain" => {
+                    let out = b.out(want)?
+                    b.chains.push([])
+                    let _ = b.value(vm, p, n.children[0], out)?
+                    let exits = b.chains.pop()?
+                    if !exits.is_empty() {
+                        let done: Vec<u64> = [b.emit(CoreOp { code: .Jump })?]
+                        b.land(exits)
+                        let _ = b.emit(CoreOp { code: .Undef, a: out })?
+                        b.land(done)
+                    }
+                    return out
+                },
+                "sequence" => {
+                    let last = n.children.len() - 1
+                    for i in 0..last { b.effect(vm, p, n.children[i])? }
+                    return b.value(vm, p, n.children[last], want)?
+                },
+                "pattern" | "bigint" => { let out = b.out(want)?; let _ = b.emit(CoreOp { code: .Free, a: out, node })?; return out },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    fail std.NotFound {}
+}
+
+// An operand that has to keep its value while the others are evaluated.
+priv fn CoreBuilder.operand(mut b: CoreBuilder, vm: Machine, p: Program, id: u64, later: Vec<u64>) -> u32 fails { std.NotFound } {
+    let reg = b.value(vm, p, id)?
+    let n = p.nodes[id]
+    while n.op == "sequence" { n = p.nodes[n.children[n.children.len() - 1]] }
+    if n.form != Form.Name || b.find(n.text) is .None { return reg }
+    for other in later {
+        let left = 64u64
+        if p.nodes[other].form is .Name | .Number | .String { continue }
+        if assigns_name(p.nodes, other, n.text, mut left) {
+            let kept = b.temp()?
+            let _ = b.emit(CoreOp { code: .Move, a: kept, b: reg })?
+            return kept
+        }
+    }
+    reg
+}
+
+// Let the operation that read a variable or property lend its text instead.
+// Registers below the mark are variables.
+priv fn CoreBuilder.lend(mut b: CoreBuilder, reg: u32, mark: u32, how: u32) {
+    let last = b.ops.len()
+    if reg < mark || last == 0 || b.label >= last || b.ops[last - 1].a != reg { return }
+    match b.ops[last - 1].code {
+        .Outer => { b.ops[last - 1].code = if how == LEND_PEEK { .Peek } else { .Lend }; b.ops[last - 1].flag = how == LEND_WRITE },
+        .Field => { b.ops[last - 1].c = how },
+        .Move => { b.ops[last - 1].flag = how == LEND_READ },
+        _ => {},
+    }
+}
+
+// Whether evaluating the other nodes cannot replace what a place holds.
+// User code that they run copies the lent texts first.
+priv fn CoreBuilder.steady(b: CoreBuilder, nodes: Vec<Node>, place: Node, others: Vec<u64>) -> bool {
+    if place.form != Form.Name && (place.form != Form.Member || place.optional) { return false }
+    for other in others {
+        let left = 256u64
+        if b.deep.contains(other) || replaces(nodes, other, place, mut left) { return false }
+    }
+    true
+}
+
+priv fn replaces(nodes: Vec<Node>, id: u64, place: Node, mut left: u64) -> bool {
+    if left == 0 { return true }
+    left -= 1
+    let n = nodes[id]
+    if (n.form is .Assign | .Update | .PrefixUpdate | .PostfixUpdate) || (n.form == Form.Unary && n.text == "delete") {
+        let target = nodes[n.children[0]]
+        if target.text == place.text || (target.form == Form.Index && place.form == Form.Member) { return true }
+    }
+    for child in n.children { if replaces(nodes, child, place, mut left) { return true } }
+    false
+}
+
+priv fn small_integer(n: Node) -> Option<u32> {
+    if n.form != Form.Number || n.numeric.trunc() != n.numeric || n.numeric.abs() > 1000000000.0 || n.numeric.to_bits() == (-0.0f64).to_bits() { return .None }
+    .Some((n.numeric + 1073741824.0).to_u32())
+}
+
+@inline(always)
+priv fn immediate(bits: u32) -> f64 { bits.to_f64() - 1073741824.0 }
+
+priv fn CoreBuilder.binary(mut b: CoreBuilder, vm: Machine, p: Program, id: u64, want: u32) -> u32 fails { std.NotFound } {
+    let n = p.nodes[id]
+    let node = id.to_u32()
+    let op = if n.binop != BinOp.None { n.binop } else { match n.text { "??" => BinOp.Nullish, "&&" => BinOp.And, "||" => BinOp.Or, _ => BinOp.None } }
+    let out = b.out(want)?
+    let mark = b.next
+    match op {
+        .And | .Or | .Nullish => {
+            // The target may be read by the right side.
+            let keep = b.temp()?
+            let _ = b.value(vm, p, n.children[0], keep)?
+            let code = if op == BinOp.And { CoreCode.JFalse } else if op == BinOp.Or { CoreCode.JTrue } else { CoreCode.JDefined }
+            let done: Vec<u64> = [b.emit(CoreOp { code, a: keep })?]
+            let _ = b.value(vm, p, n.children[1], keep)?
+            b.land(done)
+            let _ = b.emit(CoreOp { code: .Move, a: out, b: keep })?
+        },
+        .Template => {
+            let text = b.temp()?
+            b.template(vm, p, id, text)?
+            let _ = b.emit(CoreOp { code: .Move, a: out, b: text })?
+        },
+        .StrictEq | .StrictNe | .Eq | .Ne if p.nodes[n.children[1]].form == Form.String => {
+            let other: Vec<u64> = []
+            b.branch(vm, p, id, false, mut other)?
+            let _ = b.emit(CoreOp { code: .Bool, a: out, flag: true })?
+            let done: Vec<u64> = [b.emit(CoreOp { code: .Jump })?]
+            b.land(other)
+            let _ = b.emit(CoreOp { code: .Bool, a: out })?
+            b.land(done)
+        },
+        _ => {
+            let left = b.operand(vm, p, n.children[0], [n.children[1]])?
+            if (op is .Add | .Sub) && small_integer(p.nodes[n.children[1]]) is .Some(bits) {
+                let _ = b.emit(CoreOp { code: .AddI, flag: op == BinOp.Sub, a: out, b: left, c: bits, node })?
+            } else {
+                let right = b.value(vm, p, n.children[1])?
+                let code = match op { .Add => CoreCode.Add, .Sub => CoreCode.Sub, .Mul => CoreCode.Mul, .Div => CoreCode.Div, .Mod => CoreCode.Mod, _ => CoreCode.Binary }
+                let _ = b.emit(CoreOp { code, a: out, b: left, c: right, node })?
+            }
+        },
+    }
+    b.next = mark
+    out
+}
+
+priv fn CoreBuilder.template(mut b: CoreBuilder, vm: Machine, p: Program, id: u64, text: u32) fails { std.NotFound } {
+    let n = p.nodes[id]
+    let left = p.nodes[n.children[0]]
+    if left.binop == BinOp.Template { b.template(vm, p, n.children[0], text)? }
+    else {
+        let _ = b.emit(CoreOp { code: .Text, a: text, node: id.to_u32() })?
+        if !left.text.is_empty() { let _ = b.emit(CoreOp { code: .AddText, a: text, node: n.children[0].to_u32() })? }
+    }
+    let right = p.nodes[n.children[1]]
+    let mark = b.next
+    if right.form == Form.String {
+        if !right.text.is_empty() { let _ = b.emit(CoreOp { code: .AddText, a: text, node: n.children[1].to_u32() })? }
+    } else {
+        let part = b.value(vm, p, n.children[1])?
+        let _ = b.emit(CoreOp { code: .AddPart, a: text, b: part, node: id.to_u32() })?
+    }
+    b.next = mark
+}
+
+// Jump if the truth of an expression is as wanted, otherwise go on.
+priv fn CoreBuilder.branch(mut b: CoreBuilder, vm: Machine, p: Program, id: u64, wanted: bool, mut jumps: Vec<u64>) fails { std.NotFound } {
+    let n = p.nodes[id]
+    let mark = b.next
+    if n.form == Form.Unary && n.text == "!" { b.branch(vm, p, n.children[0], !wanted, mut jumps)?; return }
+    if n.form == Form.Binary && (n.binop is .And | .Or) {
+        if (n.binop == BinOp.Or) == wanted {
+            b.branch(vm, p, n.children[0], wanted, mut jumps)?
+            b.branch(vm, p, n.children[1], wanted, mut jumps)?
+        } else {
+            let skip: Vec<u64> = []
+            b.branch(vm, p, n.children[0], !wanted, mut skip)?
+            b.branch(vm, p, n.children[1], wanted, mut jumps)?
+            b.land(skip)
+        }
+        return
+    }
+    let node = id.to_u32()
+    if n.form == Form.Binary && (n.binop is .Lt | .Le | .Gt | .Ge | .StrictEq | .StrictNe | .Eq | .Ne) {
+        let equal = n.binop is .StrictEq | .Eq
+        let unequal = n.binop is .StrictNe | .Ne
+        let probe = p.nodes[n.children[0]]
+        // The operand of typeof, unless its name could be missing.
+        if (equal || unequal) && p.nodes[n.children[1]].form == Form.String && probe.form == Form.Unary && probe.text == "typeof" &&
+            (p.nodes[probe.children[0]].form != Form.Name || b.find(p.nodes[probe.children[0]].text).is_some()) {
+            let reg = b.value(vm, p, probe.children[0])?
+            b.lend(reg, mark, LEND_PEEK)
+            jumps.push(b.emit(CoreOp { code: .JType, flag: wanted == equal, a: reg, b: n.children[1].to_u32() })?)
+            b.next = mark
+            return
+        }
+        let left = b.operand(vm, p, n.children[0], [n.children[1]])?
+        if (equal || unequal) && p.nodes[n.children[1]].form == Form.String {
+            jumps.push(b.emit(CoreOp { code: .JText, flag: wanted == equal, a: left, b: n.children[1].to_u32(), node })?)
+            b.next = mark
+            return
+        }
+        if small_integer(p.nodes[n.children[1]]) is .Some(bits) {
+            let code = if equal { CoreCode.JEqI } else if unequal { CoreCode.JNeI }
+                else { match n.binop { .Lt => CoreCode.JLtI, .Le => CoreCode.JLeI, .Gt => CoreCode.JGtI, _ => CoreCode.JGeI } }
+            jumps.push(b.emit(CoreOp { code, flag: wanted, a: left, b: bits, node })?)
+        } else {
+            let right = b.value(vm, p, n.children[1])?
+            let code = if equal { CoreCode.JEq } else if unequal { CoreCode.JNe }
+                else { match n.binop { .Lt => CoreCode.JLt, .Le => CoreCode.JLe, .Gt => CoreCode.JGt, _ => CoreCode.JGe } }
+            jumps.push(b.emit(CoreOp { code, flag: wanted, a: left, b: right, node })?)
+        }
+        b.next = mark
+        return
+    }
+    let reg = b.value(vm, p, id)?
+    b.lend(reg, mark, LEND_PEEK)
+    jumps.push(b.emit(CoreOp { code: if wanted { .JTrue } else { .JFalse }, a: reg })?)
+    b.next = mark
+}
+
+priv fn CoreBuilder.unary(mut b: CoreBuilder, vm: Machine, p: Program, id: u64, want: u32) -> u32 fails { std.NotFound } {
+    let n = p.nodes[id]
+    let node = id.to_u32()
+    let out = b.out(want)?
+    let mark = b.next
+    if n.text == "delete" {
+        let member = p.nodes[n.children[0]]
+        let base = b.operand(vm, p, member.children[0], if member.form == Form.Index { [member.children[1]] } else { [] })?
+        if member.optional { b.short(base)? }
+        let key = if member.form == Form.Index { b.value(vm, p, member.children[1])? } else { 0u32 }
+        let _ = b.emit(CoreOp { code: .Delete, a: out, b: base, c: key, node })?
+        b.next = mark
+        return out
+    }
+    let arg = p.nodes[n.children[0]]
+    if n.text == "typeof" && arg.form == Form.Name && (b.find(arg.text) is .None) {
+        // An unbound name has a type as well.
+        let _ = b.emit(CoreOp { code: .Free, flag: true, a: out, node })?
+        return out
+    }
+    let reg = b.value(vm, p, n.children[0])?
+    let code = match n.text { "!" => CoreCode.Not, "typeof" => CoreCode.Typeof, "void" => CoreCode.Undef, _ => CoreCode.Unary }
+    let _ = b.emit(CoreOp { code, a: out, b: reg, node })?
+    b.next = mark
+    out
+}
+
+priv fn CoreBuilder.short(mut b: CoreBuilder, base: u32) fails { std.NotFound } {
+    if b.chains.is_empty() { fail std.NotFound {} }
+    let at = b.emit(CoreOp { code: .JNullish, a: base })?
+    b.chains[b.chains.len() - 1].push(at)
+}
+
+priv fn CoreBuilder.member(mut b: CoreBuilder, vm: Machine, p: Program, id: u64, want: u32) -> u32 fails { std.NotFound } {
+    let n = p.nodes[id]
+    let node = id.to_u32()
+    let out = b.out(want)?
+    let mark = b.next
+    if n.form == Form.Member {
+        let base = b.value(vm, p, n.children[0])?
+        if n.optional { b.short(base)? } else if n.text == "length" { b.lend(base, mark, LEND_PEEK) }
+        let _ = b.emit(CoreOp { code: .Field, flag: n.text == "length", a: out, b: base, node })?
+    } else {
+        let base = b.operand(vm, p, n.children[0], [n.children[1]])?
+        if n.optional { b.short(base)? } else if b.steady(p.nodes, p.nodes[n.children[0]], [n.children[1]]) { b.lend(base, mark, LEND_READ) }
+        let key = b.value(vm, p, n.children[1])?
+        let _ = b.emit(CoreOp { code: .Index, a: out, b: base, c: key, node })?
+    }
+    b.next = mark
+    out
+}
+
+// Store into a variable.
+priv fn CoreBuilder.store(mut b: CoreBuilder, name_id: u64, name: str, from: u32, line_id: u64, fresh: bool) fails { std.NotFound } {
+    if b.find(name) is .Some(i) && !b.names[i].scoped {
+        if !b.names[i].ready { let _ = b.emit(CoreOp { code: .Dead, node: name_id.to_u32() })? }
+        if !b.names[i].writable { let _ = b.emit(CoreOp { code: .Fixed, node: name_id.to_u32() })?; return }
+        let reg = b.names[i].reg
+        if fresh { b.into(reg, from)? } else if reg != from { let _ = b.emit(CoreOp { code: .Move, a: reg, b: from })? }
+        return
+    }
+    let _ = b.emit(CoreOp { code: .SetOuter, a: from, c: CORE_NONE, node: name_id.to_u32() })?
+}
+
+// Whether a right side cannot assign the variable itself. No closure sees it.
+priv fn CoreBuilder.leaves(b: CoreBuilder, nodes: Vec<Node>, name: str, id: u64) -> bool {
+    let left = 1000u64
+    !assigns_name(nodes, id, name, mut left)
+}
+
+priv fn CoreBuilder.assign(mut b: CoreBuilder, vm: Machine, p: Program, id: u64, want: u32, unused: bool = false) -> u32 fails { std.NotFound } {
+    let n = p.nodes[id]
+    let node = id.to_u32()
+    let place_id = n.children[0]
+    let place = p.nodes[place_id]
+    let plain = n.text == "="
+    let logic = n.text is "&&=" | "||=" | "??="
+    let out = if unused { CORE_NONE } else { b.out(want)? }
+    let mark = b.next
+    let base = 0u32
+    let key = 0u32
+    let value = b.temp()?
+    // A register variable is changed where it lives, unless the right side
+    // still needs or changes the old value.
+    let own = !plain && !logic && place.form == Form.Name && b.find(place.text) is .Some(i) && !b.names[i].scoped && b.names[i].ready && b.names[i].writable &&
+        b.leaves(p.nodes, place.text, n.children[1])
+    if own { value = b.names[b.find(place.text) ?? fail std.NotFound {}].reg }
+    if place.form == Form.Member { base = b.operand(vm, p, place.children[0], [n.children[1]])? }
+    else if place.form == Form.Index {
+        base = b.operand(vm, p, place.children[0], [place.children[1], n.children[1]])?
+        key = b.operand(vm, p, place.children[1], [n.children[1]])?
+        if !plain {
+            let name = b.temp()?
+            let _ = b.emit(CoreOp { code: .Named, a: name, b: base, c: key, node: place_id.to_u32() })?
+            key = name
+        }
+    }
+    let done: Vec<u64> = []
+    if !plain && !own {
+        let _ = match place.form {
+            .Name => b.value(vm, p, place_id, value)?,
+            .Member => { let _ = b.emit(CoreOp { code: .Field, a: value, b: base, node: place_id.to_u32() })?; value },
+            _ => { let _ = b.emit(CoreOp { code: .Index, a: value, b: base, c: key, node: place_id.to_u32() })?; value },
+        }
+        if unused && n.text == "+=" && small_integer(p.nodes[n.children[1]]).is_none() && b.steady(p.nodes, place, [n.children[1]]) { b.lend(value, mark, LEND_WRITE) }
+    }
+    let inferred = if place.form == Form.Name && !place.grouped && (plain || logic) { place_id + 1 } else { 0u64 }
+    let source = value
+    if logic {
+        done.push(b.emit(CoreOp { code: if n.text == "&&=" { .JFalse } else if n.text == "||=" { .JTrue } else { .JDefined }, a: value })?)
+        let _ = b.value(vm, p, n.children[1], value, inferred)?
+    } else if plain {
+        source = b.value(vm, p, n.children[1], if place.form == Form.Name { value } else { CORE_NONE }, inferred)?
+    } else if (n.text is "+=" | "-=") && small_integer(p.nodes[n.children[1]]) is .Some(bits) {
+        let _ = b.emit(CoreOp { code: .AddI, flag: n.text == "-=", a: value, b: value, c: bits, node })?
+    } else if n.text == "+=" && p.nodes[n.children[1]].binop == BinOp.Template {
+        let right = b.value(vm, p, n.children[1])?
+        let _ = b.emit(CoreOp { code: .Add, a: value, b: value, c: right, node })?
+    } else {
+        let right = b.value(vm, p, n.children[1])?
+        let code = match n.text { "+=" => CoreCode.Add, "-=" => CoreCode.Sub, "*=" => CoreCode.Mul, "/=" => CoreCode.Div, "%=" => CoreCode.Mod, _ => CoreCode.Binary }
+        let _ = b.emit(CoreOp { code, a: value, b: value, c: right, node })?
+    }
+    match place.form {
+        .Name if own => {},
+        .Name => {
+            b.next = mark
+            b.store(place_id, place.text, value, id, unused && !logic)?
+            b.next = value + 1
+        },
+        .Member => { let _ = b.emit(CoreOp { code: .SetField, a: base, b: source, c: node, node: place_id.to_u32() })? },
+        _ => { let _ = b.emit(CoreOp { code: .SetIndex, a: base, b: source, c: key, node })? },
+    }
+    b.land(done)
+    if !unused { let _ = b.emit(CoreOp { code: .Move, a: out, b: source })? }
+    b.next = mark
+    out
+}
+
+priv fn CoreBuilder.update(mut b: CoreBuilder, vm: Machine, p: Program, id: u64, want: u32, unused: bool) -> u32 fails { std.NotFound } {
+    let n = p.nodes[id]
+    let node = id.to_u32()
+    let place_id = n.children[0]
+    let place = p.nodes[place_id]
+    let down = n.text == "--"
+    let postfix = n.op == "postfix_update"
+    let out = if unused { CORE_NONE } else { b.out(want)? }
+    let mark = b.next
+    if place.form == Form.Name && b.find(place.text) is .Some(i) && !b.names[i].scoped && b.names[i].ready && b.names[i].writable {
+        let reg = b.names[i].reg
+        if !unused && postfix { let _ = b.emit(CoreOp { code: .ToNumber, a: out, b: reg, node })? }
+        let _ = b.emit(CoreOp { code: .Step, flag: down, a: reg, node })?
+        if !unused && !postfix { let _ = b.emit(CoreOp { code: .Move, a: out, b: reg })? }
+        return out
+    }
+    let base = 0u32
+    let key = 0u32
+    let value = b.temp()?
+    match place.form {
+        .Name => { let _ = b.value(vm, p, place_id, value)? },
+        .Member => {
+            base = b.value(vm, p, place.children[0])?
+            let _ = b.emit(CoreOp { code: .Field, a: value, b: base, node: place_id.to_u32() })?
+        },
+        _ => {
+            base = b.operand(vm, p, place.children[0], [place.children[1]])?
+            let raw = b.value(vm, p, place.children[1])?
+            key = b.temp()?
+            let _ = b.emit(CoreOp { code: .Named, a: key, b: base, c: raw, node: place_id.to_u32() })?
+            let _ = b.emit(CoreOp { code: .Index, a: value, b: base, c: key, node: place_id.to_u32() })?
+        },
+    }
+    if !unused && postfix {
+        let _ = b.emit(CoreOp { code: .ToNumber, a: value, b: value, node })?
+        let _ = b.emit(CoreOp { code: .Move, a: out, b: value })?
+    }
+    let _ = b.emit(CoreOp { code: .Step, flag: down, a: value, node })?
+    match place.form {
+        .Name => b.store(place_id, place.text, value, id, false)?,
+        .Member => { let _ = b.emit(CoreOp { code: .SetField, a: base, b: value, c: node, node: place_id.to_u32() })? },
+        _ => { let _ = b.emit(CoreOp { code: .SetIndex, flag: true, a: base, b: value, c: key, node })? },
+    }
+    if !unused && !postfix { let _ = b.emit(CoreOp { code: .Move, a: out, b: value })? }
+    b.next = mark
+    out
+}
+
+// The callee goes into the first of a row of registers, then this, then the
+// arguments. A translated callee takes the row over as its own registers.
+priv fn CoreBuilder.call(mut b: CoreBuilder, vm: Machine, p: Program, id: u64, want: u32) -> u32 fails { std.NotFound } {
+    let n = p.nodes[id]
+    let node = id.to_u32()
+    let out = b.out(want)?
+    let mark = b.next
+    let row = b.temp()?
+    let receiver = b.temp()?
+    if n.form == Form.Method {
+        let prop_id = n.children[0]
+        let prop = p.nodes[prop_id]
+        let _ = b.value(vm, p, prop.children[0], receiver)?
+        let quick = if prop.form == Form.Member { text_method(prop.text, n.children.len() - 1) } else { 0u32 }
+        for i in 1..n.children.len() { if p.nodes[n.children[i]].op == "spread" { quick = 0 } }
+        if prop.optional { b.short(receiver)? }
+        else if quick != 0 {
+            let args: Vec<u64> = []
+            for i in 1..n.children.len() { args.push(n.children[i]) }
+            if b.steady(p.nodes, p.nodes[prop.children[0]], args) { b.lend(receiver, mark, LEND_READ) }
+        }
+        if prop.form == Form.Index {
+            let key = b.value(vm, p, prop.children[1])?
+            let _ = b.emit(CoreOp { code: .MethodKey, a: row, b: key, node })?
+            b.next = row + 2
+        } else { let _ = b.emit(CoreOp { code: .Method, a: row, b: quick, c: n.children.len().to_u32(), node })? }
+    } else {
+        let _ = b.value(vm, p, n.children[0], row)?
+        if n.form == Form.Call && p.nodes[n.children[0]].form == Form.Name { b.ops[b.ops.len() - 1].flag = b.ops[b.ops.len() - 1].code == CoreCode.Outer }
+        let _ = b.emit(CoreOp { code: .Undef, a: receiver })?
+    }
+    if n.optional { b.short(row)? }
+    let spread = for i in 1..n.children.len() { if p.nodes[n.children[i]].op == "spread" { break true } } else { false }
+    if spread {
+        // Collect the arguments in an array first.
+        let list = b.temp()?
+        let _ = b.emit(CoreOp { code: .Array, a: list, b: 0, c: 0, node })?
+        for i in 1..n.children.len() {
+            let inner = b.next
+            let arg = p.nodes[n.children[i]]
+            let reg = b.value(vm, p, if arg.op == "spread" { arg.children[0] } else { n.children[i] })?
+            let _ = b.emit(CoreOp { code: if arg.op == "spread" { .Spread } else { .Append }, a: list, b: reg, node: n.children[i].to_u32() })?
+            b.next = inner
+        }
+        let _ = b.emit(CoreOp { code: .Apply, a: out, b: row, node })?
+        b.next = mark
+        return out
+    }
+    for i in 1..n.children.len() {
+        let reg = b.temp()?
+        let _ = b.value(vm, p, n.children[i], reg)?
+    }
+    let _ = b.emit(CoreOp { code: if n.form == Form.Construct { .New } else { .Call }, a: out, b: row, c: (n.children.len() - 1).to_u32(), node })?
+    b.next = mark
+    out
+}
+
+priv fn CoreBuilder.literal(mut b: CoreBuilder, vm: Machine, p: Program, id: u64, want: u32) -> u32 fails { std.NotFound } {
+    let n = p.nodes[id]
+    let node = id.to_u32()
+    let out = b.out(want)?
+    let mark = b.next
+    if n.form == Form.Array {
+        let plain = n.children.len() <= 64 && (for child in n.children { if p.nodes[child].op == "spread" { break false } } else { true })
+        if plain {
+            let first = b.next
+            for child in n.children {
+                let reg = b.temp()?
+                if p.nodes[child].op == "elision" { let _ = b.emit(CoreOp { code: .Undef, flag: true, a: reg })? }
+                else { let _ = b.value(vm, p, child, reg)? }
+            }
+            let _ = b.emit(CoreOp { code: .Array, a: out, b: first, c: n.children.len().to_u32(), node })?
+            b.next = mark
+            return out
+        }
+        let list = b.temp()?
+        let _ = b.emit(CoreOp { code: .Array, a: list, b: 0, c: 0, node })?
+        for child in n.children {
+            let item = p.nodes[child]
+            let inner = b.next
+            if item.op == "elision" {
+                let reg = b.temp()?
+                let _ = b.emit(CoreOp { code: .Undef, flag: true, a: reg })?
+                let _ = b.emit(CoreOp { code: .Append, a: list, b: reg, node: child.to_u32() })?
+            } else {
+                let reg = b.value(vm, p, if item.op == "spread" { item.children[0] } else { child })?
+                let _ = b.emit(CoreOp { code: if item.op == "spread" { .Item } else { .Append }, a: list, b: reg, node: child.to_u32() })?
+            }
+            b.next = inner
+        }
+        let _ = b.emit(CoreOp { code: .Move, a: out, b: list })?
+        b.next = mark
+        return out
+    }
+    let list = b.temp()?
+    let _ = b.emit(CoreOp { code: .Object2, a: list, node })?
+    for child in n.children {
+        let item = p.nodes[child]
+        let inner = b.next
+        let reg = b.value(vm, p, item.children[0], CORE_NONE, if item.op == "spread" { 0u64 } else { child + 1 })?
+        let _ = b.emit(CoreOp { code: if item.op == "spread" { .Copy } else { .Put }, a: list, b: reg, node: child.to_u32() })?
+        b.next = inner
+    }
+    let _ = b.emit(CoreOp { code: .Move, a: out, b: list })?
+    b.next = mark
+    out
+}
+
+priv fn CoreBuilder.effect(mut b: CoreBuilder, vm: Machine, p: Program, id: u64) fails { std.NotFound } {
+    let n = p.nodes[id]
+    let mark = b.next
+    if core_native(p.nodes, id) {
+        match n.form {
+            .Assign => { let _ = b.assign(vm, p, id, CORE_NONE, true)?; b.next = mark; return },
+            .Update | .PrefixUpdate | .PostfixUpdate => { let _ = b.update(vm, p, id, CORE_NONE, true)?; b.next = mark; return },
+            _ => {},
+        }
+    }
+    let _ = b.value(vm, p, id)?
+    b.next = mark
+}
+
+// Statements.
+
+priv fn CoreBuilder.enter(mut b: CoreBuilder) fails { std.NotFound } {
+    let _ = b.emit(CoreOp { code: .Enter })?
+    b.scopes += 1
+}
+
+priv fn CoreBuilder.shared(b: CoreBuilder, name: str) -> bool { b.real && b.captured.contains(name) }
+
+priv fn CoreBuilder.leave(mut b: CoreBuilder) fails { std.NotFound } {
+    let _ = b.emit(CoreOp { code: .Leave, b: 1 })?
+    b.scopes -= 1
+}
+
+priv fn CoreBuilder.declare(mut b: CoreBuilder, name: str, id: u64, writable: bool, ready: bool, all: bool = false) fails { std.NotFound } {
+    if b.shared(name) || all {
+        let _ = b.emit(CoreOp { code: .Declare, flag: writable, b: if ready { 1u32 } else { 0u32 }, c: id.to_u32() })?
+        b.names.push(CoreName { name: name.clone(), scoped: true, writable, ready })
+        return
+    }
+    let reg = b.temp()?
+    if ready { let _ = b.emit(CoreOp { code: .Undef, a: reg })? }
+    b.names.push(CoreName { name: name.clone(), reg, writable, ready })
+}
+
+// Reserve all names of a block before its first statement.
+priv fn CoreBuilder.reserve(mut b: CoreBuilder, p: Program, ids: Vec<u64>, parameters: bool, all: bool = false) fails { std.NotFound } {
+    let first = b.names.len()
+    for child in ids {
+        let n = p.nodes[child]
+        match n.form {
+            .Let | .Const => b.declare(n.text, child, n.form == Form.Let, false, all)?,
+            .Unpack => {
+                if n.op != "unpack" { continue }
+                for name_id in pattern_ids(p.nodes, n.children[0]) { b.declare(p.nodes[name_id].text, name_id, n.text == "let", false, all)? }
+            },
+            .Var => {
+                if parameters && b.find(n.text).is_some() { continue }
+                b.declare(n.text, child, true, true, all)?
+            },
+            .Noop | .Other if n.op is "fn" | "generator_decl" => {
+                if n.annex || n.text.starts_with("*") { fail std.NotFound {} }
+                let known = b.find(n.text)
+                if known is .Some(i) && (i >= first || parameters) {
+                    let reg = b.temp()?
+                    let _ = b.emit(CoreOp { code: .Hoist, a: reg, node: child.to_u32() })?
+                    if b.names[i].scoped { let _ = b.emit(CoreOp { code: .SetOuter, a: reg, c: CORE_NONE, node: child.to_u32() })? }
+                    else { let _ = b.emit(CoreOp { code: .Move, a: b.names[i].reg, b: reg })? }
+                    continue
+                }
+                let reg = b.temp()?
+                let _ = b.emit(CoreOp { code: .Hoist, a: reg, node: child.to_u32() })?
+                if b.shared(n.text) {
+                    let _ = b.emit(CoreOp { code: .Declare, flag: true, a: reg, b: 2, c: child.to_u32() })?
+                    b.names.push(CoreName { name: n.text.clone(), scoped: true })
+                } else { b.names.push(CoreName { name: n.text.clone(), reg }) }
+            },
+            .Other => if !(n.op is "noop") { fail std.NotFound {} },
+            _ => {},
+        }
+    }
+}
+
+// The nodes that carry the names of a pattern.
+priv fn pattern_ids(nodes: Vec<Node>, id: u64) -> Vec<u64> {
+    let n = nodes[id]
+    if n.op is "pattern_default" | "rest_pattern" { return pattern_ids(nodes, n.children[0]) }
+    if n.op != "binding" { return [id] }
+    let ids: Vec<u64> = []
+    for field in n.children {
+        if nodes[field].op == "elision" { continue }
+        for name in pattern_ids(nodes, nodes[field].children[0]) { ids.push(name) }
+    }
+    ids
+}
+
+priv fn CoreBuilder.statements(mut b: CoreBuilder, vm: Machine, p: Program, ids: Vec<u64>) fails { std.NotFound } {
+    for child in ids { b.statement(vm, p, child)? }
+}
+
+// A block with its own names.
+priv fn CoreBuilder.block(mut b: CoreBuilder, vm: Machine, p: Program, id: u64) fails { std.NotFound } {
+    let n = p.nodes[id]
+    let mark = b.next
+    let names = b.names.len()
+    let scoped = n.form == Form.Block && b.deep.contains(id)
+    let outer = b.real
+    b.real = scoped
+    if scoped { b.enter()? }
+    if n.form != Form.PlainBlock { b.reserve(p, n.children, false)? }
+    b.statements(vm, p, n.children)?
+    b.real = outer
+    if scoped { b.leave()? }
+    b.names.truncate(names)
+    b.next = mark
+}
+
+// Give a declared name its first value.
+priv fn CoreBuilder.initialize(mut b: CoreBuilder, p: Program, id: u64, from: u32, fresh: bool, writable: bool) fails { std.NotFound } {
+    let n = p.nodes[id]
+    let i = b.find(n.text) ?? fail std.NotFound {}
+    b.names[i].ready = true
+    if b.names[i].scoped { let _ = b.emit(CoreOp { code: .Init, flag: writable, a: from, node: id.to_u32() })?; return }
+    let reg = b.names[i].reg
+    if fresh { b.into(reg, from)? } else { let _ = b.emit(CoreOp { code: .Move, a: reg, b: from })? }
+}
+
+@derive(Copy, std.Eq)
+priv enum CoreBind { Let, Const, Assign, Parameter }
+
+priv fn CoreBuilder.unpack(mut b: CoreBuilder, vm: Machine, p: Program, id: u64, from: u32, mode: CoreBind) fails { std.NotFound } {
+    let n = p.nodes[id]
+    let mark = b.next
+    if n.op == "rest_pattern" { b.unpack(vm, p, n.children[0], from, mode)?; return }
+    if n.op == "pattern_default" {
+        let value = b.temp()?
+        let _ = b.emit(CoreOp { code: .Move, a: value, b: from })?
+        let skip: Vec<u64> = [b.emit(CoreOp { code: .JNotUndef, a: value })?]
+        let _ = b.value(vm, p, n.children[1], value)?
+        b.land(skip)
+        b.unpack(vm, p, n.children[0], value, mode)?
+        b.next = mark
+        return
+    }
+    if n.op != "binding" {
+        let source = from
+        let fresh = false
+        if n.op == "default" {
+            source = b.temp()?
+            let _ = b.emit(CoreOp { code: .Move, a: source, b: from })?
+            let skip: Vec<u64> = [b.emit(CoreOp { code: .JNotUndef, a: source })?]
+            let _ = b.value(vm, p, n.children[0], source, id + 1)?
+            b.land(skip)
+        }
+        b.next = mark
+        if mode == CoreBind.Assign { b.store(id, n.text, source, id, fresh)? }
+        else { b.initialize(p, id, source, fresh, mode != CoreBind.Const)? }
+        return
+    }
+    if n.text == "array" {
+        let iterator = b.temp()?
+        let _ = b.temp()?
+        let _ = b.temp()?
+        let _ = b.emit(CoreOp { code: .Iterate, flag: true, a: iterator, b: from, node: id.to_u32() })?
+        b.tries += 1
+        for child in n.children {
+            let item = p.nodes[child]
+            let inner = b.next
+            let value = b.temp()?
+            let _ = b.emit(CoreOp { code: if item.op == "rest" { .Tail } else { .Slot }, flag: item.op == "elision", a: value, b: iterator, node: child.to_u32() })?
+            if item.op != "elision" { b.unpack(vm, p, item.children[0], value, mode)? }
+            b.next = inner
+        }
+        let _ = b.emit(CoreOp { code: .Close, flag: true, a: iterator, node: id.to_u32() })?
+        b.tries -= 1
+        b.next = mark
+        return
+    }
+    let _ = b.emit(CoreOp { code: .Rest, flag: true, b: from, node: id.to_u32() })?
+    for child in n.children {
+        let item = p.nodes[child]
+        let inner = b.next
+        let value = b.temp()?
+        if item.op == "rest" { let _ = b.emit(CoreOp { code: .Rest, a: value, b: from, node: id.to_u32() })? }
+        else { let _ = b.emit(CoreOp { code: .Key, a: value, b: from, node: child.to_u32() })? }
+        b.unpack(vm, p, item.children[0], value, mode)?
+        b.next = inner
+    }
+    b.next = mark
+}
+
+// Leave the scopes and try blocks between here and a jump target.
+priv fn CoreBuilder.unwind(mut b: CoreBuilder, scopes: u64, tries: u64) fails { std.NotFound } {
+    if b.tries > tries { let _ = b.emit(CoreOp { code: .EndTry, b: (b.tries - tries).to_u32() })? }
+    if b.scopes > scopes { let _ = b.emit(CoreOp { code: .Leave, b: (b.scopes - scopes).to_u32() })? }
+}
+
+// Close the iterators of every loop a jump or return leaves, innermost first.
+priv fn CoreBuilder.exit(mut b: CoreBuilder, to: u64, node: u64, go_on: bool = false) fails { std.NotFound } {
+    let i = b.loops.len()
+    let tries = b.tries
+    while i > to {
+        i -= 1
+        if b.loops[i].iterator == CORE_NONE { continue }
+        // Inner try blocks no longer guard the close.
+        if tries > b.loops[i].tries { let _ = b.emit(CoreOp { code: .EndTry, b: (tries - b.loops[i].tries).to_u32() })? }
+        tries = b.loops[i].tries
+        let _ = b.emit(CoreOp { code: .Close, a: b.loops[i].iterator, node: node.to_u32() })?
+        tries -= 1
+    }
+    // The next round of a loop starts with the try blocks around its body.
+    let floor = if go_on { b.loops[to - 1].tries } else if to == b.loops.len() { b.tries } else { b.loops[to].tries - (if b.loops[to].iterator == CORE_NONE { 0u64 } else { 1u64 }) }
+    if tries > floor { let _ = b.emit(CoreOp { code: .EndTry, b: (tries - floor).to_u32() })? }
+}
+
+priv fn CoreBuilder.leap(mut b: CoreBuilder, n: Node, id: u64) fails { std.NotFound } {
+    let go_on = n.form == Form.Continue
+    let i = b.loops.len()
+    while i > 0 {
+        i -= 1
+        let found = if n.label != 0 { b.loops[i].label == n.label && (b.loops[i].loops || !go_on) } else { b.loops[i].names && (b.loops[i].loops || !go_on) }
+        if found { break }
+        if i == 0 { fail std.NotFound {} }
+    }
+    if b.loops.is_empty() { fail std.NotFound {} }
+    if go_on {
+        b.exit(i + 1, id, true)?
+        // The iterator of the loop itself stays open.
+        b.unwind(b.loops[i].scopes, std.u64.MAX)?
+        b.loops[i].continues.push(b.emit(CoreOp { code: .Jump })?)
+        return
+    }
+    b.exit(i, id)?
+    b.unwind(b.loops[i].scopes, std.u64.MAX)?
+    b.loops[i].breaks.push(b.emit(CoreOp { code: .Jump })?)
+}
+
+priv fn CoreBuilder.loop_cost(b: CoreBuilder, p: Program, id: u64) -> u32 {
+    let left = 4000u64
+    (1 + count_nodes(p.nodes, id, mut left) / CORE_ROUND).to_u32()
+}
+
+priv fn count_nodes(nodes: Vec<Node>, id: u64, mut left: u64) -> u64 {
+    if left == 0 { return 0 }
+    left -= 1
+    let count = 1u64
+    if nodes[id].function_node() { return 1 }
+    for child in nodes[id].children { count += count_nodes(nodes, child, mut left) }
+    count
+}
+
+priv fn CoreBuilder.statement(mut b: CoreBuilder, vm: Machine, p: Program, id: u64) fails { std.NotFound } {
+    let n = p.nodes[id]
+    let node = id.to_u32()
+    let mark = b.next
+    if !core_native(p.nodes, id) { b.interpret(p, id)?; return }
+    match n.form {
+        .Noop | .Var => {},
+        .Other => if !(n.op is "fn" | "noop") { fail std.NotFound {} },
+        .Block | .PlainBlock | .ForList => {
+            if n.form == Form.ForList { b.statements(vm, p, n.children)? } else { b.block(vm, p, id)? }
+        },
+        .Stmt => {
+            b.effect(vm, p, n.children[0])?
+            if p.nodes[n.children[0]].form is .Call | .Method | .Construct { let _ = b.emit(CoreOp { code: .Poll })? }
+        },
+        .Update => b.effect(vm, p, id)?,
+        .Let | .Const => {
+            if n.children.is_empty() {
+                let value = b.temp()?
+                let _ = b.emit(CoreOp { code: .Undef, a: value })?
+                b.next = mark
+                b.initialize(p, id, value, true, true)?
+            } else {
+                let value = b.temp()?
+                let _ = b.value(vm, p, n.children[0], value, id + 1)?
+                b.next = mark
+                b.initialize(p, id, value, true, n.form == Form.Let)?
+            }
+        },
+        .Unpack | .VarUnpack => {
+            // A name of the pattern or a default value may replace the source.
+            let value = if n.op == "var_unpack" { let own = b.temp()?; b.value(vm, p, n.children[1], own)? } else { b.operand(vm, p, n.children[1], [n.children[0]])? }
+            b.unpack(vm, p, n.children[0], value, if n.op == "var_unpack" { .Assign } else if n.text == "let" { .Let } else { .Const })?
+        },
+        .Return => {
+            if n.children.is_empty() {
+                b.exit(0, id)?
+                let _ = b.emit(CoreOp { code: .Nothing })?
+            } else {
+                let reg = b.value(vm, p, n.children[0])?
+                if b.tries != 0 {
+                    let kept = b.temp()?
+                    let _ = b.emit(CoreOp { code: .Move, a: kept, b: reg })?
+                    reg = kept
+                    b.exit(0, id)?
+                }
+                let _ = b.emit(CoreOp { code: .Return, b: reg })?
+            }
+        },
+        .If => {
+            let other: Vec<u64> = []
+            b.branch(vm, p, n.children[0], false, mut other)?
+            b.statement(vm, p, n.children[1])?
+            if n.children.len() == 3 {
+                let done: Vec<u64> = [b.emit(CoreOp { code: .Jump })?]
+                b.land(other)
+                b.statement(vm, p, n.children[2])?
+                b.land(done)
+            } else { b.land(other) }
+        },
+        .While | .Do => {
+            let first: Vec<u64> = []
+            if n.form == Form.While { b.branch(vm, p, n.children[0], false, mut first)? }
+            let top = b.here()
+            let _ = b.emit(CoreOp { code: .Loop, flag: true, b: b.loop_cost(p, id), node })?
+            b.loops.push(CoreLoop { label: n.label, loops: true, names: true, scopes: b.scopes, tries: b.tries })
+            b.statement(vm, p, n.children[1])?
+            let ended = b.loops.pop()?
+            b.land(ended.continues)
+            let back: Vec<u64> = []
+            b.branch(vm, p, n.children[0], true, mut back)?
+            for i in back { b.ops[i].c = top.to_u32() }
+            b.land(first)
+            b.land(ended.breaks)
+        },
+        .For => b.counted(vm, p, id)?,
+        .ForOf | .ForIn => b.iterate(vm, p, id)?,
+        .Break | .Continue => b.leap(n, id)?,
+        .Labeled => {
+            b.loops.push(CoreLoop { label: n.label, loops: false, scopes: b.scopes, tries: b.tries })
+            b.statement(vm, p, n.children[0])?
+            let ended = b.loops.pop()?
+            b.land(ended.breaks)
+        },
+        .Throw => {
+            let reg = b.value(vm, p, n.children[0])?
+            let _ = b.emit(CoreOp { code: .Throw, b: reg, node })?
+        },
+        .Switch => b.choose(vm, p, id)?,
+        .Try => {
+            let value = b.temp()?
+            let start = b.emit(CoreOp { code: .Try, a: value, node })?
+            b.tries += 1
+            b.statement(vm, p, n.children[0])?
+            b.tries -= 1
+            let _ = b.emit(CoreOp { code: .EndTry, b: 1 })?
+            let done: Vec<u64> = [b.emit(CoreOp { code: .Jump })?]
+            b.land([start])
+            b.handler(vm, p, id, value)?
+            b.land(done)
+        },
+        _ => fail std.NotFound {},
+    }
+    b.next = mark
+}
+
+priv fn CoreBuilder.handler(mut b: CoreBuilder, vm: Machine, p: Program, id: u64, value: u32) fails { std.NotFound } {
+    let n = p.nodes[id]
+    let body = p.nodes[n.children[1]]
+    let names = b.names.len()
+    let mark = b.next
+    let scoped = b.deep.contains(n.children[1])
+    let outer = b.real
+    b.real = scoped
+    if scoped { b.enter()? }
+    if !n.text.is_empty() {
+        if b.shared(n.text) {
+            let _ = b.emit(CoreOp { code: .Declare, flag: true, a: value, b: 3, c: id.to_u32() })?
+            b.names.push(CoreName { name: n.text.clone(), scoped: true })
+        } else { b.names.push(CoreName { name: n.text.clone(), reg: value }) }
+    }
+    // The catch block shares the scope of its parameter.
+    if body.form != Form.PlainBlock { b.reserve(p, body.children, false)? }
+    b.statements(vm, p, body.children)?
+    b.real = outer
+    if scoped { b.leave()? }
+    b.names.truncate(names)
+    b.next = mark
+}
+
+// The interpreter runs the statement and reports how it ended.
+priv fn CoreBuilder.interpret(mut b: CoreBuilder, p: Program, id: u64) fails { std.NotFound } {
+    let mark = b.next
+    let reg = b.temp()?
+    let run = b.emit(CoreOp { code: .Exec, a: reg, node: id.to_u32() })?
+    let i = b.loops.len()
+    while i > 0 {
+        i -= 1
+        for go_on in [false, true] {
+            if go_on && !b.loops[i].loops { continue }
+            if !b.loops[i].names && b.loops[i].label == 0 { continue }
+            let skip = b.emit(CoreOp { code: .Done, flag: go_on, a: reg, b: b.loops[i].label.to_u32(), node: if b.loops[i].names { 1u32 } else { 0u32 } })?
+            if go_on {
+                b.exit(i + 1, id, true)?
+                b.unwind(b.loops[i].scopes, std.u64.MAX)?
+                b.loops[i].continues.push(b.emit(CoreOp { code: .Jump })?)
+            } else {
+                b.exit(i, id)?
+                b.unwind(b.loops[i].scopes, std.u64.MAX)?
+                b.loops[i].breaks.push(b.emit(CoreOp { code: .Jump })?)
+            }
+            b.land([skip])
+        }
+    }
+    b.exit(0, id)?
+    let _ = b.emit(CoreOp { code: .Return, b: reg })?
+    b.land([run])
+    b.next = mark
+}
+
+priv fn CoreBuilder.counted(mut b: CoreBuilder, vm: Machine, p: Program, id: u64) fails { std.NotFound } {
+    let n = p.nodes[id]
+    let init = p.nodes[n.children[0]]
+    let mark = b.next
+    let names = b.names.len()
+    let scoped = b.deep.contains(id)
+    let outer = b.real
+    b.real = scoped
+    if scoped { b.enter()? }
+    let turns = false
+    if init.form is .Let | .Const | .ForList | .Unpack {
+        let ids: Vec<u64> = [n.children[0]]
+        if init.form == Form.ForList { ids = init.children.clone() }
+        // A fresh set of bindings per round copies all names of the header.
+        let held = for child in ids { for name in declared_names(p.nodes, child) { if b.shared(name) { break true } } else { continue }; break true } else { false }
+        turns = held && (init.text == "let" || init.form == Form.Let)
+        b.reserve(p, ids, false, held)?
+        b.statements(vm, p, ids)?
+    } else { b.statement(vm, p, n.children[0])? }
+    if turns { let _ = b.emit(CoreOp { code: .Turn, node: n.children[0].to_u32() })? }
+    let first: Vec<u64> = []
+    if p.nodes[n.children[1]].form != Form.Bool { b.branch(vm, p, n.children[1], false, mut first)? }
+    else if p.nodes[n.children[1]].text != "true" { fail std.NotFound {} }
+    let top = b.here()
+    let _ = b.emit(CoreOp { code: .Loop, b: b.loop_cost(p, id), node: id.to_u32() })?
+    b.loops.push(CoreLoop { label: n.label, loops: true, names: true, scopes: b.scopes, tries: b.tries })
+    b.statement(vm, p, n.children[3])?
+    let ended = b.loops.pop()?
+    b.land(ended.continues)
+    if turns { let _ = b.emit(CoreOp { code: .Turn, node: n.children[0].to_u32() })? }
+    b.statement(vm, p, n.children[2])?
+    let back: Vec<u64> = []
+    if p.nodes[n.children[1]].form != Form.Bool { b.branch(vm, p, n.children[1], true, mut back)? }
+    else { back.push(b.emit(CoreOp { code: .Jump })?) }
+    for i in back { b.ops[i].c = top.to_u32() }
+    b.land(first)
+    b.land(ended.breaks)
+    b.real = outer
+    if scoped { b.leave()? }
+    b.names.truncate(names)
+    b.next = mark
+}
+
+priv fn CoreBuilder.iterate(mut b: CoreBuilder, vm: Machine, p: Program, id: u64) fails { std.NotFound } {
+    let n = p.nodes[id]
+    let node = id.to_u32()
+    let mark = b.next
+    let names = b.names.len()
+    let keys = n.form == Form.ForIn
+    let scoped = b.deep.contains(id)
+    let outer = b.real
+    b.real = scoped
+    let target = p.nodes[n.children[0]]
+    // The source, the value it came from and the position.
+    let iterator = b.temp()?
+    let _ = b.temp()?
+    let _ = b.temp()?
+    // The names are in their dead zone while the iterable is evaluated.
+    if scoped { b.enter()? }
+    if !n.text.is_empty() {
+        for name_id in pattern_ids(p.nodes, n.children[0]) { b.declare(p.nodes[name_id].text, name_id, true, false)? }
+    }
+    let _ = b.value(vm, p, n.children[1], iterator)?
+    b.names.truncate(names)
+    if scoped { b.leave()? }
+    let empty = b.emit(CoreOp { code: .Iterate, a: iterator, b: iterator, c: 0, node })?
+    b.tries += 1
+    b.loops.push(CoreLoop { label: n.label, loops: true, names: true, scopes: b.scopes, tries: b.tries, iterator })
+    let top = b.here()
+    let _ = b.emit(CoreOp { code: .Loop, b: b.loop_cost(p, id), node })?
+    let item = b.temp()?
+    let over = b.emit(CoreOp { code: .Next, flag: keys, a: item, b: iterator, node })?
+    if scoped { b.enter()? }
+    if n.text.is_empty() {
+        if target.op == "binding" { b.unpack(vm, p, n.children[0], item, .Assign)? }
+        else if target.form == Form.Name { b.store(n.children[0], target.text, item, id, false)? }
+        else if target.form == Form.Member {
+            let base = b.value(vm, p, target.children[0])?
+            let _ = b.emit(CoreOp { code: .SetField, a: base, b: item, c: node, node: n.children[0].to_u32() })?
+        } else { fail std.NotFound {} }
+    } else {
+        let writable = n.text == "let"
+        for name_id in pattern_ids(p.nodes, n.children[0]) { b.declare(p.nodes[name_id].text, name_id, writable, false)? }
+        b.unpack(vm, p, n.children[0], item, if writable { .Let } else { .Const })?
+    }
+    b.statement(vm, p, n.children[2])?
+    b.real = outer
+    if scoped { b.leave()? }
+    let ended = b.loops.pop()?
+    b.land(ended.continues)
+    let _ = b.emit(CoreOp { code: .Jump, c: top.to_u32() })?
+    b.land([over])
+    let _ = b.emit(CoreOp { code: .EndTry, b: 1 })?
+    b.tries -= 1
+    b.land(ended.breaks)
+    b.land([empty])
+    b.names.truncate(names)
+    b.next = mark
+}
+
+priv fn CoreBuilder.choose(mut b: CoreBuilder, vm: Machine, p: Program, id: u64) fails { std.NotFound } {
+    let n = p.nodes[id]
+    let body = p.nodes[n.children[1]]
+    let mark = b.next
+    let names = b.names.len()
+    let subject = b.temp()?
+    let _ = b.value(vm, p, n.children[0], subject)?
+    let scoped = body.form != Form.PlainBlock && b.deep.contains(n.children[1])
+    let outer = b.real
+    b.real = scoped
+    if scoped { b.enter()? }
+    if body.form != Form.PlainBlock {
+        // A case can be skipped, so these names need a check at run time.
+        for child in body.children {
+            if (p.nodes[child].form is .Let | .Const | .Unpack) { for name in declared_names(p.nodes, child) { if !b.shared(name) { fail std.NotFound {} } } }
+        }
+        b.reserve(p, body.children, false)?
+    }
+    let _ = b.emit(CoreOp { code: .Charge, b: (1 + body.children.len() / CORE_RATE).to_u32(), node: id.to_u32() })?
+    let starts: Vec<(u64, u64)> = []
+    let fallback = std.u64.MAX
+    for i in 0..body.children.len() {
+        let label = p.nodes[body.children[i]]
+        if label.op != "case" { continue }
+        if label.children.is_empty() { fallback = i; continue }
+        let inner = b.next
+        let literal = p.nodes[label.children[0]]
+        if literal.form == Form.String {
+            starts.push((i, b.emit(CoreOp { code: .JText, flag: true, a: subject, b: label.children[0].to_u32(), node: body.children[i].to_u32() })?))
+            continue
+        }
+        if small_integer(literal) is .Some(bits) {
+            starts.push((i, b.emit(CoreOp { code: .JEqI, flag: true, a: subject, b: bits, node: body.children[i].to_u32() })?))
+            continue
+        }
+        let value = b.value(vm, p, label.children[0])?
+        starts.push((i, b.emit(CoreOp { code: .JEq, flag: true, a: subject, b: value, node: body.children[i].to_u32() })?))
+        b.next = inner
+    }
+    let other = b.emit(CoreOp { code: .Jump })?
+    b.loops.push(CoreLoop { label: 0, loops: false, names: true, scopes: b.scopes, tries: b.tries })
+    let placed = false
+    for i in 0..body.children.len() {
+        let child = body.children[i]
+        if p.nodes[child].op != "case" { b.statement(vm, p, child)?; continue }
+        if i == fallback { b.land([other]); placed = true }
+        for start in starts { if start.0 == i { b.land([start.1]) } }
+    }
+    let ended = b.loops.pop()?
+    if !placed { b.land([other]) }
+    b.land(ended.breaks)
+    b.real = outer
+    if scoped { b.leave()? }
+    b.names.truncate(names)
+    b.next = mark
+}
+
+// Translation.
+
+fn core_loops(nodes: Vec<Node>, id: u64, mut left: u64) -> bool {
+    if left == 0 { return false }
+    left -= 1
+    let n = nodes[id]
+    if n.form.loops() { return true }
+    if n.loopless() || n.function_node() { return false }
+    for child in n.children { if core_loops(nodes, child, mut left) { return true } }
+    false
+}
+
+priv fn Machine.core_translate(mut vm: Machine, p: Program, id: u64) -> u32 {
+    let b = CoreBuilder {}
+    let unit = try { b.function(vm, p, id)? } catch { std.NotFound { .. } => return CORE_NEVER }
+    let start = vm.core.ops.len()
+    unit.start = start
+    for op in move b.ops {
+        if op.code.jumps() && op.c != CORE_NONE { op.c += start.to_u32() }
+        vm.core.ops.push(op)
+    }
+    vm.core.units.push(unit)
+    vm.core.names.push(p.nodes[id].text.clone())
+    (vm.core.units.len() - 1).to_u32()
+}
+
+priv fn CoreCode.jumps(code: CoreCode) -> bool {
+    code is .Jump | .JTrue | .JFalse | .JNullish | .JDefined | .JNotUndef | .JLt | .JLe | .JGt | .JGe | .JEq | .JNe | .JLtI | .JLeI | .JGtI | .JGeI | .JEqI | .JNeI | .JText | .JType |
+        .Exec | .Done | .Iterate | .Next | .Try
+}
+
+priv fn CoreBuilder.function(mut b: CoreBuilder, vm: Machine, p: Program, id: u64) -> CoreUnit fails { std.NotFound } {
+    let f = p.nodes[id]
+    let count = f.children.len() - 1
+    let body_id = f.children[count]
+    let body = p.nodes[body_id]
+    if f.generator() || f.asynchronous() || f.uses_arguments || f.decorators != 0 || body.owns_resources || !(body.form is .Block | .PlainBlock) { fail std.NotFound {} }
+    b.own_this = f.owns_this()
+    b.late_this = f.uses_super
+    let left = 20000u64
+    let deep = b.scan(p.nodes, body_id, mut left)?
+    for i in 0..count {
+        let param = p.nodes[f.children[i]]
+        if param.shadowed_param || param.text.starts_with("*") { fail std.NotFound {} }
+        if param.op == "rest_param" { continue }
+        if !core_pattern(p.nodes, f.children[i]) { fail std.NotFound {} }
+        if b.scan(p.nodes, f.children[i], mut left)? { deep = true }
+        // The constructor reads these from its scope.
+        if param.parameter_property { for name in binding_names(p.nodes, f.children[i]) { let _ = b.captured.insert(name.clone()) }; deep = true }
+    }
+    // A sloppy function can be asked for its caller, but not in the program of
+    // a test, where no scope counts as sloppy.
+    let scoped = deep || (f.sloppy_function && !(vm.testing && vm.dyn_active == 0)) || f.uses_new_target || f.uses_super || strict_directive(p.nodes, body_id)
+    b.real = scoped
+    let separate = false
+    let rest = count > 0 && (p.nodes[f.children[count - 1]].op is "rest_param" | "rest_pattern")
+    for i in 0..count { if p.nodes[f.children[i]].form != Form.Name { separate = true } }
+    for _ in 0..count { let _ = b.temp()? }
+    for i in 0..count {
+        let ids: Vec<u64> = [f.children[i]]
+        if p.nodes[f.children[i]].op != "rest_param" { ids = pattern_ids(p.nodes, f.children[i]) }
+        for name_id in ids {
+            let name = p.nodes[name_id].text
+            if b.shared(name) {
+                let code = if !separate && (p.nodes[f.children[i]].form == Form.Name || p.nodes[f.children[i]].op == "rest_param") { 2u32 } else { 0u32 }
+                let _ = b.emit(CoreOp { code: .Declare, flag: true, a: CORE_FIRST + i.to_u32(), b: code, c: name_id.to_u32() })?
+                b.names.push(CoreName { name: name.clone(), scoped: true, ready: code == 2 })
+            } else if p.nodes[f.children[i]].form == Form.Name || p.nodes[f.children[i]].op == "rest_param" {
+                b.names.push(CoreName { name: name.clone(), reg: CORE_FIRST + i.to_u32(), ready: !separate })
+            } else {
+                let reg = b.temp()?
+                b.names.push(CoreName { name: name.clone(), reg, ready: false })
+            }
+        }
+    }
+    for i in 0..count {
+        let param = p.nodes[f.children[i]]
+        if param.form == Form.Name || param.op == "rest_param" {
+            // A default value cannot read the parameters behind it.
+            if separate { b.initialize(p, f.children[i], CORE_FIRST + i.to_u32(), true, true)? }
+            continue
+        }
+        b.unpack(vm, p, f.children[i], CORE_FIRST + i.to_u32(), .Parameter)?
+    }
+    for i in 0..count {
+        if p.nodes[f.children[i]].parameter_property { let _ = b.emit(CoreOp { code: .Properties })?; break }
+    }
+    if separate && scoped {
+        // Closures in a default value cannot see the names of the body.
+        for child in body.children {
+            if p.nodes[child].form == Form.Var && b.find(p.nodes[child].text).is_some() { fail std.NotFound {} }
+            if (p.nodes[child].op is "fn" | "generator_decl") && b.find(p.nodes[child].text).is_some() { fail std.NotFound {} }
+        }
+        let _ = b.emit(CoreOp { code: .Separate })?
+    }
+    if body.form != Form.PlainBlock { b.reserve(p, body.children, true)? }
+    b.statements(vm, p, body.children)?
+    let _ = b.emit(CoreOp { code: .Nothing })?
+    CoreUnit {
+        start: 0, regs: b.most.to_u64() + 1, params: count, node: id, cost: 1 + b.nodes / CORE_RATE,
+        scoped, own_this: b.own_this, rest, separate: separate && scoped, strict: strict_directive(p.nodes, body_id),
+        loops: core_loops(p.nodes, body_id, mut left),
+    }
+}
+
+// Execution.
+
+@inline(always)
+fn Core.set_number(mut c: Core, at: u64, x: f64) {
+    if c.regs[at].kind == Kind.Number { c.regs[at].number = x } else { c.regs[at] = number(x) }
+}
+
+@inline(always)
+priv fn Core.set_bool(mut c: Core, at: u64, b: bool) {
+    if c.regs[at].kind == Kind.Boolean { c.regs[at].number = if b { 1.0 } else { 0.0 } } else { c.regs[at] = boolean(b) }
+}
+
+@inline(always)
+priv fn Core.numbers(c: Core, a: u64, b: u64) -> bool { c.regs[a].kind == Kind.Number && c.regs[b].kind == Kind.Number }
+
+@inline(always)
+priv fn Core.take(mut c: Core, at: u64) -> Value { std.mem.replace(mut c.regs[at], Value {}) }
+
+// The end of the registers in use.
+fn Core.top(c: Core) -> u64 {
+    if c.frames.is_empty() { return 0 }
+    let last = c.frames[c.frames.len() - 1]
+    std.num.min(last.base + c.units[last.unit].regs, c.regs.len())
+}
+
+// The receiver of the activation at a row, for a stack trace. An arrow function
+// has none, although its caller may have left one there.
+fn Core.receiver(c: Core, base: u64) -> Value {
+    let i = c.frames.len()
+    while i > 0 {
+        i -= 1
+        let frame = c.frames[i]
+        if frame.base == base { return if c.units[frame.unit].own_this { c.regs[base + 1].clone() } else { Value {} } }
+    }
+    Value {}
+}
+
+@inline(always)
+priv fn Machine.core_spend(mut vm: Machine, p: Program, cost: u64, node: u64) fails { Issue } {
+    if vm.agents.is_some() || vm.steps <= vm.node_vm.floor + cost { return vm.core_spend_slow(cost, p.nodes[node].line)? }
+    vm.steps -= cost
+}
+
+@inline(never)
+priv fn Machine.core_spend_slow(mut vm: Machine, cost: u64, line: u64) fails { Issue } {
+    if vm.agents is .Some(host) && vm.steps / 1024 != vm.steps.saturating_sub(cost) / 1024 { host.check(line)? }
+    if vm.steps <= vm.node_vm.floor + cost { vm.step_limit(line)? }
+    vm.spend_steps(cost, line)?
+}
+
+// The unit of a function that the running program declares, if it has one.
+@inline(always)
+priv fn Machine.core_unit(mut vm: Machine, p: Program, id: u64) -> u64 {
+    let f = p.nodes[id]
+    let body = f.children[f.children.len() - 1]
+    let state = vm.addresses[body].leaf
+    if state < CORE_NEVER { return state.to_u64() }
+    if state == CORE_NEVER { return std.u64.MAX }
+    vm.core_prepare(p, id, body)
+}
+
+@inline(never)
+priv fn Machine.core_prepare(mut vm: Machine, p: Program, id: u64, body: u64) -> u64 {
+    let left = 2000u64
+    if vm.addresses[body].leaf == CORE_NONE && !core_loops(p.nodes, body, mut left) {
+        vm.addresses[body].leaf = CORE_SEEN
+        return std.u64.MAX
+    }
+    let unit = vm.core_translate(p, id)
+    vm.addresses[body].leaf = unit
+    if unit == CORE_NEVER { std.u64.MAX } else { unit.to_u64() }
+}
+
+@inline(always)
+priv fn Value.call_name(target: Value, f: Node) -> str {
+    if target.text.starts_with("name:") { target.text[5..target.text.len()].clone() } else { f.text.clone() }
+}
+
+// What an activation needs besides its registers.
+priv struct CoreStart {
+    unit: u64, base: u64, out: u64 = 0, given: u64, closure: u64, line: u64,
+    kind: FrameKind = FrameKind.Call, name: str, identity: u64,
+    construct: bool = false, derived: bool = false, foreign: bool = false,
+}
+
+// Runs a translated function. None leaves the call to the interpreter.
+@inline(never)
+fn Machine.core_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64, test_body: bool, receiver: Value, new_target: Option<Value>, operand: Operand) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.dynamic.extended || vm.node_vm.active || vm.experimental || operand == Operand.AsyncHelper ||
+        vm.scopes[target.scope].with_scope != std.u64.MAX || vm.deno.frame.returned != std.u64.MAX { return .None }
+    let u = vm.core_unit(p, target.index)
+    if u == std.u64.MAX { return .None }
+    let unit = vm.core.units[u]
+    let foreign = new_target.is_some() && operand != Operand.Construct
+    let derived = foreign && vm.read(target.scope, "*super*", line)?.kind != Kind.Undefined
+    // Only code with a super call expects that this is missing at first.
+    if derived && !p.nodes[unit.node].uses_super { return .None }
+    vm.enter_control_frame(line)?
+    defer { vm.depth -= 1 }
+    let nesting = vm.expr_depth
+    let base = vm.core.top()
+    let bottom = vm.core.frames.len()
+    let tries = vm.core.tries.len()
+    let count = if unit.rest { args.len() } else { std.num.min(args.len(), unit.params) }
+    vm.core.reserve(base + unit.regs + count)
+    vm.core.regs[base] = if new_target is .Some(actual) { actual.clone() } else { target.clone() }
+    vm.core.regs[base + 1] = receiver.clone()
+    for i in 0..count { vm.core.regs[base + 2 + i] = args[i].clone() }
+    let start = CoreStart {
+        unit: u, base, given: count, closure: target.scope, line,
+        kind: if new_target.is_some() || operand == Operand.Construct { .Construct } else if test_body { .Test } else { .Call },
+        name: target.call_name(p.nodes[target.index]), identity: target.number.to_u64(),
+        construct: new_target.is_some(), derived, foreign,
+    }
+    let span = vm.gc_span()
+    let entered = false
+    // Later calls reuse the registers. What is left in them is never read.
+    defer { if base == 0 && vm.core.regs.len() > 4096 { vm.core.regs.truncate(4096) } }
+    while true {
+        let error = try {
+            if !entered {
+                entered = true
+                vm.core_enter(p, start)?
+            }
+            let result = vm.core_loop(p, bottom, mut span)?
+            vm.gc_poll_exit(mut span, target.scope, result)
+            return .Some(result)
+        } catch { e => e.clone() }
+        vm.expr_depth = nesting
+        vm.core_unwind(p, bottom, tries, error)?
+    }
+    .None
+}
+
+// A function that a native loop calls once per element. If core_callback finds
+// its registers, the loop puts the arguments there from at on, without a list
+// in between, and continues with core_run. Otherwise it uses call_listed.
+@derive(Copy)
+struct CoreCallback { unit: u64 = std.u64.MAX, at: u64 = 0, given: u64 = 0, kernel: bool = false }
+
+@inline(always)
+fn CoreCallback.ready(c: CoreCallback) -> bool { c.unit != std.u64.MAX }
+
+// Look again before every element. The first call of a function still takes the
+// long way, and a callback may evaluate code that the core leaves alone. Dates
+// that were set need fresh copies, which only the long way makes.
+@inline(always)
+fn Machine.core_callback(mut vm: Machine, p: Program, target: Value, count: u64) -> CoreCallback {
+    if target.kind != Kind.Function || target.realm != vm.realm || !(target.text.is_empty() || target.text.starts_with("name:")) ||
+        vm.dynamic.extended || vm.node_vm.active || vm.experimental || vm.deno.frame.returned != std.u64.MAX || vm.date_times.len() != 0 { return CoreCallback {} }
+    let owner = vm.scopes[target.scope]
+    if owner.prog != vm.dyn_active || owner.with_scope != std.u64.MAX { return CoreCallback {} }
+    // A numeric function may still become a kernel, which is faster yet.
+    let hops = vm.addresses[target.index].hops
+    if hops != KERNEL_NEVER {
+        if hops >= KERNEL_CALLS { return CoreCallback { kernel: hops > KERNEL_CALLS } }
+        vm.addresses[target.index].hops = hops + 1
+    }
+    let u = vm.core_unit(p, target.index)
+    if u == std.u64.MAX { return CoreCallback {} }
+    let unit = vm.core.units[u]
+    let base = vm.core.top()
+    let given = if unit.rest { count } else { std.num.min(count, unit.params) }
+    vm.core.reserve(base + std.num.max(unit.regs, 3) + given)
+    CoreCallback { unit: u, at: base + 2, given }
+}
+
+fn Machine.call_listed(mut vm: Machine, p: Program, c: CoreCallback, target: Value, args: Vec<Value>, line: u64, receiver: Value) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if c.kernel { if vm.kernel_call(p, target, args, line)? is .Some(value) { return value } }
+    vm.call(p, target, args, line, false, receiver)?
+}
+
+// For loops that have their arguments in a list anyway.
+fn Machine.call_back(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64, receiver: Value) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let c = vm.core_callback(p, target, args.len())
+    if !c.ready() { return vm.call_listed(p, c, target, args, line, receiver)? }
+    for i in 0..c.given { vm.core.regs[c.at + i] = args[i].clone() }
+    vm.core_run(p, c, target, receiver, line)?
+}
+
+// Runs a callback whose arguments are in place.
+@inline(never)
+fn Machine.core_run(mut vm: Machine, p: Program, c: CoreCallback, target: Value, receiver: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.depth >= vm.depth_limit(160) { fail vm.catchable(Issue { line, message: "BloodJS recursion limit exceeded" })? }
+    vm.depth += 1
+    defer { vm.depth -= 1 }
+    let nesting = vm.expr_depth
+    let bottom = vm.core.frames.len()
+    let tries = vm.core.tries.len()
+    let unit = vm.core.units[c.unit]
+    let base = c.at - 2
+    vm.core.regs[base] = target.clone()
+    vm.core.regs[base + 1] = receiver.clone()
+    let span = vm.gc_span()
+    let entered = false
+    while true {
+        let error = try {
+            if !entered {
+                entered = true
+                if unit.scoped || unit.rest || (unit.own_this && !vm.scopes[target.scope].strict) {
+                    let start = CoreStart {
+                        unit: c.unit, base, given: c.given, closure: target.scope, line,
+                        name: target.call_name(p.nodes[target.index]), identity: target.number.to_u64(),
+                    }
+                    vm.core_enter(p, start)?
+                } else {
+                    vm.frames.push(CallFrame {
+                        node: unit.node, scope: target.scope, line, column: vm.column_at(line),
+                        identity: target.number.to_u64(), regs: base, unit: c.unit,
+                    })
+                    vm.core.frames.push(CoreFrame { pc: unit.start, base, scope: target.scope, unit: c.unit, out: 0, scopes: vm.core.scopes.len(), tries })
+                    for i in c.given..unit.params { vm.core.regs[c.at + i] = Value {} }
+                    vm.core_spend(p, unit.cost, unit.node)?
+                }
+            }
+            let result = vm.core_loop(p, bottom, mut span)?
+            vm.gc_poll_exit(mut span, target.scope, result)
+            return result
+        } catch { e => e.clone() }
+        vm.expr_depth = nesting
+        vm.core_unwind(p, bottom, tries, error)?
+    }
+    Value {}
+}
+
+@inline(always)
+priv fn Core.reserve(mut c: Core, size: u64) {
+    while c.regs.len() < size { c.regs.push(Value {}) }
+}
+
+// The callee, this and the arguments are in place.
+@inline(never)
+priv fn Machine.core_enter(mut vm: Machine, p: Program, start: CoreStart) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let unit = vm.core.units[start.unit]
+    let f = p.nodes[unit.node]
+    let line = start.line
+    let base = start.base
+    let scope = start.closure
+    if unit.scoped { scope = vm.enter(start.closure, line)? }
+    vm.frames.push(CallFrame {
+        kind: start.kind, name: start.name.clone(), node: unit.node, scope, line, column: vm.column_at(line), identity: start.identity,
+        regs: if unit.scoped { std.u64.MAX } else { base },
+    })
+    vm.core.frames.push(CoreFrame {
+        pc: unit.start, base, scope, unit: start.unit, out: start.out, scopes: vm.core.scopes.len(), tries: vm.core.tries.len(),
+        construct: start.construct, derived: start.derived, foreign: start.foreign, root: if unit.scoped { scope } else { std.u64.MAX },
+    })
+    vm.core.reserve(base + unit.regs)
+    if unit.scoped {
+        vm.scopes[scope].method = f.concise_method || f.private_method() || start.construct
+        if unit.strict { vm.scopes[scope].strict = true }
+        vm.scopes[scope].expose_caller = f.sloppy_function && f.constructible() && vm.sloppy_scope(scope)
+        if !unit.separate { vm.scopes[scope].parameters = scope }
+    }
+    if start.construct {
+        if unit.scoped {
+            vm.append_local(scope, "*new.target*", Slot { value: vm.core.regs[base].clone() })?
+            if start.derived {
+                vm.append_local(scope, "*instance*", Slot { value: vm.core.regs[base + 1].clone() })?
+                vm.core.regs[base + 1] = Value { kind: Kind.Pending, scope }
+            }
+            vm.append_local(scope, "this", Slot { value: vm.core.regs[base + 1].clone() })?
+        }
+    } else if unit.own_this {
+        if f.uses_new_target {
+            let value = if start.kind == FrameKind.Construct { vm.core.regs[base].clone() } else { Value {} }
+            vm.append_local(scope, "*new.target*", Slot { value })?
+        }
+        if !vm.scopes[scope].strict && (vm.scopes[scope].sloppy_script || vm.sloppy_dynamic(scope)) {
+            vm.core.regs[base + 1] = vm.call_receiver(p, scope, vm.core.regs[base + 1].clone(), line, f.sloppy_function)?
+        }
+        if unit.scoped { vm.append_local(scope, "this", Slot { value: vm.core.regs[base + 1].clone() })? }
+    }
+    for i in start.given..unit.params { vm.core.regs[base + 2 + i] = Value {} }
+    if unit.rest {
+        let first = unit.params - 1
+        let items: Vec<Value> = []
+        for i in first..start.given { items.push(vm.core.take(base + 2 + i)) }
+        vm.core.regs[base + 2 + first] = vm.record(Kind.Array, Record { items }, line)?
+    }
+    vm.core_spend(p, unit.cost, unit.node)?
+}
+
+// Leave the innermost lexical scope of the running activation.
+@inline(always)
+priv fn Machine.core_pop_scope(mut vm: Machine) -> u64 {
+    let entry = vm.core.scopes[vm.core.scopes.len() - 1]
+    vm.core.scopes.truncate(vm.core.scopes.len() - 1)
+    vm.core_drop_scope(entry.scope)
+    entry.parent
+}
+
+@inline(always)
+priv fn Machine.core_drop_scope(mut vm: Machine, scope: u64) {
+    if vm.captured > scope { return }
+    let first = vm.scopes[scope].first
+    vm.leave(scope, if first == std.u64.MAX { vm.locals.len() } else { first })
+}
+
+// Take the running activation down.
+@inline(never)
+priv fn Machine.core_leave(mut vm: Machine, p: Program, completed: bool) {
+    let frame = vm.core.frames[vm.core.frames.len() - 1]
+    let unit = vm.core.units[frame.unit]
+    let body = frame.scopes + (if unit.separate { 1u64 } else { 0u64 })
+    while vm.core.scopes.len() > body { let _ = vm.core_pop_scope() }
+    if completed && frame.root != std.u64.MAX && !frame.construct && vm.captured > frame.root {
+        let f = p.nodes[unit.node]
+        let inner = if unit.separate { vm.core.scopes[frame.scopes].scope } else { frame.root }
+        vm.release_uncaptured(p, f.children[f.children.len() - 1], inner, false)
+        if unit.separate { vm.release_uncaptured(p, unit.node, frame.root, true) }
+    }
+    while vm.core.scopes.len() > frame.scopes { let _ = vm.core_pop_scope() }
+    if frame.root != std.u64.MAX { vm.core_drop_scope(frame.root) }
+    vm.core.tries.truncate(frame.tries)
+    vm.pop_frame()
+    vm.core.frames.truncate(vm.core.frames.len() - 1)
+}
+
+// The result of a class constructor, which ends like in the interpreter.
+@inline(never)
+priv fn Machine.core_constructed(mut vm: Machine, result: Value, line: u64) -> Value fails { Issue } {
+    let frame = vm.core.frames[vm.core.frames.len() - 1]
+    vm.core.tries.truncate(frame.tries)
+    if result.object_like() { return result.clone() }
+    if frame.foreign && vm.realm != vm.constructor_caller { vm.switch_realm(vm.constructor_caller) }
+    if frame.derived && result.kind != Kind.Undefined { fail vm.node_error(line, "", "Derived constructor returned a primitive")? }
+    if frame.root == std.u64.MAX { return vm.core.regs[frame.base + 1].clone() }
+    vm.this_binding(frame.root, line)?
+}
+
+// Find the handler of a failure. Without one it leaves the whole run.
+@inline(never)
+priv fn Machine.core_unwind(mut vm: Machine, p: Program, bottom: u64, floor: u64, failure: Issue) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let error = try { vm.catchable(failure)? } catch { e => e.clone() }
+    vm.core.held.clear()
+    while vm.core.tries.len() > floor {
+        let entry = vm.core.tries[vm.core.tries.len() - 1]
+        vm.core.tries.truncate(vm.core.tries.len() - 1)
+        while vm.core.frames.len() - 1 > entry.frame { vm.core_leave(p, false) }
+        while vm.core.scopes.len() > entry.scopes { let _ = vm.core_pop_scope() }
+        if entry.iterator {
+            if error.thrown {
+                let source = vm.core.regs[entry.reg].clone()
+                if source.closable_iterator() {
+                    try { vm.close_after_throw(p, source, entry.line)? } catch { e => error = e.clone() }
+                }
+            }
+            continue
+        }
+        // A missing capability ends the test whatever the script does.
+        if !error.thrown { continue }
+        vm.core.regs[entry.reg] = error.value.clone() ?? string(error.message)
+        let last = vm.core.frames.len() - 1
+        vm.core.frames[last].pc = entry.pc
+        vm.core.frames[last].scope = entry.scope
+        return
+    }
+    while vm.core.frames.len() > bottom { vm.core_leave(p, false) }
+    fail error
+}
+
+// Run until the activation at the bottom returns.
+@overflow(wrap)
+priv fn Machine.core_loop(mut vm: Machine, p: Program, bottom: u64, mut span: GcSpan) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let last = vm.core.frames[vm.core.frames.len() - 1]
+    let pc = last.pc
+    let base = last.base
+    let scope = last.scope
+    while true {
+        let op = vm.core.ops[pc]
+        pc += 1
+        let a = base + op.a.to_u64()
+        let b = base + op.b.to_u64()
+        let node = op.node.to_u64()
+        match op.code {
+            .Undef => { vm.core.regs[a] = if op.flag { array_hole() } else { Value {} } },
+            .Null => { vm.core.regs[a] = Value { kind: Kind.Null } },
+            .Bool => vm.core.set_bool(a, op.flag),
+            .Num => vm.core.set_number(a, std.f64.from_bits((op.c.to_u64() << 32) | op.b.to_u64())),
+            .Str => { vm.core.regs[a] = string(p.nodes[node].text) },
+            .Move => {
+                if vm.core.regs[b].kind == Kind.Number { vm.core.set_number(a, vm.core.regs[b].number) }
+                else if op.flag && vm.core.regs[b].lendable() { vm.core.regs[a] = lent_text(b, 0, .Register); vm.core.held.push(a) }
+                else { vm.core.regs[a] = vm.core.regs[b].clone() }
+            },
+            .Lend | .Peek => {
+                let i = vm.core_near(scope, op, p.nodes[node].text)
+                if i != std.u64.MAX && vm.locals[i].slot.plain() {
+                    if vm.locals[i].slot.value.lendable() && (!op.flag || (vm.locals[i].slot.writable && !vm.locals[i].slot.function_name)) {
+                        vm.core.regs[a] = lent_text(i, 0, .Local)
+                        if op.code == CoreCode.Lend { vm.core.held.push(a) }
+                    } else { vm.core.regs[a] = vm.locals[i].slot.value.clone() }
+                } else { vm.core_outer(p, pc - 1, a, scope)? }
+            },
+            .Outer => {
+                let i = vm.core_near(scope, op, p.nodes[node].text)
+                if i != std.u64.MAX && vm.locals[i].slot.plain() { vm.core.regs[a] = vm.locals[i].slot.value.clone() }
+                else { vm.core_outer(p, pc - 1, a, scope)? }
+            },
+            .SetOuter => {
+                // The text was appended where it is.
+                if vm.core.regs[a].lent() { vm.gc_stored(vm.core.regs[a].realm.to_u64()); vm.core.release(a); continue }
+                let i = vm.core_near(scope, op, p.nodes[node].text)
+                if i == std.u64.MAX || !vm.write_near(i, vm.core.regs[a].clone()) { vm.core_set_outer(p, pc - 1, a, scope)? }
+            },
+            .Add => {
+                let c = base + op.c.to_u64()
+                if vm.core.numbers(b, c) { vm.core.set_number(a, vm.core.regs[b].number + vm.core.regs[c].number) }
+                else { vm.core_add(p, a, b, c, node)? }
+            },
+            .Sub => {
+                let c = base + op.c.to_u64()
+                if vm.core.numbers(b, c) { vm.core.set_number(a, vm.core.regs[b].number - vm.core.regs[c].number) }
+                else { vm.core_binary(p, a, b, c, node)? }
+            },
+            .Mul => {
+                let c = base + op.c.to_u64()
+                if vm.core.numbers(b, c) { vm.core.set_number(a, vm.core.regs[b].number * vm.core.regs[c].number) }
+                else { vm.core_binary(p, a, b, c, node)? }
+            },
+            .Div => {
+                let c = base + op.c.to_u64()
+                if vm.core.numbers(b, c) { vm.core.set_number(a, vm.core.regs[b].number / vm.core.regs[c].number) }
+                else { vm.core_binary(p, a, b, c, node)? }
+            },
+            .Mod => {
+                let c = base + op.c.to_u64()
+                if vm.core.numbers(b, c) { vm.core.set_number(a, js_remainder(vm.core.regs[b].number, vm.core.regs[c].number)) }
+                else { vm.core_binary(p, a, b, c, node)? }
+            },
+            .AddI => {
+                let x = immediate(op.c)
+                if vm.core.regs[b].kind == Kind.Number { vm.core.set_number(a, if op.flag { vm.core.regs[b].number - x } else { vm.core.regs[b].number + x }) }
+                else { vm.core_add_small(p, a, b, x, node)? }
+            },
+            .Binary => vm.core_binary(p, a, b, base + op.c.to_u64(), node)?,
+            .Not => vm.core.set_bool(a, !vm.core.regs[b].truth()),
+            .Truth => vm.core.set_bool(a, vm.core.regs[b].truth()),
+            .Step => {
+                if vm.core.regs[a].kind == Kind.Number { vm.core.regs[a].number += if op.flag { -1.0 } else { 1.0 } }
+                else { vm.core_step(p, a, op.flag, node)? }
+            },
+            .ToNumber => {
+                if vm.core.regs[b].kind == Kind.Number { vm.core.set_number(a, vm.core.regs[b].number) }
+                else {
+                    vm.core.regs[a] = vm.update_operand(p, vm.core.regs[b].clone(), p.nodes[node].line)?
+                    // The step after it must not convert the operand again.
+                    vm.core.regs[b] = vm.core.regs[a].clone()
+                }
+            },
+            .Jump => { pc = op.c.to_u64() },
+            .JTrue => { if vm.core.regs[a].truth() { pc = op.c.to_u64() } },
+            .JFalse => { if !vm.core.regs[a].truth() { pc = op.c.to_u64() } },
+            .JNullish => { if vm.core.regs[a].nullish() { pc = op.c.to_u64() } },
+            .JDefined => { if !vm.core.regs[a].nullish() { pc = op.c.to_u64() } },
+            .JNotUndef => { if vm.core.regs[a].kind != Kind.Undefined { pc = op.c.to_u64() } },
+            .JLt => {
+                let yes = if vm.core.numbers(a, b) { vm.core.regs[a].number < vm.core.regs[b].number } else { vm.core_compare(p, a, b, node)? }
+                if yes == op.flag { pc = op.c.to_u64() }
+            },
+            .JLe => {
+                let yes = if vm.core.numbers(a, b) { vm.core.regs[a].number <= vm.core.regs[b].number } else { vm.core_compare(p, a, b, node)? }
+                if yes == op.flag { pc = op.c.to_u64() }
+            },
+            .JGt => {
+                let yes = if vm.core.numbers(a, b) { vm.core.regs[a].number > vm.core.regs[b].number } else { vm.core_compare(p, a, b, node)? }
+                if yes == op.flag { pc = op.c.to_u64() }
+            },
+            .JGe => {
+                let yes = if vm.core.numbers(a, b) { vm.core.regs[a].number >= vm.core.regs[b].number } else { vm.core_compare(p, a, b, node)? }
+                if yes == op.flag { pc = op.c.to_u64() }
+            },
+            .JEq => {
+                let yes = if vm.core.numbers(a, b) { vm.core.regs[a].number == vm.core.regs[b].number } else { vm.core_compare(p, a, b, node)? }
+                if yes == op.flag { pc = op.c.to_u64() }
+            },
+            .JNe => {
+                let yes = if vm.core.numbers(a, b) { vm.core.regs[a].number != vm.core.regs[b].number } else { vm.core_compare(p, a, b, node)? }
+                if yes == op.flag { pc = op.c.to_u64() }
+            },
+            .JLtI => {
+                let yes = if vm.core.regs[a].kind == Kind.Number { vm.core.regs[a].number < immediate(op.b) } else { vm.core_compare_small(p, a, op.b, node)? }
+                if yes == op.flag { pc = op.c.to_u64() }
+            },
+            .JLeI => {
+                let yes = if vm.core.regs[a].kind == Kind.Number { vm.core.regs[a].number <= immediate(op.b) } else { vm.core_compare_small(p, a, op.b, node)? }
+                if yes == op.flag { pc = op.c.to_u64() }
+            },
+            .JGtI => {
+                let yes = if vm.core.regs[a].kind == Kind.Number { vm.core.regs[a].number > immediate(op.b) } else { vm.core_compare_small(p, a, op.b, node)? }
+                if yes == op.flag { pc = op.c.to_u64() }
+            },
+            .JGeI => {
+                let yes = if vm.core.regs[a].kind == Kind.Number { vm.core.regs[a].number >= immediate(op.b) } else { vm.core_compare_small(p, a, op.b, node)? }
+                if yes == op.flag { pc = op.c.to_u64() }
+            },
+            .JEqI => {
+                let yes = if vm.core.regs[a].kind == Kind.Number { vm.core.regs[a].number == immediate(op.b) } else { vm.core_compare_small(p, a, op.b, node)? }
+                if yes == op.flag { pc = op.c.to_u64() }
+            },
+            .JNeI => {
+                let yes = if vm.core.regs[a].kind == Kind.Number { vm.core.regs[a].number != immediate(op.b) } else { vm.core_compare_small(p, a, op.b, node)? }
+                if yes == op.flag { pc = op.c.to_u64() }
+            },
+            .JText => {
+                let yes = if vm.core.regs[a].kind == Kind.String { vm.core.regs[a].text == p.nodes[op.b.to_u64()].text } else { vm.core_compare_text(p, a, op.b.to_u64(), node)? }
+                if yes == op.flag { pc = op.c.to_u64() }
+            },
+            .JType => { if vm.core.regs[a].is_type(p.nodes[op.b.to_u64()].text) == op.flag { pc = op.c.to_u64() } },
+            .Field => {
+                if op.flag && vm.core.regs[b].ascii() { vm.core.set_number(a, vm.core.regs[b].text.len().to_f64()) }
+                else if !vm.core_field(a, b, node, p.nodes[node].text, op.c) { vm.core_member(p, a, b, node)? }
+            },
+            .Index => {
+                let c = base + op.c.to_u64()
+                let i = vm.element_slot(vm.core.regs[b], vm.core.regs[c])
+                if i != std.u64.MAX {
+                    let list = vm.core.regs[b].index
+                    if vm.heap[list].items[i].kind == Kind.Number { vm.core.set_number(a, vm.heap[list].items[i].number) }
+                    else { vm.core.regs[a] = vm.heap[list].items[i].clone() }
+                } else { vm.core_index(p, a, b, c, node)? }
+            },
+            .SetField => vm.core_set_field(p, a, b, pc - 1, scope)?,
+            .SetIndex => {
+                let c = base + op.c.to_u64()
+                let i = vm.element_slot(vm.core.regs[a], vm.core.regs[c])
+                let list = vm.core.regs[a].index
+                if i != std.u64.MAX && vm.core.regs[b].kind == Kind.Number && vm.heap[list].items[i].kind == Kind.Number &&
+                    list >= vm.prior_heap && !vm.heap[list].frozen && vm.core.regs[a].text.is_empty() {
+                    vm.heap[list].items[i].number = vm.core.regs[b].number
+                } else { vm.core_set_index(p, a, b, c, op.flag, scope, node)? }
+            },
+            .Method => {
+                if op.b != 0 && vm.builtin_spies.is_empty() && vm.core.regs[a + 1].textual() { vm.core.regs[a] = Value { kind: Kind.Pending, index: op.b.to_u64() } }
+                else { vm.core_method(p, a, op.b.to_u64(), op.c.to_u64(), node)? }
+            },
+            .Call => {
+                let u = vm.core_direct(p, b)
+                if u == std.u64.MAX { if !vm.core.math_call(a, b, op.c.to_u64()) { vm.core_invoke(p, a, b, op.c.to_u64(), node)? } }
+                else {
+                    let current = vm.core.frames.len() - 1
+                    vm.core.frames[current].pc = pc
+                    vm.core.frames[current].scope = scope
+                    vm.core_push(p, u, a, b, op.c.to_u64(), node)?
+                    let next = vm.core.frames[current + 1]
+                    pc = next.pc
+                    base = next.base
+                    scope = next.scope
+                    vm.gc_poll(mut span, scope)
+                }
+            },
+            .Return | .Nothing => {
+                let current = vm.core.frames.len() - 1
+                let frame = vm.core.frames[current]
+                if current != bottom && frame.root == std.u64.MAX && !frame.construct && op.code == CoreCode.Return &&
+                    vm.core.regs[b].kind == Kind.Number && vm.core.scopes.len() == frame.scopes && vm.core.tries.len() == frame.tries {
+                    let x = vm.core.regs[b].number
+                    vm.pop_frame()
+                    vm.core.frames.truncate(current)
+                    let caller = vm.core.frames[current - 1]
+                    pc = caller.pc
+                    base = caller.base
+                    scope = caller.scope
+                    vm.core.set_number(frame.out, x)
+                    continue
+                }
+                let result = if op.code == CoreCode.Nothing { Value {} } else { vm.core.take(b) }
+                if frame.construct { result = vm.core_constructed(result, vm.frames[vm.frames.len() - 1].line)? }
+                if frame.root != std.u64.MAX || vm.core.scopes.len() > frame.scopes || vm.core.tries.len() > frame.tries { vm.core_leave(p, true) }
+                else {
+                    vm.pop_frame()
+                    vm.core.frames.truncate(current)
+                }
+                if current == bottom { return result }
+                let caller = vm.core.frames[current - 1]
+                pc = caller.pc
+                base = caller.base
+                scope = caller.scope
+                vm.core.regs[frame.out] = move result
+            },
+            .Loop => {
+                vm.core_spend(p, op.b.to_u64(), node)?
+                vm.gc_poll(mut span, scope)
+                if op.flag && !vm.shared.blocks.is_empty() { vm.shared_turn(p.nodes[node].line)? }
+            },
+            .Poll => vm.gc_poll(mut span, scope),
+            .Charge => vm.core_spend(p, op.b.to_u64(), node)?,
+            .Enter | .Leave | .Turn | .Separate => { scope = vm.core_scope(p, pc - 1, scope)? },
+            .Exec | .Done | .Iterate | .Next => { if vm.core_ask(p, pc - 1, base, scope)? { pc = op.c.to_u64() } },
+            .Try => vm.core.tries.push(CoreTry { frame: vm.core.frames.len() - 1, scopes: vm.core.scopes.len(), pc: op.c.to_u64(), reg: a, scope, iterator: false, line: 0 }),
+            .EndTry => vm.core.tries.truncate(vm.core.tries.len() - op.b.to_u64()),
+            _ => vm.core_rare(p, pc - 1, base, scope)?,
+        }
+    }
+    Value {}
+}
+
+// A value that a name can hand out as it is.
+@inline(always)
+priv fn Slot.plain(s: Slot) -> bool { !s.mapped && !s.packed && !(s.value.kind is .Pending | .Import) }
+
+// The slot an operation found last time, after checking its name again.
+@inline(always)
+priv fn Machine.core_near(vm: Machine, scope: u64, op: CoreOp, name: str) -> u64 {
+    if op.c == CORE_NONE { return std.u64.MAX }
+    let at = scope
+    for _ in 0..op.b { at = vm.scopes[at].parent }
+    let s = vm.scopes[at]
+    if at == 0 || !s.contiguous || s.first == std.u64.MAX { return std.u64.MAX }
+    let i = s.first + op.c.to_u64()
+    if i <= s.head && vm.locals[i].name == name { i } else { std.u64.MAX }
+}
+
+// The nearest slot of a name, remembered in the operation.
+priv fn Machine.core_look(mut vm: Machine, scope: u64, at: u64, name: str) -> u64 {
+    let here = scope
+    let hops = 0u32
+    while here != std.u64.MAX && here != 0 {
+        let i = vm.local_slot(here, name)
+        if i != std.u64.MAX {
+            let first = if vm.scopes[here].contiguous { vm.scopes[here].first } else { std.u64.MAX }
+            if first != std.u64.MAX && !vm.dynamic.extended { vm.core.ops[at].b = hops; vm.core.ops[at].c = (i - first).to_u32() }
+            return i
+        }
+        here = vm.scopes[here].parent
+        hops += 1
+    }
+    std.u64.MAX
+}
+
+// An eval has put a name between code that still runs and its known places.
+fn Core.forget_places(mut c: Core) {
+    for i in 0..c.ops.len() { if c.ops[i].code is .Outer | .SetOuter | .Lend | .Peek { c.ops[i].c = CORE_NONE } }
+}
+
+// What Machine.math_call gives for the most frequent functions of Math when
+// every argument is a number already.
+priv fn quick_math(name: str, x: f64, y: f64) -> Option<f64> {
+    if !name.starts_with("Math.") { return .None }
+    .Some(match name {
+        "Math.max" => if x.is_nan() || y.is_nan() { std.f64.NAN } else { std.f64.maximum(x, y) },
+        "Math.min" => if x.is_nan() || y.is_nan() { std.f64.NAN } else { std.f64.minimum(x, y) },
+        "Math.floor" => x.floor(),
+        "Math.ceil" => x.ceil(),
+        "Math.abs" => x.abs(),
+        "Math.sqrt" => x.sqrt(),
+        "Math.trunc" => x.trunc(),
+        _ => return .None,
+    })
+}
+
+@inline(never)
+priv fn Machine.core_outer(mut vm: Machine, p: Program, at: u64, a: u64, scope: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let op = vm.core.ops[at]
+    let id = op.node.to_u64()
+    let n = p.nodes[id]
+    let i = vm.core_look(scope, at, n.text)
+    if i != std.u64.MAX { vm.core.regs[a] = vm.read_lexical(i, n.text, n.line)?; return }
+    // The interpreter may have found the name from another scope.
+    vm.addresses[id] = Address {}
+    vm.core.regs[a] = vm.lexical_name(p, scope, id, n.text, n.line, if op.flag && op.code == CoreCode.Outer { .Callee } else { .Ordinary })?
+}
+
+@inline(never)
+priv fn Machine.core_set_outer(mut vm: Machine, p: Program, at: u64, a: u64, scope: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let n = p.nodes[vm.core.ops[at].node.to_u64()]
+    let value = vm.core.regs[a].clone()
+    let i = vm.core_look(scope, at, n.text)
+    if i != std.u64.MAX { vm.assign_near(p, scope, i, n.text, value, n.line)? }
+    else { vm.assign_ref(p, Reference { name: n.text.clone() }, value, scope, n.line)? }
+}
+
+// Add to a string in place if the result replaces it.
+@inline(never)
+priv fn Machine.core_add(mut vm: Machine, p: Program, a: u64, b: u64, c: u64, node: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let line = p.nodes[node].line
+    if a == b && b != c && vm.core.regs[a].textual() && (vm.core.regs[c].kind is .String | .Number) {
+        vm.charge(16, line)?
+        let digits = vm.core.regs[c].kind == Kind.Number
+        let part = if digits { number_text(vm.core.regs[c].number) } else { std.mem.take(mut vm.core.regs[c].text) }
+        let (text, mark) = vm.core_lift(a)
+        defer {
+            vm.core_lower(a, move text, mark)
+            if !digits { vm.core.regs[c].text = move part }
+        }
+        if mark != CORE_ASCII || !part.is_ascii() { mark = 0 }
+        vm.append_fragment(mut text, part, line)?
+        return
+    }
+    if vm.core.regs[b].lent() { vm.core_keep() }
+    vm.core.regs[a] = vm.add_values(p, vm.core.regs[b].clone(), vm.core.regs[c].clone(), line)?
+}
+
+@inline(never)
+priv fn Machine.core_add_small(mut vm: Machine, p: Program, a: u64, b: u64, x: f64, node: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.core.regs[a] = vm.core_apply(p, node, vm.core.regs[b].clone(), number(x))?
+}
+
+@inline(never)
+priv fn Machine.core_binary(mut vm: Machine, p: Program, a: u64, b: u64, c: u64, node: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.core.regs[a] = vm.core_apply(p, node, vm.core.regs[b].clone(), vm.core.regs[c].clone())?
+}
+
+// A binary expression or the operator of a compound assignment.
+priv fn Machine.core_apply(mut vm: Machine, p: Program, node: u64, left: Value, right: Value) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let n = p.nodes[node]
+    if n.form != Form.Binary { return vm.compound_value(p, n.text, left, right, n.line)? }
+    if n.binop == BinOp.None { return vm.named_binary(p, n, left, right, n.line)? }
+    vm.binary_values(p, n, left, right, n.line)?
+}
+
+@inline(never)
+priv fn Machine.core_step(mut vm: Machine, p: Program, a: u64, down: bool, node: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let line = p.nodes[node].line
+    let old = vm.update_operand(p, vm.core.regs[a].clone(), line)?
+    vm.core.regs[a] = if old.kind == Kind.BigInt { vm.bigint_unary(if down { "--" } else { "++" }, old, line)? }
+        else { number(if down { old.number - 1.0 } else { old.number + 1.0 }) }
+}
+
+@inline(never)
+priv fn Machine.core_compare(mut vm: Machine, p: Program, a: u64, b: u64, node: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let n = p.nodes[node]
+    // A case of a switch.
+    if n.form != Form.Binary { return vm.core.regs[a].same(vm.core.regs[b], false) }
+    if (n.binop is .StrictEq | .StrictNe) && !(vm.core.regs[a].kind == Kind.BigInt && vm.core.regs[b].kind == Kind.BigInt) {
+        let same = if vm.core.regs[a].kind == Kind.String && vm.core.regs[b].kind == Kind.String { vm.core.regs[a].text == vm.core.regs[b].text }
+            else { vm.core.regs[a].same(vm.core.regs[b], false) }
+        return same == (n.binop == BinOp.StrictEq)
+    }
+    vm.binary_values(p, n, vm.core.regs[a].clone(), vm.core.regs[b].clone(), n.line)?.truth()
+}
+
+@inline(never)
+priv fn Machine.core_compare_small(mut vm: Machine, p: Program, a: u64, bits: u32, node: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let n = p.nodes[node]
+    // A case of a switch compares strictly as well.
+    if n.form != Form.Binary || n.binop == BinOp.StrictEq { return false }
+    if n.binop == BinOp.StrictNe { return true }
+    vm.binary_values(p, n, vm.core.regs[a].clone(), number(immediate(bits)), n.line)?.truth()
+}
+
+// Whether any value but a string equals a literal.
+@inline(never)
+priv fn Machine.core_compare_text(mut vm: Machine, p: Program, a: u64, literal: u64, node: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let n = p.nodes[node]
+    if n.form != Form.Binary || (n.binop is .StrictEq | .StrictNe) { return false }
+    vm.binary_values(p, n, vm.core.regs[a].clone(), string(p.nodes[literal].text), n.line)?.truth() == (n.binop == BinOp.Eq)
+}
+
+// Compare the result of typeof.
+priv fn Value.is_type(v: Value, name: str) -> bool {
+    if v.textual() { return name == "string" }
+    if v.kind is .Number | .Boolean | .Undefined { return name == v.kind.name() }
+    v.type_name() == name
+}
+
+// Properties.
+
+// A stored property of an ordinary object.
+@inline(always)
+priv fn Machine.core_field(mut vm: Machine, a: u64, b: u64, node: u64, name: str, lend: u32 = 0) -> bool {
+    if vm.core.regs[b].kind != Kind.Object || vm.core.regs[b].index == vm.object_proto.index { return false }
+    let .Some(at) = vm.plain_slot_hint(vm.core.regs[b], vm.addresses[node], name) else { return false }
+    if at.record == MISSING { return false }
+    vm.addresses[node] = at.address()
+    let prop = vm.heap[at.record].properties[at.slot]
+    if prop.accessor || prop.value.kind == Kind.Builtin || prop.value.is_getter() { return false }
+    if prop.value.kind == Kind.Number { vm.core.set_number(a, prop.value.number) }
+    else if lend != 0 && prop.value.lendable() && (lend != LEND_WRITE || vm.core_appends(vm.core.regs[b].index, at)) {
+        vm.core.regs[a] = lent_text(at.record, at.slot, .Property)
+        if lend != LEND_PEEK { vm.core.held.push(a) }
+    } else { vm.core.regs[a] = prop.value.clone() }
+    true
+}
+
+// Whether an own property can change in place. Anything unusual is left to
+// assign_member.
+priv fn Machine.core_appends(vm: Machine, base: u64, at: PlainSlot) -> bool {
+    if at.record != base || base < vm.prior_heap { return false }
+    let record = vm.heap[base]
+    record.extensible && !record.frozen && record.keys.is_empty() && record.private_store == std.u64.MAX && record.properties[at.slot].writable
+}
+
+@inline(never)
+priv fn Machine.core_member(mut vm: Machine, p: Program, a: u64, b: u64, node: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let n = p.nodes[node]
+    if n.text == "length" {
+        if vm.core.regs[b].textual() {
+            let (text, mark) = vm.core_lift(b)
+            let size = {
+                defer { vm.core_lower(b, move text, mark) }
+                if vm.core_ascii(text, mut mark) { text.len() } else { vm.core_units(text, mut mark, n.line)? }
+            }
+            vm.core.set_number(a, size.to_f64())
+            return
+        }
+        if vm.plain_list(vm.core.regs[b]) { vm.core.set_number(a, vm.heap[vm.core.regs[b].index].items.len().to_f64()); return }
+    }
+    vm.core.regs[a] = vm.member_value(p, n, node, vm.core.regs[b].clone(), n.line)?
+}
+
+// Lent texts. Strings own their bytes, so reading a variable copies them. The
+// register instead says where the text is, until user code could replace it.
+
+@derive(Copy, std.Eq)
+priv enum LentFrom { Local, Register, Property }
+
+// The collector does not read these fields of a pending value.
+@inline(always)
+priv fn lent_text(at: u64, slot: u64, from: LentFrom) -> Value {
+    Value { kind: Kind.Pending, realm: at.to_u32(), text_mark: slot.to_u32() + 1, null_prototype: from == LentFrom.Property, message_omitted: from == LentFrom.Register }
+}
+
+@inline(always)
+priv fn Value.lendable(v: Value) -> bool { v.kind == Kind.String && v.text.len() >= LEND_BYTES }
+@inline(always)
+priv fn Value.lent(v: Value) -> bool { v.kind == Kind.Pending && v.text_mark != 0 }
+@inline(always)
+priv fn Value.ascii(v: Value) -> bool { v.kind == Kind.String && v.text_mark == CORE_ASCII }
+@inline(always)
+priv fn Value.textual(v: Value) -> bool { v.kind == Kind.String || v.lent() }
+
+@inline(always)
+priv fn Value.lent_from(v: Value, at: u64) -> (u64, u64, LentFrom) {
+    if v.kind == Kind.String { return (at, 0, LentFrom.Register) }
+    (v.realm.to_u64(), v.text_mark.to_u64() - 1, if v.null_prototype { LentFrom.Property } else if v.message_omitted { LentFrom.Register } else { LentFrom.Local })
+}
+
+// Take the text of a register out of its place, and put it back.
+priv fn Machine.core_lift(mut vm: Machine, at: u64) -> (str, u32) {
+    let (i, slot, from) = vm.core.regs[at].lent_from(at)
+    let mark = match from {
+        .Local => vm.locals[i].slot.value.text_mark,
+        .Register => vm.core.regs[i].text_mark,
+        .Property => vm.heap[i].properties[slot].value.text_mark,
+    }
+    let text = match from {
+        .Local => std.mem.take(mut vm.locals[i].slot.value.text),
+        .Register => std.mem.take(mut vm.core.regs[i].text),
+        .Property => std.mem.take(mut vm.heap[i].properties[slot].value.text),
+    }
+    (text, mark)
+}
+
+priv fn Machine.core_lower(mut vm: Machine, at: u64, move text: str, mark: u32) {
+    let (i, slot, from) = vm.core.regs[at].lent_from(at)
+    match from {
+        .Local => { vm.locals[i].slot.value.text = move text; vm.locals[i].slot.value.text_mark = mark },
+        .Register => { vm.core.regs[i].text = move text; vm.core.regs[i].text_mark = mark },
+        .Property => { vm.heap[i].properties[slot].value.text = move text; vm.heap[i].properties[slot].value.text_mark = mark },
+    }
+}
+
+// The operation that wanted a lent text is done with it.
+@inline(always)
+priv fn Core.release(mut c: Core, at: u64) {
+    let last = c.held.len()
+    if last != 0 && c.held[last - 1] == at { c.held.truncate(last - 1) }
+}
+
+priv fn Machine.core_settle(mut vm: Machine, at: u64) {
+    if !vm.core.regs[at].lent() { return }
+    let (text, mark) = vm.core_lift(at)
+    let copy = Value { kind: Kind.String, text: text.clone(), text_mark: mark }
+    vm.core_lower(at, move text, mark)
+    vm.core.regs[at] = copy
+}
+
+// Copy all lent texts, before code runs that could replace them.
+@inline(never)
+fn Machine.core_keep(mut vm: Machine) {
+    while !vm.core.held.is_empty() {
+        let last = vm.core.held.len() - 1
+        let at = vm.core.held[last]
+        vm.core.held.truncate(last)
+        vm.core_settle(at)
+    }
+}
+
+// Whether the UTF-16 indices of a text are byte offsets. Its mark remembers
+// that, so a scan looks at the whole text only once.
+@inline(always)
+priv fn Machine.core_ascii(vm: Machine, text: str, mut mark: u32) -> bool {
+    if mark == CORE_ASCII { return true }
+    if mark != 0 && mark == vm.utf16_cache.mark && text.len() == vm.utf16_cache.text.len() { return vm.utf16_cache.ascii }
+    if !text.is_ascii() { return false }
+    mark = CORE_ASCII
+    true
+}
+
+// The length of any other text. The cache describes a long one afterwards.
+priv fn Machine.core_units(mut vm: Machine, text: str, mut mark: u32, line: u64) -> u64 fails { Issue } {
+    if text.len() < 256 { return vm.js_length_cached(text, line)? }
+    if mark == 0 || mark != vm.utf16_cache.mark || text.len() != vm.utf16_cache.text.len() {
+        if !vm.utf16_cache_ensure(text) { return vm.js_length_cached(text, line)? }
+        mark = vm.utf16_cache.mark
+    }
+    if vm.utf16_cache.len_known { return vm.utf16_cache.utf16_len }
+    vm.utf16_cache.lent = true
+    defer { vm.utf16_cache.lent = false }
+    vm.js_length_cached(text, line)?
+}
+
+@inline(never)
+priv fn Machine.core_index(mut vm: Machine, p: Program, a: u64, b: u64, c: u64, node: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let line = p.nodes[node].line
+    if vm.core.regs[b].textual() {
+        let x = vm.core.regs[c].number
+        if vm.core.regs[c].kind == Kind.Number && x >= 0.0 && x == x.trunc() && x < 4294967295.0 {
+            let i = x.to_u64()
+            if vm.core.regs[b].ascii() && i < vm.core.regs[b].text.len() {
+                let found = vm.core.regs[b].text[i..i + 1].clone()
+                vm.core.regs[a] = Value { kind: Kind.String, text: move found }
+                return
+            }
+            let (text, mark) = vm.core_lift(b)
+            let unit: Option<str> = {
+                defer { vm.core_lower(b, move text, mark) }
+                if vm.core_ascii(text, mut mark) { if i < text.len() { .Some(text[i..i + 1].clone()) } else { .None } }
+                else { vm.core_unit_at(text, mut mark, i, line)? }
+            }
+            if unit is .Some(found) {
+                vm.core.release(b)
+                vm.core.regs[a] = Value { kind: Kind.String, text: found }
+                return
+            }
+        }
+        vm.core_keep()
+    }
+    vm.core.regs[a] = vm.index_value(p, node, vm.core.regs[b].clone(), vm.core.regs[c].clone(), line)?
+}
+
+// One unit of a text with other characters. None is left to the general path.
+priv fn Machine.core_unit_at(mut vm: Machine, text: str, mut mark: u32, i: u64, line: u64) -> Option<str> fails { Issue } {
+    if text.len() < 256 {
+        let .Some(c) = js_unit_at(text, i, false) else { return .None }
+        return .Some(unit_string(c).text)
+    }
+    let size = vm.core_units(text, mut mark, line)?
+    if i >= size || mark == 0 || mark != vm.utf16_cache.mark || vm.utf16_cache.has_unit_prefix { return .None }
+    vm.utf16_cache.lent = true
+    defer { vm.utf16_cache.lent = false }
+    vm.utf16_unit_at_cached(text, i, line)?
+}
+
+// String methods that read a part of their receiver, numbered behind the
+// other calls without a function value.
+priv const CORE_TEXT: u64 = 16
+
+priv fn text_method(name: str, count: u64) -> u32 {
+    let code = match name {
+        "charCodeAt" => 16u32, "codePointAt" => 17u32, "charAt" => 18u32, "at" => 19u32,
+        "slice" => 20u32, "substring" => 21u32, "startsWith" => 22u32, "indexOf" => 23u32,
+        _ => return 0,
+    }
+    if count <= 2 && (code < 22 || count != 0) { code } else { 0 }
+}
+
+// Call such a method. Returns false before any effect if it needs the
+// general path, for example to convert an argument.
+@inline(never)
+priv fn Machine.core_text_call(mut vm: Machine, p: Program, a: u64, row: u64, count: u64, node: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let n = p.nodes[node]
+    let code = vm.core.regs[row].index
+    let needle = code >= 22
+    for i in 0..count {
+        let kind = vm.core.regs[row + 2 + i].kind
+        if needle && i == 0 { if kind != Kind.String { return false } }
+        else if !(kind is .Number | .Undefined) { return false }
+    }
+    vm.call_at(n)
+    let (text, mark) = vm.core_lift(row + 1)
+    let found: Option<Value> = {
+        defer { vm.core_lower(row + 1, move text, mark) }
+        if vm.core_ascii(text, mut mark) { .Some(vm.core_text_part(text, code, row + 2, count, n.line)?) }
+        else { vm.core_text_other(p, text, mut mark, p.nodes[n.children[0]].text, row + 2, count, n.line)? }
+    }
+    let .Some(value) = found else { return false }
+    vm.core.release(row + 1)
+    if value.kind == Kind.Number { vm.core.set_number(a, value.number) } else { vm.core.regs[a] = move value }
+    true
+}
+
+priv fn Core.option(c: Core, at: u64, given: bool) -> Option<f64> {
+    if given && c.regs[at].kind == Kind.Number { .Some(c.regs[at].number) } else { .None }
+}
+
+// The methods on a text whose indices are byte offsets. They cost the same as
+// in string_method.
+priv fn Machine.core_text_part(mut vm: Machine, text: str, code: u64, at: u64, count: u64, line: u64) -> Value fails { Issue } {
+    let n = text.len()
+    if code < 20 {
+        let x = vm.core.option(at, count > 0) ?? 0.0
+        x = if x.is_nan() { 0.0 } else { x.trunc() }
+        if code == 19 && x < 0.0 { x += n.to_f64() }
+        if !(x >= 0.0 && x < n.to_f64()) { return if code == 16 { number(std.f64.NAN) } else if code == 18 { string("") } else { Value {} } }
+        vm.tick(line)?
+        let i = x.to_u64()
+        if code < 18 { return number(text.byte(i).to_f64()) }
+        vm.charge(2, line)?
+        return Value { kind: Kind.String, text: text[i..i + 1].clone() }
+    }
+    if code < 22 {
+        let first = vm.core.option(at, count > 0)
+        let second = vm.core.option(at + 1, count > 1)
+        let from = if code == 20 { slice_bound(first, 0, n) } else { clamped_bound(first, 0, n) }
+        let to = if code == 20 { slice_bound(second, n, n) } else { clamped_bound(second, n, n) }
+        if code == 21 && from > to { let low = to; to = from; from = low }
+        if from >= to { vm.charge(1, line)?; return string("") }
+        vm.charge(to - from + 1, line)?
+        return Value { kind: Kind.String, text: text[from..to].clone(), text_mark: CORE_ASCII }
+    }
+    let pos = clamped_bound(vm.core.option(at + 1, count > 1), 0, n)
+    let size = vm.core.regs[at].text.len()
+    if code == 22 {
+        if size == 0 { return boolean(true) }
+        vm.spend_steps(n / 64 + 1, line)?
+        return boolean(size <= n - pos && text[pos..pos + size] == vm.core.regs[at].text)
+    }
+    if size == 0 { return number(pos.to_f64()) }
+    if pos >= n || !vm.core.regs[at].text.is_ascii() { return number(-1.0) }
+    vm.spend_steps((n - pos) / 64 + 1, line)?
+    let found = try { text[pos..n].find(vm.core.regs[at].text)? } catch { std.NotFound { .. } => return number(-1.0) }
+    number((pos + found).to_f64())
+}
+
+// The same on any other text, through the UTF-16 cache if it is long.
+priv fn Machine.core_text_other(mut vm: Machine, p: Program, text: str, mut mark: u32, name: str, at: u64, count: u64, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if text.len() >= 256 {
+        let _ = vm.core_units(text, mut mark, line)?
+        if mark == 0 || mark != vm.utf16_cache.mark || vm.utf16_cache.has_unit_prefix { return .None }
+    } else if text.contains(UNIT_PREFIX) { return .None }
+    let args: Vec<Value> = []
+    for i in 0..count { args.push(vm.core.regs[at + i].clone()) }
+    vm.utf16_cache.lent = text.len() >= 256
+    defer { vm.utf16_cache.lent = false }
+    if name == "startsWith" { return .Some(vm.string_search(p, text, name, args, line)?) }
+    .Some(vm.string_method(text, name, args, line)?)
+}
+
+@inline(never)
+priv fn Machine.core_set_field(mut vm: Machine, p: Program, a: u64, b: u64, pc: u64, scope: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let op = vm.core.ops[pc]
+    let node = op.node.to_u64()
+    // The text was appended where it is.
+    if vm.core.regs[b].lent() { vm.core.release(b); return }
+    let base = vm.core.regs[a].index
+    if op.flag && vm.core.regs[a].kind == Kind.Object && vm.core.regs[a].realm == vm.realm && base >= vm.prior_heap && base != vm.object_proto.index &&
+        (vm.core.regs[a].text.is_empty() || vm.core.regs[a].text == "instance") {
+        let hint = vm.addresses[node].offset.to_u64()
+        let record = vm.heap[base]
+        if hint < record.properties.len() && record.properties[hint].name == p.nodes[node].text && record.extensible && vm.plain_parent(base) &&
+            record.private_store == std.u64.MAX && record.properties[hint].writable && !record.properties[hint].accessor {
+            vm.heap[base].properties[hint].value = vm.core.regs[b].clone()
+            return
+        }
+    }
+    let _ = vm.assign_member(p, node, vm.core.regs[a].clone(), vm.core.regs[b].clone(), scope, p.nodes[op.c.to_u64()].line)?
+}
+
+@inline(never)
+priv fn Machine.core_set_index(mut vm: Machine, p: Program, a: u64, b: u64, c: u64, update: bool, scope: u64, node: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let n = p.nodes[node]
+    let base = vm.core.regs[a].clone()
+    let key = vm.core.regs[c].clone()
+    let value = vm.core.regs[b].clone()
+    if vm.write_element_slot(base, key, value) { return }
+    let name = vm.assignment_key(p, base, key, p.nodes[n.children[0]].line)?
+    let target = Reference { name, receiver: .Some(base) }
+    if update { vm.assign_ref(p, target, value, scope, n.line)? } else { let _ = vm.put_assignment(p, target, value, scope, n.line)? }
+}
+
+// Calls.
+
+// Methods that the interpreter calls without a function value.
+priv const CORE_NUMBER: u64 = 1
+priv const CORE_BIND: u64 = 2
+priv const CORE_DIRECT: u64 = 3
+priv const CORE_SHOW: u64 = 4
+
+@inline(never)
+priv fn Machine.core_method(mut vm: Machine, p: Program, a: u64, quick: u64, count: u64, node: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let id = p.nodes[node].children[0]
+    let prop = p.nodes[id]
+    let line = p.nodes[node].line
+    if vm.core.regs[a + 1].kind == Kind.Object && vm.core_field(a, a + 1, id, prop.text) && !vm.direct_method(vm.core.regs[a + 1], prop.text) { return }
+    if quick != 0 && vm.core.regs[a + 1].textual() {
+        if vm.changed_prototype(string(""), prop.text).is_none() { vm.core.regs[a] = Value { kind: Kind.Pending, index: quick }; return }
+        vm.core_keep()
+    }
+    if vm.native_method(vm.core.regs[a + 1], prop.text) && (prop.text != "toString" || count != 1) {
+        vm.core.regs[a] = Value { kind: Kind.Pending, text: prop.text.clone() }
+        return
+    }
+    let base = vm.core.regs[a + 1].clone()
+    let special = match base.kind {
+        .BigInt => if prop.text == "toString" && count == 1 && vm.changed_prototype(base, prop.text).is_none() { CORE_SHOW } else { 0u64 },
+        .Number => if (prop.text is "toFixed" | "toString") && vm.changed_prototype(base, prop.text).is_none() { CORE_NUMBER } else { 0u64 },
+        .String | .Boolean => if prop.text == "toString" && count == 1 && vm.changed_prototype(base, prop.text).is_none() { CORE_SHOW } else { 0u64 },
+        .Function => if prop.text == "bind" && (vm.binds_plainly(p, base) || vm.binds_wrapped(base)) { CORE_BIND } else { 0u64 },
+        .Object | .Pattern => if count == 2 && vm.direct_method(base, prop.text) && p.nodes[p.nodes[node].children[1]].op != "spread" { CORE_DIRECT } else { 0u64 },
+        _ => 0u64,
+    }
+    if special != 0 { vm.core.regs[a] = Value { kind: Kind.Pending, text: prop.text.clone(), index: special }; return }
+    if base.kind is .Object | .Builtin {
+        if vm.plain_property_cached(base, id, prop.text) is .Some(method) { vm.core.regs[a] = method; return }
+        if vm.plain_static(base, prop.text) is .Some(method) { vm.core.regs[a] = method; return }
+    }
+    vm.core.regs[a] = vm.method_of(p, base, prop, false, Value {}, line)?
+}
+
+// The unit to continue in, if the callee needs nothing but registers.
+@inline(always)
+priv fn Machine.core_direct(mut vm: Machine, p: Program, row: u64) -> u64 {
+    if vm.dynamic.extended { return std.u64.MAX }
+    let target = vm.core.regs[row]
+    if target.kind != Kind.Function || target.realm != vm.realm || !(target.text.is_empty() || target.text.starts_with("name:")) { return std.u64.MAX }
+    let owner = vm.scopes[target.scope]
+    if owner.prog != vm.dyn_active || owner.with_scope != std.u64.MAX { return std.u64.MAX }
+    let id = target.index
+    let unit = vm.core_unit(p, id)
+    if unit == std.u64.MAX || (vm.addresses[id].hops != KERNEL_NEVER && vm.core.units[unit].loops) { return std.u64.MAX }
+    unit
+}
+
+@inline(never)
+priv fn Machine.core_push(mut vm: Machine, p: Program, u: u64, out: u64, row: u64, count: u64, node: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let n = p.nodes[node]
+    if !vm.core.held.is_empty() { vm.core_keep() }
+    if vm.core.frames.len() >= CORE_DEPTH { fail Issue { line: n.line, message: "BloodJS recursion limit exceeded" } }
+    vm.call_at(n)
+    let dated = vm.date_times.len() != 0
+    for i in row + 2..row + 2 + count {
+        if vm.core.regs[i].text.len() >= 4096 { vm.spend_steps(vm.core.regs[i].text.len() / 512, n.line)? }
+        if dated { vm.core.regs[i] = vm.fresh_date(vm.core.regs[i].clone()) }
+    }
+    let target = vm.core.regs[row]
+    let unit = vm.core.units[u]
+    if !unit.scoped && !unit.rest && (!unit.own_this || vm.scopes[target.scope].strict) {
+        let closure = target.scope
+        vm.frames.push(CallFrame { node: unit.node, scope: closure, line: n.line, column: if n.label > 0 { n.label } else { 1 }, identity: target.number.to_u64(), regs: row, unit: u })
+        vm.core.frames.push(CoreFrame { pc: unit.start, base: row, scope: closure, unit: u, out, scopes: vm.core.scopes.len(), tries: vm.core.tries.len(), root: std.u64.MAX })
+        vm.core.reserve(row + unit.regs)
+        for i in count..unit.params { vm.core.regs[row + 2 + i] = Value {} }
+        vm.core_spend(p, unit.cost, unit.node)?
+        return
+    }
+    let start = CoreStart {
+        unit: u, base: row, out, given: if unit.rest { count } else { std.num.min(count, unit.params) }, closure: target.scope, line: n.line,
+        name: target.call_name(p.nodes[target.index]), identity: target.number.to_u64(),
+    }
+    vm.core_enter(p, start)?
+}
+
+// Math on plain numbers. Not for new, which has to reject these functions.
+@inline(never)
+priv fn Core.math_call(mut c: Core, a: u64, row: u64, count: u64) -> bool {
+    if !(count == 1 || (count == 2 && c.regs[row + 3].kind == Kind.Number)) || c.regs[row].kind != Kind.Builtin || c.regs[row + 2].kind != Kind.Number { return false }
+    let x = c.regs[row + 2].number
+    let .Some(result) = quick_math(c.regs[row].text, x, if count == 2 { c.regs[row + 3].number } else { x }) else { return false }
+    c.set_number(a, result)
+    true
+}
+
+// Every other call, with its arguments behind the receiver.
+@inline(never)
+priv fn Machine.core_invoke(mut vm: Machine, p: Program, a: u64, row: u64, count: u64, node: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.core.regs[row].kind == Kind.Pending && vm.core.regs[row].index >= CORE_TEXT {
+        if vm.core_text_call(p, a, row, count, node)? { return }
+        vm.core.regs[row] = Value { kind: Kind.Pending, text: p.nodes[p.nodes[node].children[0]].text.clone() }
+    }
+    if !vm.core.held.is_empty() { vm.core_keep() }
+    let args = vm.argument_pool.pop() ?? Vec.with_capacity<Value>(count)
+    defer { args.clear(); vm.argument_pool.push(move args) }
+    for i in row + 2..row + 2 + count {
+        if vm.core.regs[i].text.len() >= 4096 { vm.spend_steps(vm.core.regs[i].text.len() / 512, p.nodes[node].line)? }
+        args.push(vm.core.take(i))
+    }
+    if count != 0 { vm.fresh_values(mut args) }
+    vm.core.regs[a] = vm.core_finish(p, row, args, node)?
+}
+
+priv fn Machine.core_finish(mut vm: Machine, p: Program, row: u64, args: Vec<Value>, node: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let n = p.nodes[node]
+    let line = n.line
+    let target = vm.core.regs[row].clone()
+    // Objects stay in the register, where the collector finds them.
+    let receiver = if vm.core.regs[row + 1].kind == Kind.String { vm.core.take(row + 1) } else { vm.core.regs[row + 1].clone() }
+    vm.call_at(n)
+    if target.kind == Kind.Builtin {
+        if n.form == Form.Call && vm.builtin_node_call(p, n, node, target, line)? is .Some(value) { return value }
+        if n.form == Form.Method && (target.text is "jest.requireActual" | "jest.requireMock") { return vm.jest_require_call(p, node, target.text, line)? }
+    }
+    if target.kind == Kind.Pending {
+        match target.index {
+            CORE_NUMBER => return vm.number_method(p, receiver.number, target.text, args, line)?,
+            CORE_BIND => return vm.bound_function(receiver, args, line)?,
+            CORE_DIRECT => return vm.direct_apply(p, receiver, args[0], line)?,
+            CORE_SHOW => return string(receiver.display()),
+            _ => return vm.method(p, receiver, target.text, args, line)?,
+        }
+    }
+    if target.never_callable() { fail vm.not_callable(p, node, target, line) }
+    if n.form == Form.Construct { return vm.construct_value(p, target, args, line)? }
+    if n.form == Form.Call && target.kind == Kind.Builtin && target.text == "Array" { return vm.new_array(args, false, line)? }
+    vm.call(p, target, args, line, false, receiver)?
+}
+
+// Everything that is rare or slow enough for a second dispatch.
+
+@inline(never)
+priv fn Machine.core_scope(mut vm: Machine, p: Program, pc: u64, scope: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let op = vm.core.ops[pc]
+    match op.code {
+        .Enter | .Separate => {
+            let inner = vm.enter(scope, 0)?
+            vm.core.scopes.push(CoreScope { scope: inner, parent: scope })
+            if op.code == CoreCode.Separate { vm.scopes[inner].parameters = scope }
+            return inner
+        },
+        .Leave => {
+            let outer = scope
+            for _ in 0..op.b { outer = vm.core_pop_scope() }
+            return outer
+        },
+        _ => {
+            if vm.captured <= scope { return scope }
+            let init = p.nodes[op.node.to_u64()]
+            return vm.next_iteration(p, init, scope, init.line)?
+        },
+    }
+}
+
+@inline(never)
+priv fn Machine.core_ask(mut vm: Machine, p: Program, pc: u64, base: u64, scope: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let op = vm.core.ops[pc]
+    let a = base + op.a.to_u64()
+    let b = base + op.b.to_u64()
+    let node = op.node.to_u64()
+    match op.code {
+        .Exec => {
+            let .Some(value) = vm.execute(p, node, scope)? else { return true }
+            vm.core.regs[a] = value
+            return false
+        },
+        .Done => {
+            let done = vm.core.regs[a]
+            if done.kind != (if op.flag { Kind.Continue } else { Kind.Break }) { return true }
+            return !(if done.index == 0 { node == 1 } else { done.index == op.b.to_u64() })
+        },
+        .Iterate => return vm.core_iterate(p, op, a, b, scope)?,
+        .Next => {
+            let n = p.nodes[node]
+            let source = vm.core.regs[b].clone()
+            while true {
+                let cursor = vm.core.regs[b + 2].number.to_u64()
+                let found = vm.iterator_item(p, source, mut cursor, n.line)?
+                vm.core.regs[b + 2] = number(cursor.to_f64())
+                let .Some(item) = found else { return true }
+                if op.flag && !vm.for_in_live(p, vm.core.regs[b + 1].clone(), item, n.line)? { continue }
+                vm.core.regs[a] = item
+                return false
+            }
+            return true
+        },
+        _ => return false,
+    }
+}
+
+priv fn Machine.core_iterate(mut vm: Machine, p: Program, op: CoreOp, a: u64, b: u64, scope: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let n = p.nodes[op.node.to_u64()]
+    let line = n.line
+    let original = vm.core.regs[b].clone()
+    let source = original.clone()
+    if op.flag {
+        if original.nullish() { fail vm.node_error(line, "", "Cannot destructure ${original.kind.name()} as ${n.text}")? }
+        if original.kind.big_elements() { original = vm.collection_iterator(original, line)? }
+        source = vm.sync_iterator(p, original, line)? ?? original.clone()
+        if n.children.is_empty() && !(source.kind is .Array | .Map | .String | .Set | .Iterator | .Params | .Headers) && !source.typed_array() {
+            fail Issue { line, message: "Unsupported iterable ${source.kind.name()}" }
+        }
+    } else if n.op == "for_in" {
+        if original.kind is .Buffer | .DataView { original = vm.binary_fields(original, line)? }
+        if original.nullish() { return true }
+        source = vm.for_in_names(p, original, line)?
+    } else if vm.plain_list(original) && vm.builtin_record("Array.prototype").is_none() {
+        if vm.heap[original.index].items.is_empty() { return true }
+    } else { source = vm.sync_iterator(p, original, line)? ?? original.clone() }
+    vm.core.regs[a] = source
+    vm.core.regs[a + 1] = original
+    vm.core.regs[a + 2] = number(0.0)
+    vm.core.tries.push(CoreTry { frame: vm.core.frames.len() - 1, scopes: vm.core.scopes.len(), pc: 0, reg: a, scope, iterator: true, line })
+    false
+}
+
+// A name given to an anonymous function.
+priv fn core_inferred(p: Program, b: u32) -> str {
+    if b == 0 { return "" }
+    let n = p.nodes[b.to_u64() - 1]
+    if n.text == default_local() { return "default" }
+    if n.op == "pair" { string_key(n.text) } else { n.text.clone() }
+}
+
+@inline(never)
+priv fn Machine.core_rare(mut vm: Machine, p: Program, pc: u64, base: u64, scope: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let op = vm.core.ops[pc]
+    let a = base + op.a.to_u64()
+    let b = base + op.b.to_u64()
+    let c = base + op.c.to_u64()
+    let node = op.node.to_u64()
+    let n = p.nodes[node]
+    let line = n.line
+    match op.code {
+        .This => {
+            let slot = vm.find_slot(scope, "this")
+            vm.core.regs[a] = if slot == std.u64.MAX { Value {} } else { vm.read_lexical(slot, "this", line)? }
+        },
+        .Declare => {
+            let name = p.nodes[op.c.to_u64()].text
+            let value = if op.b == 0 { Value { kind: Kind.Pending } } else if op.b == 1 { Value {} } else { vm.core.regs[a].clone() }
+            vm.append_local(scope, name, Slot { value, writable: op.flag })?
+            if op.b == 3 { vm.scopes[scope].catches = true }
+        },
+        .Init => {
+            let value = vm.core.regs[a].clone()
+            let tree_candidate = value.kind == Kind.Array && !op.flag && vm.scopes[scope].parameters != std.u64.MAX
+            vm.define(scope, n.text, Slot { value, writable: op.flag, tree_candidate })?
+        },
+        .Hoist => { vm.core.regs[a] = if n.text == default_local() { vm.named_function(node, scope, "default", line)? } else { vm.function_value(node, scope) } },
+        .Typeof => { vm.core.regs[a] = string(vm.core.regs[b].type_name()) },
+        .Unary => {
+            if vm.core.regs[b].kind == Kind.Number && n.text == "-" { vm.core.set_number(a, -vm.core.regs[b].number) }
+            else { vm.core.regs[a] = vm.numeric_unary(p, n.text, vm.core.regs[b].clone(), line)? }
+        },
+        .Key => {
+            let key = string_key(n.text)
+            if vm.core_field(a, b, node, key) { return }
+            vm.core.regs[a] = vm.read_member(p, vm.core.regs[b].clone(), key, line)?
+        },
+        .Named => {
+            let value = vm.core.regs[b].clone()
+            let key = vm.core.regs[c].clone()
+            if value.nullish() || !(key.kind is .Number | .String | .Symbol) {
+                let name = vm.assignment_key(p, value, key, line)?
+                key = if symbol_key(name) { vm.symbol_values.lookup(name) ?? fail Issue { line, message: "Missing symbol identity" } } else { string(key_string(name)) }
+            }
+            vm.core.regs[a] = key
+        },
+        .Delete => {
+            let member = p.nodes[n.children[0]]
+            let key = if member.form == Form.Index { vm.core.regs[c].clone() } else { Value {} }
+            vm.core.regs[a] = vm.delete_member(p, member, vm.core.regs[b].clone(), key, line, scope)?
+        },
+        .MethodKey => {
+            let receiver = vm.core.regs[a + 1].clone()
+            vm.core.regs[a] = vm.method_of(p, receiver, p.nodes[n.children[0]], true, vm.core.regs[b].clone(), line)?
+        },
+        .New => vm.core_invoke(p, a, b, op.c.to_u64(), node)?,
+        .Spread => vm.core_spread(p, a, vm.core.regs[b].clone(), line, true)?,
+        .Item => vm.core_spread(p, a, vm.core.regs[b].clone(), line, false)?,
+        .Append => {
+            vm.charge(64, line)?
+            let list = vm.core.regs[a].index
+            vm.heap[list].items.push(vm.core.regs[b].clone())
+        },
+        .Apply => {
+            if !vm.core.held.is_empty() { vm.core_keep() }
+            let args = std.mem.take(mut vm.heap[vm.core.regs[b + 2].index].items)
+            vm.fresh_values(mut args)
+            vm.core.regs[a] = vm.core_finish(p, b, args, node)?
+        },
+        .Object => {
+            let fields = if n.children.len() <= 12 { vm.empty_properties.pop() ?? Vec.with_capacity<Property>(n.children.len()) }
+                else { Vec.with_capacity<Property>(n.children.len()) }
+            let data = Record { properties: fields, ordinary: true }
+            for i in 0..n.children.len() { data.append_field(string_key(p.nodes[n.children[i]].text), vm.core.take(b + i)) }
+            vm.core.regs[a] = if n.text == "null" { vm.dictionary(move data, line)? } else { vm.record(Kind.Object, move data, line)? }
+        },
+        .Array => {
+            let count = op.c.to_u64()
+            let data = Record { items: vm.item_buffer(count) }
+            for i in 0..count { data.items.push(vm.core.take(b + i)) }
+            vm.core.regs[a] = vm.record(Kind.Array, move data, line)?
+        },
+        .Object2 => {
+            let object = vm.record(Kind.Object, Record { ordinary: true, properties: Vec.with_capacity<Property>(n.children.len()) }, line)?
+            object.null_prototype = n.text == "null"
+            vm.core.regs[a] = object
+        },
+        .Put => {
+            vm.charge(96, line)?
+            let at = vm.core.regs[a].index
+            vm.heap[at].set_field(string_key(n.text), vm.core.regs[b].clone())
+        },
+        .Copy => {
+            let at = vm.core.regs[a].index
+            let data = std.mem.replace(mut vm.heap[at], Record {})
+            let before = data.properties.len()
+            vm.copy_fields(p, mut data, vm.core.regs[b].clone(), [], line)?
+            vm.charge((data.properties.len() - before) * 96, line)?
+            vm.heap[at] = move data
+        },
+        .Text => { vm.charge(16, line)?; vm.core.regs[a] = string("") },
+        .AddText => {
+            let text = std.mem.take(mut vm.core.regs[a].text)
+            vm.append_fragment(mut text, n.text, line)?
+            vm.core.regs[a].text = move text
+        },
+        .AddPart => {
+            let text = std.mem.take(mut vm.core.regs[a].text)
+            vm.append_part(p, mut text, vm.core.regs[b].clone(), line)?
+            vm.core.regs[a].text = move text
+        },
+        .Closure => { vm.core.regs[a] = vm.function_expression(p, n, node, scope, line, core_inferred(p, op.b))? },
+        .Eval => {
+            let value = vm.eval_node(p, node, scope, .Ordinary, core_inferred(p, op.b))?
+            vm.core.regs[a] = if value.kind == Kind.Short { Value {} } else { value }
+        },
+        .Free => {
+            if op.flag { vm.addresses[n.children[0]] = Address {} }
+            vm.core.regs[a] = vm.eval_node(p, node, scope)?
+        },
+        .Close => {
+            vm.core.tries.truncate(vm.core.tries.len() - 1)
+            let source = vm.core.regs[a].clone()
+            if source.closable_iterator() { vm.close_iterator(p, source, line)? }
+        },
+        .Slot => {
+            let cursor = vm.core.regs[b + 2].number.to_u64()
+            let found = vm.iterator_item(p, vm.core.regs[b].clone(), mut cursor, line, !op.flag)?
+            vm.core.regs[b + 2] = number(cursor.to_f64())
+            vm.core.regs[a] = found ?? Value {}
+        },
+        .Tail => {
+            let cursor = vm.core.regs[b + 2].number.to_u64()
+            vm.core.regs[a] = vm.iterator_tail(p, vm.core.regs[b].clone(), mut cursor, line)?
+        },
+        .Rest => {
+            let source = vm.core.regs[b].clone()
+            if op.flag {
+                if source.nullish() { fail vm.node_error(line, "", "Cannot destructure ${source.kind.name()} as ${n.text}")? }
+                return
+            }
+            let excluded: Vec<str> = []
+            for child in n.children { if p.nodes[child].op != "rest" { excluded.push(string_key(p.nodes[child].text)) } }
+            let data = Record { ordinary: true }
+            vm.copy_fields(p, mut data, source, excluded, line)?
+            vm.core.regs[a] = vm.record(Kind.Object, move data, line)?
+        },
+        .Throw => {
+            let error = vm.core.regs[b].clone()
+            fail Issue { line, message: vm.render(error), thrown: true, value: .Some(error) }
+        },
+        .Dead => fail vm.uninitialized(n.text, line),
+        .Fixed => fail vm.node_error(line, "", "Cannot assign to '${n.text}'")?,
+        .Properties => {
+            let frame = vm.core.frames[vm.core.frames.len() - 1]
+            if frame.construct && !frame.derived && frame.foreign {
+                let ctor = Value { kind: Kind.Function, realm: vm.realm, index: vm.core.units[frame.unit].node, scope: vm.scopes[frame.root].parent }
+                vm.parameter_properties(p, ctor, vm.core.regs[base + 1].clone(), frame.root)?
+            }
+        },
+        _ => fail Issue { line, message: "Unknown core operation" },
+    }
+}
+
+// Append an iterable to the array in a register.
+priv fn Machine.core_spread(mut vm: Machine, p: Program, a: u64, input: Value, line: u64, call: bool) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let list = vm.core.regs[a].index
+    if vm.plain_list(input) {
+        let count = vm.heap[input.index].items.len()
+        vm.spend_steps(count + 1, line)?
+        vm.charge(64 * count, line)?
+        vm.heap[list].items.reserve(count)
+        for i in 0..count { vm.heap[list].items.push(vm.heap[input.index].items[i].element()) }
+        return
+    }
+    let source = vm.sync_iterator(p, input, line)? ?? input.clone()
+    if source.kind.big_elements() { source = vm.collection_iterator(source, line)? }
+    if source.encoded_units() { source = vm.unit_items(source.text, line)? }
+    let cursor = 0u64
+    while true {
+        let .Some(item) = vm.iterator_item(p, source, mut cursor, line)? else { break }
+        vm.charge(64 + (if call { item.text.len() } else { 0u64 }), line)?
+        vm.heap[list].items.push(item)
+    }
+}

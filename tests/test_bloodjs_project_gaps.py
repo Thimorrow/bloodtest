@@ -229,6 +229,17 @@ class Vitest(ProjectCase):
         """), [("a.test.ts", "", "ok")])
         self.check(self.happy("{ settings: { hook() {} } }", 'test("ok", () => {});'), [], 1, ["test.environmentOptions.happyDOM.settings.hook"])
 
+    def test_happy_dom_does_not_choose_files_for_the_project(self):
+        # Vite prefers .js, the environment loads before its settings apply.
+        files = self.happy("{}", """import { value } from "./node_modules/happy-dom/check.js";
+            test("ok", () => { expect(value).toBe("js"); });""")
+        folder = "node_modules/happy-dom/"
+        files[folder + "index.js"] = 'import "./value";\n' + files[folder + "index.js"]
+        files[folder + "check.js"] = 'export { value } from "./value";'
+        for ending in ("js", "ts"):
+            files[folder + "value." + ending] = f'export const value = "{ending}";'
+        self.check(files, [("a.test.ts", "", "ok")])
+
     def vue(self, options, files):
         return vitest(f'import vue from "@vitejs/plugin-vue"; export default {{ plugins: [vue({options})], test: {{ globals: true }} }};', {
             **package("@vitejs/plugin-vue", type="module"), "node_modules/@vitejs/plugin-vue/index.js": PLUGIN,

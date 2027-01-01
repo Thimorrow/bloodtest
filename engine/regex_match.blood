@@ -3,21 +3,41 @@ namespace bloodjs
 // Only a lookaround needs a nested invocation. Alternatives and repetitions
 // use an explicit stack with an undo trail for capture registers. Both stacks
 // and every instruction are bounded by the current callback's VM limits.
-priv struct RegexStack {
-    choices: Vec<(u64, u64, u64)> = [],
+@derive(Copy)
+priv struct RegexChoice {
+    pc: u64,
+    // A run of one class leaves a choice at every position from low to pos.
+    pos: u64,
+    low: u64,
+    changes: u64,
+}
+
+@derive(std.Default)
+struct RegexStack {
+    choices: Vec<RegexChoice> = [],
     changes: Vec<(u64, u64)> = [],
+    // Choices on the stack, counting each position of a run.
+    depth: u64 = 0,
     frames: u64 = 0,
     entries: u64 = 0,
 }
 
-priv fn RegexStack.choice(mut stack: RegexStack, pc: u64, pos: u64, mut vm: Machine, line: u64) fails { Issue } {
-    if stack.choices.len() == stack.frames {
-        vm.charge(48, line)?
-        stack.frames += 1
-    }
-    stack.choices.push((pc, pos, stack.changes.len()))
+// Charge for a stack of this many choices, 48 bytes for each new one.
+@inline(always)
+priv fn RegexStack.grow(mut stack: RegexStack, depth: u64, mut vm: Machine, line: u64) fails { Issue } {
+    if depth <= stack.frames { return }
+    vm.charge(48 * (depth - stack.frames), line)?
+    stack.frames = depth
 }
 
+@inline(always)
+priv fn RegexStack.choice(mut stack: RegexStack, pc: u64, pos: u64, mut vm: Machine, line: u64) fails { Issue } {
+    stack.depth += 1
+    stack.grow(stack.depth, mut vm, line)?
+    stack.choices.push(RegexChoice { pc, pos, low: pos, changes: stack.changes.len() })
+}
+
+@inline(always)
 priv fn RegexStack.save(mut stack: RegexStack, mut cells: Vec<u64>, slot: u64, value: u64, mut vm: Machine, line: u64) fails { Issue } {
     if cells[slot] == value { return }
     if stack.changes.len() == stack.entries {
@@ -28,11 +48,20 @@ priv fn RegexStack.save(mut stack: RegexStack, mut cells: Vec<u64>, slot: u64, v
     cells[slot] = value
 }
 
+@inline(always)
 priv fn RegexStack.restore(mut stack: RegexStack, mut cells: Vec<u64>, size: u64) {
     while stack.changes.len() > size {
         let (slot, old) = stack.changes.pop() ?? break
         cells[slot] = old
     }
+}
+
+// Has the effect of this many calls of tick. Testing for agents first also
+// makes this the faster way for a single one.
+@inline(always)
+fn Machine.ticks(mut vm: Machine, count: u64, line: u64) fails { Issue } {
+    if vm.agents.is_none() && vm.steps >= vm.node_vm.floor + count { vm.steps -= count; return }
+    for _ in 0..count { vm.tick(line)? }
 }
 
 fn pattern_boundary(atom: PatternAtom, doc: RegexText, pos: u64, multiline: bool) -> bool {
@@ -87,44 +116,159 @@ priv fn RegexCode.match_word(code: RegexCode, step: RegexStep, doc: RegexText, a
     false
 }
 
+// The characters that can begin a match. Without one of them every path from
+// the start fails at its first unit, always at the same cost.
+@derive(Copy)
+struct RegexLead {
+    known: bool = false,
+    low: u64 = 0,
+    high: u64 = 0,
+    // Characters outside of ASCII need the full test.
+    other: bool = false,
+    // The same bytes as up to three ranges, to compare many at once.
+    first: [u8; 3] = [1, 1, 1],
+    last: [u8; 3] = [0, 0, 0],
+    ranges: u64 = 0,
+}
+
+fn RegexLead.add(mut lead: RegexLead, atom: PatternAtom) {
+    lead.low |= if atom.negated { atom.low ^ std.u64.MAX } else { atom.low }
+    lead.high |= if atom.negated { atom.high ^ std.u64.MAX } else { atom.high }
+    if !atom.ascii() { lead.other = true }
+}
+
+@inline(always)
+fn RegexLead.has(lead: RegexLead, b: u8) -> bool {
+    if b >= 128 { return lead.other }
+    (((if b < 64 { lead.low } else { lead.high }) >> (b & 63).to_u64()) & 1) != 0
+}
+
+fn RegexLead.finish(mut lead: RegexLead) {
+    lead.known = true
+    let open = false
+    for i in 0..256 {
+        let b = i.to_u8()
+        let has = lead.has(b)
+        if has && !open {
+            lead.ranges += 1
+            if lead.ranges > 3 { return }
+            lead.first[lead.ranges - 1] = b
+        }
+        if has { lead.last[lead.ranges - 1] = b }
+        open = has
+    }
+}
+
+// The next position where a match can begin, or the end.
+fn RegexLead.find(lead: RegexLead, bytes: [u8], from: u64) -> u64 {
+    if lead.ranges == 0 { return bytes.len() }
+    let at = from
+    let near = std.num.min(bytes.len(), from + 16)
+    while at < near { if lead.has(bytes[at]) { return at }; at += 1 }
+    if lead.ranges <= 3 {
+        let count = lead.ranges
+        while at + 32 <= bytes.len() {
+            let v = std.simd.u8x32.load_slice(bytes, at)
+            let found = 0u32
+            for i in 0..count { found |= std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, lead.first[i], lead.last[i])) }
+            if found != 0 { return at + found.trailing_zeros().to_u64() }
+            at += 32
+        }
+    }
+    while at < bytes.len() && !lead.has(bytes[at]) { at += 1 }
+    at
+}
+
+fn RegexCode.find_lead(mut code: RegexCode) {
+    let visited = Vec.filled<bool>(code.steps.len(), false)
+    let open: Vec<u64> = [code.start]
+    let lead = RegexLead {}
+    while !open.is_empty() {
+        let pc = open.pop() ?? break
+        if visited[pc] { continue }
+        visited[pc] = true
+        let step = code.steps[pc]
+        match step.op {
+            .Unit => {
+                if step.atom.op == 0 { lead.add(step.atom) }
+                // Only the first position passes, and that one is never skipped.
+                else if !(step.atom.op == 'A' || (step.atom.op == '^' && !step.multiline)) { return }
+            },
+            .Fork => { open.push(step.a); open.push(step.next) },
+            .Mark | .Clear => open.push(step.next),
+            _ => return,
+        }
+    }
+    lead.finish()
+    code.lead = lead
+}
+
+// A position alone cannot identify a fork's state when a later
+// instruction reads a capture or a progress register.
+// Memoize only after repeated retries, avoiding a table for ordinary
+// short matches and a new input-sized allocation for every hit.
+priv fn RegexCode.memo(code: RegexCode, rows: u64, mut vm: Machine) -> Vec<u64> fails { Issue } {
+    if code.references || code.cells != 2 * code.names.len() { return [] }
+    let words = (rows * code.branches + 63) / 64
+    if words > 262144 || words * 8 >= vm.bytes / 2 { return [] }
+    vm.charge(words * 8, code.line)?
+    vm.spend_steps(words, code.line)?
+    Vec.filled<u64>(words, 0)
+}
+
+// The shortcuts below spend the same steps and bytes as the single
+// instructions they stand for, so the limits do not depend on them.
 priv fn RegexCode.walk(code: RegexCode, doc: RegexText, start: u64, from: u64, seek: bool, reverse: bool,
-    mut cells: Vec<u64>, mut vm: Machine, depth: u64) -> Option<(u64, u64)> fails { Issue } {
+    mut cells: Vec<u64>, mut stack: RegexStack, mut vm: Machine, depth: u64) -> Option<(u64, u64)> fails { Issue } {
     if depth > 16 { fail Issue { line: code.line, message: "Regular expression lookaround limit exceeded" } }
     // Scratch storage belongs to this invocation and is reclaimed on return.
     let available = vm.bytes
     defer { if vm.bytes != 0 { vm.bytes = available } }
-    let stack = RegexStack {}
+    let bytes = doc.bytes()
+    let size = bytes.len()
+    let line = code.line
     let pc = start
     let pos = from
     let origin = from
     let retries = 0u64
     let seen: Vec<u64> = []
-    let rows = doc.len() + 1
+    // The last position with an entry in the table.
+    let reach = 0u64
+    let rows = size + 1
     let first = code.steps[start]
-    let scan = seek && first.op == RegexOp.Unit && first.atom.op == 0
+    let lead = code.lead
+    // Cost of a position without a leading character, once one was tried.
+    // The table drops repeated forks and thereby changes it.
+    let skips = first.op == RegexOp.Unit
+    let cost = 1u64
+    let turns = 0u64
+    let tabled = false
+    let steps_before = vm.steps
+    let retries_before = 0u64
+    let fresh = true
     while true {
-        vm.tick(code.line)?
-        let step = code.steps[pc]
+        vm.ticks(1, line)?
+        let step: view RegexStep = code.steps[pc]
         let accepted = true
         match step.op {
             .Accept => return .Some((origin, pos)),
             .Unit => {
                 if step.atom.op != 0 { accepted = pattern_boundary(step.atom, doc, pos, step.multiline) }
                 else if reverse {
-                    accepted = pos > 0 && step.atom.accepts(code.ranges, doc, pos - 1)
+                    accepted = pos > 0 && step.atom.accepts(code.ranges, doc, bytes, pos - 1)
                     if accepted { pos -= 1 }
                 } else {
-                    accepted = pos < doc.len() && step.atom.accepts(code.ranges, doc, pos)
+                    accepted = pos < size && step.atom.accepts(code.ranges, doc, bytes, pos)
                     if accepted { pos += 1 }
                 }
             },
             .Words => {
-                let size = code.words[step.a].to_u64()
-                accepted = if reverse { size <= pos } else { size <= doc.len() - pos }
+                let count = code.words[step.a].to_u64()
+                accepted = if reverse { count <= pos } else { count <= size - pos }
                 if accepted {
-                    let at = if reverse { pos - size } else { pos }
+                    let at = if reverse { pos - count } else { pos }
                     accepted = code.match_word(step, doc, at, mut vm)?
-                    if accepted { pos = if reverse { at } else { pos + size } }
+                    if accepted { pos = if reverse { at } else { pos + count } }
                 }
             },
             .Reference => {
@@ -133,18 +277,18 @@ priv fn RegexCode.walk(code: RegexCode, doc: RegexText, start: u64, from: u64, s
                 // Unmatched and still-open groups consume nothing. In a
                 // lookbehind the end register is the one written first.
                 if a != std.u64.MAX && b != std.u64.MAX {
-                    let size = b - a
-                    accepted = if reverse { size <= pos } else { size <= doc.len() - pos }
+                    let count = b - a
+                    accepted = if reverse { count <= pos } else { count <= size - pos }
                     if accepted {
-                        let at = if reverse { pos - size } else { pos }
-                        for i in 0..size {
-                            vm.tick(code.line)?
+                        let at = if reverse { pos - count } else { pos }
+                        for i in 0..count {
+                            vm.ticks(1, line)?
                             if doc.reference_unit(a + i, step.ignore_case) != doc.reference_unit(at + i, step.ignore_case) {
                                 accepted = false
                                 break
                             }
                         }
-                        if accepted { pos = if reverse { at } else { pos + size } }
+                        if accepted { pos = if reverse { at } else { pos + count } }
                     }
                 }
             },
@@ -154,76 +298,136 @@ priv fn RegexCode.walk(code: RegexCode, doc: RegexText, start: u64, from: u64, s
                     let mask = 1u64 << (bit % 64)
                     if (seen[bit / 64] & mask) != 0 { accepted = false }
                     else { seen[bit / 64] |= mask }
+                    if pos > reach { reach = pos }
                 }
-                if accepted { stack.choice(step.a, pos, mut vm, code.line)? }
+                if accepted {
+                    let body: view RegexStep = code.steps[step.next]
+                    if !reverse && body.op == RegexOp.Unit && body.atom.op == 0 {
+                        // Every position of a run leaves a choice, as far as the
+                        // remaining bytes allow.
+                        let end = pos
+                        let most = if step.run && seen.is_empty() { stack.frames - stack.depth + vm.bytes / 48 } else { 0u64 }
+                        while end < size && end - pos < most && body.atom.accepts(code.ranges, doc, bytes, end) { end += 1 }
+                        if end != pos {
+                            vm.ticks(2 * (end - pos) - 1, line)?
+                            stack.depth += end - pos
+                            stack.grow(stack.depth, mut vm, line)?
+                            stack.choices.push(RegexChoice { pc: step.a, pos: end - 1, low: pos, changes: stack.changes.len() })
+                            pos = end
+                            continue
+                        }
+                        if pos == size || !body.atom.accepts(code.ranges, doc, bytes, pos) {
+                            // The body fails at once and returns to this choice.
+                            stack.grow(stack.depth + 1, mut vm, line)?
+                            vm.ticks(1, line)?
+                            retries += 1
+                            if retries == 128 { seen = code.memo(rows, mut vm)? }
+                            pc = step.a
+                            continue
+                        }
+                    }
+                    stack.choice(step.a, pos, mut vm, line)?
+                }
             },
-            .Mark => stack.save(mut cells, step.a, pos, mut vm, code.line)?,
+            .Mark => stack.save(mut cells, step.a, pos, mut vm, line)?,
             .Clear => {
-                vm.spend_steps((step.b - step.a) / 2, code.line)?
-                for i in step.a..step.b { stack.save(mut cells, i, std.u64.MAX, mut vm, code.line)? }
+                vm.spend_steps((step.b - step.a) / 2, line)?
+                for i in step.a..step.b { stack.save(mut cells, i, std.u64.MAX, mut vm, line)? }
             },
             .Progress => accepted = cells[step.a] != pos,
             .Look => {
-                vm.spend_steps(cells.len(), code.line)?
-                vm.charge(cells.len() * 8, code.line)?
+                vm.spend_steps(cells.len(), line)?
+                vm.charge(cells.len() * 8, line)?
                 let inner = cells.clone()
-                let result = code.walk(doc, step.a, pos, false, step.behind, mut inner, mut vm, depth + 1)?
+                let nested = RegexStack {}
+                let result = code.walk(doc, step.a, pos, false, step.behind, mut inner, mut nested, mut vm, depth + 1)?
                 vm.bytes += inner.len() * 8
                 accepted = result.is_some() != step.negative
                 if accepted && !step.negative {
                     for i in 2..2 * code.names.len() {
-                        stack.save(mut cells, i, inner[i], mut vm, code.line)?
+                        stack.save(mut cells, i, inner[i], mut vm, line)?
                     }
                 }
             },
         }
         if accepted { pc = step.next; continue }
-        if !stack.choices.is_empty() {
-            let saved = stack.choices.pop() ?? break
+        if stack.depth != 0 {
+            let top = stack.choices.len() - 1
+            let saved = stack.choices[top]
+            let at = saved.pos
+            stack.depth -= 1
             retries += 1
-            // A position alone cannot identify a fork's state when a later
-            // instruction reads a capture or a progress register.
-            // Memoize only after repeated retries, avoiding a table for ordinary
-            // short matches and a new input-sized allocation for every hit.
-            if retries == 128 && !code.references && code.cells == 2 * code.names.len() {
-                let words = (rows * code.branches + 63) / 64
-                if words <= 262144 && words * 8 < vm.bytes / 2 {
-                    vm.charge(words * 8, code.line)?
-                    vm.spend_steps(words, code.line)?
-                    seen = Vec.filled<u64>(words, 0)
+            if retries == 128 { seen = code.memo(rows, mut vm)? }
+            if at != saved.low {
+                // Give back the run until the next unit can follow it.
+                let after = code.steps[saved.pc]
+                if after.op == RegexOp.Unit && after.atom.op == 0 {
+                    let given = 0u64
+                    while at != saved.low && retries != 127 && !(at < size && after.atom.accepts(code.ranges, doc, bytes, at)) {
+                        at -= 1
+                        given += 1
+                        retries += 1
+                    }
+                    stack.depth -= given
+                    vm.ticks(given, line)?
                 }
             }
-            stack.restore(mut cells, saved.2)
-            pc = saved.0
-            pos = saved.1
+            if at == saved.low { stack.choices.truncate(top) } else { stack.choices[top].pos = at - 1 }
+            stack.restore(mut cells, saved.changes)
+            pc = saved.pc
+            pos = at
         } else {
-            if !seek || origin == doc.len() { return .None }
+            if !seek || origin == size { return .None }
+            let table = !seen.is_empty()
+            if skips && turns != 0 && tabled != table { skips = false }
+            if !skips && lead.known && origin != 0 && fresh && tabled == table && !lead.has(bytes[origin]) {
+                skips = true
+                cost = steps_before - vm.steps
+                turns = retries - retries_before
+            }
             stack.restore(mut cells, 0)
             origin += 1
-            // A failed leading character cannot create captures or choices.
-            // Charge exactly the same instruction per rejected position.
-            if scan {
-                while origin < doc.len() && !first.atom.accepts(code.ranges, doc, origin) {
-                    vm.tick(code.line)?
-                    origin += 1
-                }
+            // Earlier attempts left entries up to the last position they reached.
+            fresh = !table || origin > reach
+            tabled = table
+            if skips && lead.known && (turns == 0 || fresh) {
+                let end = lead.find(bytes, origin)
+                // Stop before the retry that could create the table.
+                if turns != 0 && retries < 128 { end = std.num.min(end, origin + (127 - retries) / turns) }
+                vm.ticks((end - origin) * cost, line)?
+                retries += (end - origin) * turns
+                origin = end
             }
             pos = origin
             pc = start
+            steps_before = vm.steps
+            retries_before = retries
         }
     }
     .None
 }
 
-fn RegexCode.search(code: RegexCode, doc: RegexText, from: u64, sticky: bool, mut vm: Machine) -> Option<Vec<u64>> fails { Issue } {
+fn RegexCode.search(mut code: RegexCode, doc: RegexText, from: u64, sticky: bool, mut vm: Machine) -> Option<Vec<u64>> fails { Issue } {
     if from > doc.len() { return .None }
     vm.spend_steps(code.cells, code.line)?
     let scratch = code.cells * 8 + code.steps.len() * 136
     vm.charge(scratch, code.line)?
     defer { if vm.bytes != 0 { vm.bytes += scratch } }
-    let cells = Vec.filled<u64>(code.cells, std.u64.MAX)
-    let result = code.walk(doc, code.start, from, !sticky, false, mut cells, mut vm, 0)?
-    let .Some(hit) = result else { return .None }
+    // A hit takes the registers along, a miss leaves them for the next search.
+    let cells = std.mem.take(mut code.registers)
+    cells.clear()
+    cells.reserve(code.cells)
+    for _ in 0..code.cells { cells.push(std.u64.MAX) }
+    // Reuse the stacks of the previous search. They are charged again.
+    let stack = std.mem.take(mut code.stack)
+    stack.choices.clear()
+    stack.changes.clear()
+    stack.depth = 0
+    stack.frames = 0
+    stack.entries = 0
+    let result = code.walk(doc, code.start, from, !sticky, false, mut cells, mut stack, mut vm, 0)?
+    if stack.choices.cap() <= 1024 && stack.changes.cap() <= 1024 { code.stack = stack }
+    let .Some(hit) = result else { code.registers = cells; return .None }
     cells[0] = hit.0
     cells[1] = hit.1
     cells.truncate(2 * code.names.len())
@@ -245,4 +449,31 @@ test "ambiguous regex alternatives are bounded on a long miss" {
     let subject = std.text.repeat("a", 4096)
     assert code.search(RegexText { text: subject }, 0, false, mut vm)?.is_none()
     assert vm.steps > 0
+}
+
+test "shortcuts cost as much as the single instructions" {
+    // Steps and the least bytes that the plain instruction loop needs.
+    for (pattern, text, steps, bytes) in [
+        ("[a-z]+1", "abcdefgh ij1", 126u64, 1080u64),
+        ("(\\w+)=(\\d+)", "  key=value; size=42", 142u64, 2048u64),
+        ("(?:cat|dog)s", "a bird, a fish, two dogs", 70u64, 1288u64),
+        ("(?:a|b|ab)+c", "ababababababababababababababababababababababababx abc", 1262u64, 6794u64),
+        ("^\\d{2}$$", "12345678", 14u64, 696u64),
+        ("x*y", "xxxxxxxxxxxxxxxxxxxxxxxxz", 486u64, 1760u64),
+    ] {
+        let code = compile_pattern(pattern, 1, RegexFlags {})?
+        let doc = RegexText { text }
+        let all = Machine { steps }
+        let _ = code.search(doc, 0, false, mut all)?
+        assert all.steps == 0
+        let least = Machine { bytes }
+        let _ = code.search(doc, 0, false, mut least)?
+        for short in [0u64, 1] {
+            let vm = if short == 0 { Machine { steps: steps - 1 } } else { Machine { bytes: bytes - 1 } }
+            // Without room for the table, the alternatives take exponential time.
+            let message = if short == 0 || pattern.contains("|ab") { "BloodJS execution limit exceeded" } else { "BloodJS allocation limit exceeded" }
+            let stopped = try { let _ = code.search(doc, 0, false, mut vm)?; "" } catch { Issue { message: found, .. } => found }
+            assert stopped == message
+        }
+    }
 }

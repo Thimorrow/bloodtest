@@ -1,8 +1,9 @@
 namespace bloodjs
 
 // Single-pass scan returning (is_ascii, has_unit_prefix, utf16_len, first_non_ascii).
-// Skips ASCII runs via SIMD find_non_ascii and counts UTF-16 code units without
-// decoding non-prefix UTF-8 scalars.
+// Skips ASCII runs via SIMD find_non_ascii and counts UTF-16 code units in 32/16-byte
+// SIMD blocks, falling back to scalar js_character decoding only if UNIT_PREFIX appears.
+@overflow(wrap)
 fn utf16_meta_scan(text: str) -> (bool, bool, u64, u64) {
     let b: [u8] = text
     let n = b.len
@@ -10,31 +11,64 @@ fn utf16_meta_scan(text: str) -> (bool, bool, u64, u64) {
     if first == n { return (true, false, n, n) }
     let i = first
     let count = first
+    let has_ef = false
+    if n - i >= 32 {
+        let v_c0 = std.simd.u8x32.splat(0xc0u8)
+        let v_80 = std.simd.u8x32.splat(0x80u8)
+        let v_f0 = std.simd.u8x32.splat(0xf0u8)
+        let v_ef = std.simd.u8x32.splat(0xefu8)
+        let v_1 = std.simd.u8x32.splat(1u8)
+        let v_0 = std.simd.u8x32.splat(0u8)
+        let ef_any = std.simd.boolx32.splat(false)
+        while i + 32 <= n {
+            let rem_blocks = (n - i) >> 5u64
+            let steps = if rem_blocks < 120u64 { rem_blocks } else { 120u64 }
+            let acc = v_0
+            for _ in 0u64..steps {
+                let v = std.simd.u8x32.load(b, i)
+                ef_any = ef_any | (v == v_ef)
+                let non_cont = (v & v_c0) != v_80
+                let astral = v >= v_f0
+                acc = std.simd.u8x32.wrapping_add(acc, std.simd.u8x32.select(non_cont, v_1, v_0))
+                acc = std.simd.u8x32.wrapping_add(acc, std.simd.u8x32.select(astral, v_1, v_0))
+                i += 32
+            }
+            let lanes = std.simd.u8x32.to_array(acc)
+            for k in 0u64..32u64 { count += lanes[k].to_u64() }
+        }
+        if ef_any.any() { has_ef = true }
+    }
+    if i + 16 <= n {
+        let v = std.simd.u8x16.load(b, i)
+        if (v == std.simd.u8x16.splat(0xefu8)).any() { has_ef = true }
+        let non_cont = (v & std.simd.u8x16.splat(0xc0u8)) != std.simd.u8x16.splat(0x80u8)
+        let astral = v >= std.simd.u8x16.splat(0xf0u8)
+        count += non_cont.bitmask().popcount().to_u64() + astral.bitmask().popcount().to_u64()
+        i += 16
+    }
     while i < n {
         let byte = b[i]
-        if byte < 128 {
-            let start = i
-            i += 1
-            if i + 8 <= n && b[i] < 128 {
-                i = std.bytes.find_non_ascii(b, i, n)
-            } else {
-                while i < n && b[i] < 128 { i += 1 }
-            }
-            count += i - start
-            continue
-        }
-        if byte == 0xef && i + 2 < n && b[i + 1] == 0xb7 && b[i + 2] == 0x90 {
-            let at = i
-            while at < n {
-                let (c, width) = js_character(text, at)
-                at += width
-                count += if c > 65535 { 2u64 } else { 1u64 }
-            }
-            return (false, true, count, first)
-        }
-        if byte >= 192 { count += 1 }
+        if byte == 0xef { has_ef = true }
+        if byte < 128 || byte >= 192 { count += 1 }
         if byte >= 240 { count += 1 }
         i += 1
+    }
+    if has_ef && std.bytes.find(b, first, n, UNIT_PREFIX) < n {
+        let exact = first
+        let at = first
+        while at < n {
+            let byte = b[at]
+            if byte < 128 {
+                let next = std.bytes.find_non_ascii(b, at, n)
+                exact += next - at
+                at = next
+                continue
+            }
+            let (c, width) = js_character(text, at)
+            at += width
+            exact += if c > 65535 { 2u64 } else { 1u64 }
+        }
+        return (false, true, exact, first)
     }
     (false, false, count, first)
 }
@@ -710,8 +744,19 @@ priv fn Machine.string_index_of(mut vm: Machine, text: str, name: str, args: Vec
         return vm.string_index_of(text, name, parts, line)?
     }
     let needle = args[0].text
-    let len = vm.js_length_cached(text, line)?
     let pos_arg: Option<f64> = if args.len() < 2 { .None } else { vm.optional_number(args[1], name, line)? }
+    if name == "indexOf" && pos_arg.is_none() {
+        if needle.is_empty() { return number(0.0) }
+        let b: [u8] = text
+        let nb: [u8] = needle
+        let n = b.len
+        vm.spend_steps(n / 64 + 1, line)?
+        let found = if nb.len == 1 { std.bytes.find_byte(b, 0, n, nb[0]) } else { std.bytes.find(b, 0, n, nb) }
+        if found == n { return number(-1.0) }
+        if std.bytes.is_ascii(b[0..found]) { return number(found.to_f64()) }
+        return number(utf16_meta_scan(text[0..found]).2.to_f64())
+    }
+    let len = vm.js_length_cached(text, line)?
     if name == "lastIndexOf" {
         // This position limits the start of the match. The end may lie
         // past it. Round down inside a surrogate pair for nonempty needles.
@@ -725,18 +770,21 @@ priv fn Machine.string_index_of(mut vm: Machine, text: str, name: str, args: Vec
     }
     let pos = clamped_bound(pos_arg, 0, len)
     if needle.is_empty() { return number(pos.to_f64()) }
-    let cached = vm.utf16_cache_ensure(text)
-    if (cached && vm.utf16_cache.ascii) || (!cached && text.is_ascii()) {
-        if !needle.is_ascii() || pos >= text.len() { return number(-1.0) }
-        vm.spend_steps((text.len() - pos) / 64 + 1, line)?
-        let found = try { text[pos..text.len()].find(needle)? } catch { std.NotFound { .. } => return number(-1.0) }
-        return number((pos + found).to_f64())
+    let b: [u8] = text
+    let nb: [u8] = needle
+    let n = b.len
+    if len == n {
+        if !needle.is_ascii() || pos >= n { return number(-1.0) }
+        vm.spend_steps((n - pos) / 64 + 1, line)?
+        let found = if nb.len == 1 { std.bytes.find_byte(b, pos, n, nb[0]) } else { std.bytes.find(b, pos, n, nb) }
+        return number(if found == n { -1.0 } else { found.to_f64() })
     }
     let start = vm.utf16_ceil_byte_cached(text, pos, line)?
-    if start.0 >= text.len() { return number(-1.0) }
-    vm.spend_steps((text.len() - start.0) / 64 + 1, line)?
-    let found = try { text[start.0..text.len()].find(needle)? } catch { std.NotFound { .. } => return number(-1.0) }
-    number(search_position(text, len, start.0 + found, start.0, start.1).to_f64())
+    if start.0 >= n { return number(-1.0) }
+    vm.spend_steps((n - start.0) / 64 + 1, line)?
+    let found = if nb.len == 1 { std.bytes.find_byte(b, start.0, n, nb[0]) } else { std.bytes.find(b, start.0, n, nb) }
+    if found == n { return number(-1.0) }
+    number(search_position(text, len, found, start.0, start.1).to_f64())
 }
 
 fn Machine.string_pad(mut vm: Machine, p: Program, text: str, args: Vec<Value>, start: bool, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
@@ -755,8 +803,7 @@ fn Machine.string_pad(mut vm: Machine, p: Program, text: str, args: Vec<Value>, 
     result.push(std.text.repeat(fill, count))
     result.push(tail)
     if start { result.push(text) }
-    if result.contains(UNIT_PREFIX) { return string(join_units(result)) }
-    Value { kind: Kind.String, text: result }
+    joined_text(result)
 }
 
 priv fn Machine.string_repeat(mut vm: Machine, text: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
@@ -780,7 +827,7 @@ priv fn Machine.string_repeat(mut vm: Machine, text: str, args: Vec<Value>, line
     let total = count * text.len()
     vm.charge(total + 1, line)?
     vm.spend_steps(count / 64 + total / 256 + 1, line)?
-    Value { kind: Kind.String, text: std.text.repeat(text, count) }
+    joined_text(std.text.repeat(text, count))
 }
 
 priv fn Machine.string_replace_all(mut vm: Machine, text: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
@@ -837,52 +884,94 @@ priv fn Machine.string_replace_all(mut vm: Machine, text: str, args: Vec<Value>,
             if expand { vm.expand_replacement(mut result, doc, [], [byte_pos, byte_pos], replacement, line)? }
             else { result.push(replacement) }
         }
-        if result.contains(UNIT_PREFIX) { result = join_units(result) }
-        return Value { kind: Kind.String, text: result }
+        return joined_text(result)
     }
     vm.spend_steps(text.len() / 64 + 1, line)?
-    let result = ""
-    let pos = 0u64
-    let matched = false
-    while pos < text.len() {
-        vm.tick(line)?
-        let rel = try { text[pos..text.len()].find(needle)? } catch { std.NotFound { .. } => break }
-        matched = true
-        vm.charge(rel + replacement.len(), line)?
-        result.push(text[pos..pos + rel])
-        // A literal search has byte offsets and only the full match.
-        if expand {
-            vm.expand_replacement(mut result, doc, [], [pos + rel, pos + rel + needle.len()], replacement, line)?
-        } else { result.push(replacement) }
-        pos += rel + needle.len()
+    let b: [u8] = text
+    let nb: [u8] = needle
+    let n = b.len
+    let nlen = nb.len
+    if !expand && replacement.len() <= nlen {
+        vm.charge(n + 1, line)?
+        return joined_text(text.replace(needle, replacement))
     }
-    if !matched {
-        vm.charge(text.len() + 1, line)?
+    let hit = if nlen == 1 { std.bytes.find_byte(b, 0, n, nb[0]) } else { std.bytes.find(b, 0, n, nb) }
+    if hit == n {
+        vm.charge(n + 1, line)?
         return string(text)
     }
-    vm.charge(text.len() - pos + 1, line)?
-    result.push(text[pos..text.len()])
-    Value { kind: Kind.String, text: result }
+    let pos = 0u64
+    if !expand {
+        if n <= 23 && replacement.len() <= 23 {
+            let result = ""
+            while true {
+                vm.tick(line)?
+                vm.charge((hit - pos) + replacement.len(), line)?
+                if hit > pos { result.push(text[pos..hit]) }
+                result.push(replacement)
+                pos = hit + nlen
+                if pos >= n { break }
+                hit = if nlen == 1 { std.bytes.find_byte(b, pos, n, nb[0]) } else { std.bytes.find(b, pos, n, nb) }
+                if hit == n { break }
+            }
+            vm.charge(n - pos + 1, line)?
+            if pos < n { result.push(text[pos..n]) }
+            return joined_text(result)
+        }
+        let out = std.text.Builder.with_capacity(n)
+        while true {
+            vm.tick(line)?
+            vm.charge((hit - pos) + replacement.len(), line)?
+            if hit > pos { out.push_str(text[pos..hit]) }
+            out.push_str(replacement)
+            pos = hit + nlen
+            if pos >= n { break }
+            hit = if nlen == 1 { std.bytes.find_byte(b, pos, n, nb[0]) } else { std.bytes.find(b, pos, n, nb) }
+            if hit == n { break }
+        }
+        vm.charge(n - pos + 1, line)?
+        if pos < n { out.push_str(text[pos..n]) }
+        return joined_text(out.finish())
+    }
+    let result = ""
+    while true {
+        vm.tick(line)?
+        vm.charge((hit - pos) + replacement.len(), line)?
+        result.push(text[pos..hit])
+        // A literal search has byte offsets and only the full match.
+        vm.expand_replacement(mut result, doc, [], [hit, hit + nlen], replacement, line)?
+        pos = hit + nlen
+        if pos >= n { break }
+        hit = if nlen == 1 { std.bytes.find_byte(b, pos, n, nb[0]) } else { std.bytes.find(b, pos, n, nb) }
+        if hit == n { break }
+    }
+    vm.charge(n - pos + 1, line)?
+    result.push(text[pos..n])
+    joined_text(result)
 }
 
 priv fn Machine.string_split_pattern(mut vm: Machine, text: str, pattern: Value, limit: u64, line: u64) -> Value fails { Issue } {
     if limit == 0 {
         spend_pattern_parse(pattern.text, line, mut vm.steps)?
-        pattern_validate(pattern.text, line, pattern.flags, vm.large)?
+        pattern_validate(pattern.text, line, pattern.flags.open(), vm.large)?
         return vm.record(Kind.Array, Record {}, line)?
     }
-    if extended_pattern(pattern.text) { return vm.split_groups(text, pattern, limit, line)? }
+    if vm.recent_patterns[vm.recent_pattern(pattern.text, pattern.flags.open())].extended { return vm.split_groups(text, pattern, limit, line)? }
     vm.check_regex_input(text, line)?
-    let doc = regex_input(text, pattern.flags)
+    let doc = regex_input(text, pattern.flags.open())
     let count = doc.len() + 1
     if count > vm.bytes / 4 {
         vm.bytes = 0
         fail Issue { line, message: "BloodJS allocation limit exceeded" }
     }
-    let match_ends = vm.pattern_ends(pattern, doc, line)?
-    let miss = count
+    // Split visits every start, also with the sticky flag.
+    let flags = pattern.flags.open()
+    flags.sticky = false
+    let scan = vm.pattern_scan(pattern, doc, line)?
     if text.is_empty() {
-        if match_ends[0].to_u64() != miss {
+        let found = scan.next(doc, flags, 0).is_some()
+        vm.keep_sequence(move scan.sequence)
+        if found {
             vm.save_regexp(doc, [0, 0], line)?
             return vm.record(Kind.Array, Record {}, line)?
         }
@@ -895,18 +984,20 @@ priv fn Machine.string_split_pattern(mut vm: Machine, text: str, pattern: Value,
     let q = 0u64
     let last: Option<(u64, u64)> = .None
     while q < doc.len() {
-        vm.tick(line)?
-        let e = match_ends[q].to_u64()
-        if e != miss { last = .Some((q, e)) }
-        if e == miss || e == p {
-            q += 1
+        let (start, e) = scan.next(doc, flags, q) ?? (doc.len(), 0u64)
+        if start >= doc.len() { vm.ticks(doc.len() - q, line)?; break }
+        vm.ticks(start - q + 1, line)?
+        last = .Some((start, e))
+        if e == p {
+            q = start + 1
             continue
         }
-        vm.split_regex_slice(mut items, doc, p, q, line)?
+        vm.split_regex_slice(mut items, doc, p, start, line)?
         if items.len() == limit { break }
         p = e
         q = p
     }
+    vm.keep_sequence(move scan.sequence)
     if last is .Some(range) { vm.save_regexp(doc, [range.0, range.1], line)? }
     if items.len() < limit { vm.split_regex_slice(mut items, doc, p, doc.len(), line)? }
     vm.record(Kind.Array, Record { items }, line)?
@@ -933,6 +1024,14 @@ fn Machine.string_split(mut vm: Machine, text: str, args: Vec<Value>, line: u64)
     let sep = args[0].text
     let items: Vec<Value> = []
     if sep.is_empty() {
+        if text.is_ascii() {
+            let count = std.num.min(text.len(), limit)
+            for i in 0..count {
+                vm.tick(line)?
+                vm.push_split_slice(mut items, text, i, i + 1, line)?
+            }
+            return vm.record(Kind.Array, Record { items }, line)?
+        }
         let cursor = UnitCursor {}
         while items.len() < limit {
             let .Some(unit) = cursor.next(text) else { break }
@@ -943,18 +1042,36 @@ fn Machine.string_split(mut vm: Machine, text: str, args: Vec<Value>, line: u64)
         return vm.record(Kind.Array, Record { items }, line)?
     }
     vm.spend_steps(text.len() / 64 + 1, line)?
+    let b: [u8] = text
+    let sb: [u8] = sep
+    let n = b.len
+    let slen = sb.len
     let pos = 0u64
-    while true {
-        vm.tick(line)?
-        let rel = try { text[pos..text.len()].find(sep)? } catch {
-            std.NotFound { .. } => {
-                vm.push_split_slice(mut items, text, pos, text.len(), line)?
+    if slen == 1 {
+        let c = sb[0]
+        while true {
+            vm.tick(line)?
+            let hit = std.bytes.find_byte(b, pos, n, c)
+            if hit == n {
+                vm.push_split_slice(mut items, text, pos, n, line)?
                 break
-            },
+            }
+            vm.push_split_slice(mut items, text, pos, hit, line)?
+            pos = hit + 1
+            if items.len() == limit { break }
         }
-        vm.push_split_slice(mut items, text, pos, pos + rel, line)?
-        pos += rel + sep.len()
-        if items.len() == limit { break }
+    } else {
+        while true {
+            vm.tick(line)?
+            let hit = std.bytes.find(b, pos, n, sb)
+            if hit == n {
+                vm.push_split_slice(mut items, text, pos, n, line)?
+                break
+            }
+            vm.push_split_slice(mut items, text, pos, hit, line)?
+            pos = hit + slen
+            if items.len() == limit { break }
+        }
     }
     vm.record(Kind.Array, Record { items }, line)?
 }
@@ -969,36 +1086,52 @@ fn Machine.string_search(mut vm: Machine, p: Program, text: str, name: str, args
     }
     let needle = vm.string_operand(p, search, line)?.text
     let ends = name == "endsWith"
+    let has_pos = args.len() >= 2 && args[1].kind != Kind.Undefined
+    if !has_pos {
+        if needle.is_empty() { return boolean(true) }
+        let b: [u8] = text
+        let nb: [u8] = needle
+        let n = b.len
+        if name == "includes" {
+            vm.spend_steps(n / 64 + 1, line)?
+            let hit = if nb.len == 1 { std.bytes.find_byte(b, 0, n, nb[0]) } else { std.bytes.find(b, 0, n, nb) }
+            return boolean(hit < n)
+        }
+        vm.spend_steps(nb.len / 64 + 1, line)?
+        if nb.len > n { return boolean(false) }
+        if ends { return boolean(std.bytes.eq(b[n - nb.len..n], nb)) }
+        return boolean(std.bytes.eq(b[0..nb.len], nb))
+    }
     let len = vm.js_length_cached(text, line)?
     let default_pos = if ends { len } else { 0u64 }
-    let pos = default_pos
-    if args.len() >= 2 && args[1].kind != Kind.Undefined {
-        let num = vm.typed_number(vm.numeric_primitive(p, args[1], line)?, line)?
-        pos = clamped_bound(.Some(num), default_pos, len)
-    }
+    let num = vm.typed_number(vm.numeric_primitive(p, args[1], line)?, line)?
+    let pos = clamped_bound(.Some(num), default_pos, len)
     if needle.is_empty() { return boolean(true) }
-    let cached = vm.utf16_cache_ensure(text)
-    if (cached && vm.utf16_cache.ascii) || (!cached && text.is_ascii()) {
+    let b: [u8] = text
+    let nb: [u8] = needle
+    let n = b.len
+    if len == n {
         if !needle.is_ascii() { return boolean(false) }
-        vm.spend_steps(text.len() / 64 + 1, line)?
+        vm.spend_steps(n / 64 + 1, line)?
         if name == "startsWith" {
-            if pos > text.len() || needle.len() > text.len() - pos { return boolean(false) }
-            return boolean(text[pos..pos + needle.len()] == needle)
+            if pos > n || nb.len > n - pos { return boolean(false) }
+            return boolean(std.bytes.eq(b[pos..pos + nb.len], nb))
         }
         if ends {
-            if needle.len() > pos { return boolean(false) }
-            return boolean(text[pos - needle.len()..pos] == needle)
+            if nb.len > pos { return boolean(false) }
+            return boolean(std.bytes.eq(b[pos - nb.len..pos], nb))
         }
-        if pos >= text.len() { return boolean(false) }
-        return boolean(text[pos..text.len()].contains(needle))
+        if pos >= n { return boolean(false) }
+        let hit = if nb.len == 1 { std.bytes.find_byte(b, pos, n, nb[0]) } else { std.bytes.find(b, pos, n, nb) }
+        return boolean(hit < n)
     }
-    vm.spend_steps(text.len() / 64 + 1, line)?
+    vm.spend_steps(n / 64 + 1, line)?
     if name == "startsWith" {
         let needle_len = js_length(needle)
         if pos > len || needle_len > len - pos { return boolean(false) }
         let at = vm.utf16_ceil_byte_cached(text, pos, line)?
         if at.1 != pos { return boolean(false) }
-        return boolean(text[at.0..text.len()].starts_with(needle))
+        return boolean(text[at.0..n].starts_with(needle))
     }
     if ends {
         if js_length(needle) > pos { return boolean(false) }
@@ -1007,8 +1140,9 @@ fn Machine.string_search(mut vm: Machine, p: Program, text: str, name: str, args
         return boolean(text[0..at.0].ends_with(needle))
     }
     let at = vm.utf16_ceil_byte_cached(text, pos, line)?
-    if at.0 >= text.len() { return boolean(false) }
-    boolean(text[at.0..text.len()].contains(needle))
+    if at.0 >= n { return boolean(false) }
+    let hit = if nb.len == 1 { std.bytes.find_byte(b, at.0, n, nb[0]) } else { std.bytes.find(b, at.0, n, nb) }
+    boolean(hit < n)
 }
 
 priv fn Machine.string_is_well_formed(mut vm: Machine, text: str, line: u64) -> Value fails { Issue } {
@@ -1159,8 +1293,13 @@ fn Machine.string_locale_case(mut vm: Machine, text: str, args: Vec<Value>, uppe
     vm.spend_steps(text.len() / 64 + 1, line)?
     let turkic = lang is "tr" | "az"
     let lithuanian = lang == "lt"
-    if !turkic && (text.is_ascii() || (!lithuanian && !upper && !text.contains("Σ") && !text.contains("İ"))) {
-        return string(if upper { std.text.upper(text) } else { std.text.lower(text) })
+    if !turkic {
+        if text.is_ascii() {
+            return string(if upper { std.text.ascii_upper_str(text) } else { std.text.ascii_lower_str(text) })
+        }
+        if !lithuanian && !upper && !text.contains("Σ") && !text.contains("İ") {
+            return string(std.text.lower(text))
+        }
     }
     vm.spend_steps(text.len(), line)?
     let result = full_case(text, upper, turkic, lithuanian)

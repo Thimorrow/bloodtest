@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.4.0
+
+- BloodJS translates functions that are called again or contain loops to register instructions instead of walking their syntax tree. Calls of frequent built-in functions find their implementation with one lookup, and loops that build or scan long texts no longer copy them. With `--blood` on macOS ARM64 (Apple M5, a new process per run, isolated files), javascript-algorithms takes 366 instead of 888 ms and Zod 3.23.8 41 instead of 64 ms. The retired instructions fell by 60% and 51%, and the peak memory from 295 to 73 MB and from 155 to 105 MB. Test outcomes stayed the same.
+- On Linux x86-64 (4 virtual cores, PGO build, a new process per run, isolated files, median of 11), `bloodtest --blood` takes 10 instead of 24 ms for 256 small test files and 63 instead of 117 ms for Zod. Bun 1.5.0 needs 123 and 220 ms with `--isolate`, and 23 and 82 ms without. Code that only computes stays slower than in Bun.
+- BloodJS parses a dependency that several test files share once, also when the files start at the same time.
+- BloodJS collects garbage earlier and stores values, properties and objects in less memory.
+- BloodJS reads source files and searches, compares and trims text in blocks of 16 or 32 bytes. Large sources load with about 30% fewer instructions.
+- Two halves of a surrogate pair that meet through `join`, `concat`, `repeat`, `replace`, `replaceAll` or `String.raw` form one character in BloodJS.
+- Arrays, Maps and Sets in BloodJS follow a prototype set with `Object.setPrototypeOf` and methods added to or deleted from their prototypes. A call of a missing method throws the `TypeError` of Node.
+- A BloodJS worker keeps the syntax trees of shared modules for its next test file. The more source code test files share, the more this saves: about 11% of the CPU time in zod, nothing when they only share a few lines. Every file still links and evaluates its own modules.
+- Passing assertions and small tests take a shorter path in BloodJS. A file with 200,000 `expect` calls needs about half the instructions. Large projects change little.
+- Calls of small functions and of `Math.max`, `Math.floor` and the like need fewer instructions in BloodJS, above all in CommonJS modules of a test. A plain call takes about 40% fewer.
+- `bind` in BloodJS leaves the name and length of the new function until something reads them, and instances of derived classes get new fields on a shorter path. zod needs about 25% fewer instructions.
+- BloodJS calls a replaced `BigInt.prototype.toString`, and a replaced `bind` of functions from `util.deprecate`.
+- Callbacks of `map`, `filter`, `forEach`, `reduce`, `Array.from`, `sort` and of the `forEach` of Maps and Sets start directly in translated code in BloodJS, and short Maps find their keys without encoding them.
+- `sort` and `toSorted` in BloodJS call the comparator with the same pairs in the same order as Node, and only once per element for a sorted list. Stack traces name the right column of `list.map(...)` and similar calls after the first element, too.
+- A BloodJS worker remembers where relative imports lead until a test writes files, and a single run no longer checks every loaded file again at its end. 256 small test files need about 25% fewer instructions.
+- BloodJS looks for the first possible character of a regular expression 32 bytes at a time and tries simple patterns without building a table. Large JSON documents read and write faster.
+- Errors about frozen objects and properties without a setter name the class and the property in BloodJS, as in Node.
+- On Linux, `bloodtest --blood` starts the Go runtime only when it needs it, and the programs load at a fixed address. A small test file takes about half the wall time and a third of the CPU time of before (Linux x86-64, one fresh process per run). Parallel files look up the `package.json` of their directory once.
+- Building needs Blood 0.0.30.
+
 ## 0.3.0
 
 - Assertion chains in BloodJS follow Chai 6, so `expect(list).to.be.an("array").that.includes(3)` checks the list. Some wrong chains passed before.

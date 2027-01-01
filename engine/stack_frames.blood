@@ -16,6 +16,11 @@ struct CallFrame {
     line: u64 = 0,
     column: u64 = 1,
     identity: u64 = 0,
+    // Where a call without a scope of its own keeps its callee and this. The
+    // scope is then the one it was created in.
+    regs: u64 = std.u64.MAX,
+    // The translated function whose name was not copied.
+    unit: u64 = std.u64.MAX,
 }
 
 // The parser arena is contiguous for each file and ends with its body.
@@ -117,6 +122,18 @@ fn Machine.push_call(mut vm: Machine, f: Node, target: Value, scope: u64, line: 
 fn Machine.call_at(mut vm: Machine, n: Node) {
     vm.call_column = n.label
     vm.call_line = n.line
+}
+
+// Calls inside a callback move this position. A native loop keeps its own and
+// puts it back before the next element.
+@derive(Copy)
+struct CallPlace { line: u64, column: u64 }
+@inline(always)
+fn Machine.call_place(vm: Machine) -> CallPlace { CallPlace { line: vm.call_line, column: vm.call_column } }
+@inline(always)
+fn Machine.call_at_place(mut vm: Machine, place: CallPlace) {
+    vm.call_line = place.line
+    vm.call_column = place.column
 }
 
 // Other expressions have no column. V8 counts from 1.
@@ -226,6 +243,16 @@ priv fn Machine.frame_local(vm: Machine, scope: u64, name: str) -> Value {
     if at == std.u64.MAX { Value {} } else { vm.locals[at].slot.value.clone() }
 }
 
+// What a running call was given as this or as new.target.
+priv fn Machine.frame_this(vm: Machine, frame: CallFrame) -> Value {
+    if frame.regs == std.u64.MAX { vm.frame_local(frame.scope, "this") } else { vm.core.receiver(frame.regs) }
+}
+
+priv fn Machine.frame_target(vm: Machine, frame: CallFrame) -> Value {
+    if frame.regs == std.u64.MAX { return vm.frame_local(frame.scope, "*new.target*") }
+    if frame.kind == FrameKind.Construct { vm.core.regs[frame.regs].clone() } else { Value {} }
+}
+
 priv fn Machine.class_name(vm: Machine, class: Value) -> str {
     if class.kind != Kind.Class || class.index >= vm.heap.len() || vm.heap[class.index].items.len() < 3 { return "" }
     vm.heap[class.index].items[2].text.clone()
@@ -249,7 +276,7 @@ priv fn Machine.receiver_record(vm: Machine, value: Value) -> u64 {
     std.u64.MAX
 }
 
-priv fn Machine.receiver_type(vm: Machine, value: Value) -> str {
+fn Machine.receiver_type(vm: Machine, value: Value) -> str {
     match value.kind {
         .Array => return "Array", .Pattern => return "RegExp", .Proxy => return "Proxy",
         .Map => return if value.text.is_empty() { "Map" } else { value.text.clone() },
@@ -283,8 +310,8 @@ priv fn Machine.receiver_type(vm: Machine, value: Value) -> str {
 
 priv fn Property.holds_function(prop: Property, identity: u64) -> bool {
     if prop.value.kind == Kind.Function && prop.value.number.to_u64() == identity { return true }
-    for setter in prop.setters { if setter.kind == Kind.Function && setter.number.to_u64() == identity { return true } }
-    false
+    let setter = prop.setter()
+    setter.kind == Kind.Function && setter.number.to_u64() == identity
 }
 
 // Prefer the property matching the function's own name. An alias needs a
@@ -327,12 +354,12 @@ priv fn Machine.resolve_frame(vm: Machine, frame: CallFrame, line: u64, column: 
         out.is_toplevel = false
         out.is_constructor = true
         // A class constructor's own function is always named constructor.
-        if vm.frame_local(frame.scope, "*new.target*").kind == Kind.Class && frame.name == "constructor" {
+        if vm.frame_target(frame).kind == Kind.Class && frame.name == "constructor" {
             out.function_name = vm.class_name(vm.frame_class(frame.scope))
         }
         return out
     }
-    let receiver = vm.frame_local(frame.scope, "this")
+    let receiver = vm.frame_this(frame)
     if receiver.nullish() || receiver.kind == Kind.Pending || ((receiver.kind is .Object | .Proxy) && receiver.text == "globalThis") { return out }
     out.is_toplevel = false
     // V8 shows the class itself, not Function, for a static method.
@@ -367,7 +394,7 @@ priv fn Machine.frames_through(vm: Machine, target: Value) -> Option<u64> {
             continue
         }
         if target.kind != Kind.Class { return .None }
-        let active = vm.frame_local(frame.scope, "*new.target*")
+        let active = vm.frame_target(frame)
         if frame.kind == FrameKind.Construct && active.kind == Kind.Class && active.index == target.index {
             hidden = .Some(count)
             if vm.frame_class(frame.scope).index == target.index { return hidden }
@@ -382,10 +409,10 @@ priv fn Machine.exposed_values(vm: Machine, frame: CallFrame) -> (Value, Value) 
     let prog = vm.scopes[frame.scope].prog
     let strict = if vm.stack_file(prog, frame.node) is .Some(at) { vm.stack_files[prog][at].strict } else { true }
     if strict || vm.frame_class(frame.scope).kind == Kind.Class { return (Value {}, Value {}) }
-    let receiver = vm.frame_local(frame.scope, "this")
+    let receiver = vm.frame_this(frame)
     if receiver.kind == Kind.Pending { receiver = Value {} }
     if !(frame.kind is .Call | .Construct | .Test) { return (receiver, Value {}) }
-    let fn_value = Value { kind: Kind.Function, index: frame.node, scope: vm.scopes[frame.scope].parent, number: frame.identity.to_f64() }
+    let fn_value = Value { kind: Kind.Function, index: frame.node, scope: if frame.regs == std.u64.MAX { vm.scopes[frame.scope].parent } else { frame.scope }, number: frame.identity.to_f64() }
     if !frame.name.is_empty() { fn_value.text = "name:${frame.name}" }
     (receiver, fn_value)
 }
@@ -401,6 +428,10 @@ priv fn Machine.capture_sites(mut vm: Machine, line: u64, hidden: u64, mut held:
         let at_line = if i + 1 < vm.frames.len() { vm.frames[i + 1].line } else { line }
         let column = if i + 1 < vm.frames.len() { vm.frames[i + 1].column } else { vm.column_at(line) }
         let frame = vm.frames[i].clone()
+        if frame.unit != std.u64.MAX {
+            let callee = vm.core.regs[frame.regs]
+            frame.name = if callee.text.starts_with("name:") { callee.text[5..callee.text.len()].clone() } else { vm.core.names[frame.unit].clone() }
+        }
         let site = vm.resolve_frame(frame, at_line, column)
         sites.push(vm.error_stacks.intern(frame.node.wrapping_mul(1048576).wrapping_add(at_line), move site))
         if hold {
@@ -480,7 +511,7 @@ priv fn pending_stack_key() -> str { "error.stack" }
 // Node installs the same accessor pair on each receiver. The trace and
 // the optional user value live separately from the public descriptor.
 fn stack_accessor() -> Property {
-    Property { name: "stack", value: builtin("Error.get.stack"), setters: [builtin("Error.set.stack")],
+    Property { name: "stack", value: builtin("Error.get.stack"), setters: setter_of(builtin("Error.set.stack")),
         accessor: true, writable: false, enumerable: false, configurable: true }
 }
 

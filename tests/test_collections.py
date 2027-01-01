@@ -237,13 +237,14 @@ class Collections(unittest.TestCase):
                     expect(new Set([1, 1, 2])).toEqual(new Set([2, 1]));
                 });
                 test("wrong value", () => expect(new Map().set(1, 2).get(1)).toBe(3));
-                test("unsupported method", () => expect(() => new Set().get(1)).toThrow());
+                test("missing method", () => expect(() => new Set().get(1)).toThrow(TypeError));
+                test("unsupported operation", () => expect(() => JSON.unknownMethod("1")).toThrow());
                 test("invalid Map entry", () => new Map([1]));
             """, encoding="utf-8")
             report = json.loads(self.cli("--test", "--json", case, status=1)[0])
-        self.assertEqual((report["engine"], report["passed"], report["failed"]), ("bloodjs", 1, 3))
+        self.assertEqual((report["engine"], report["passed"], report["failed"]), ("bloodjs", 2, 3))
         self.assertIn("expected 2 toBe 3", report["errors"][0])
-        self.assertIn("Unsupported set method", report["errors"][1])
+        self.assertIn("Unsupported builtin property", report["errors"][1])
         self.assertIn("Expected a Map entry", report["errors"][2])
 
 

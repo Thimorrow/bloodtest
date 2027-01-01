@@ -19,6 +19,9 @@ endif
 # needs ld.lld for this and otherwise builds without it.
 ifneq ($(LTO_LINKER),)
 RELEASE = --lto=thin --opt=3
+ifeq ($(PLATFORM),Linux)
+export BLOOD_CC ?= $(CURDIR)/tools/linux/clang
+endif
 endif
 # PGO=1 builds bloodtest twice, the second time with a profile of
 # benchmarks/training.mjs. This needs llvm-profdata and, on Linux, the profile
@@ -33,7 +36,7 @@ PROFDATA ?= $(shell xcrun -f llvm-profdata)
 endif
 endif
 .PHONY: all test check install tools
-ENGINE_SOURCES = workspace.blood $(wildcard engine/*.blood) engine/native/napi.c
+ENGINE_SOURCES = workspace.blood $(wildcard engine/*.blood standalone/*.blood) engine/native/napi.c
 TOOLS = bloodjs bloodrun bloodpack
 all: bloodtest bloodtest-sharp.so $(TOOLS)
 tools: $(TOOLS)
@@ -45,17 +48,20 @@ install: all
 # A Blood build takes ownership of its compiler slot. Give the four entry
 # points separate slots so make -j cannot cancel a sibling compilation.
 bloodjs: $(ENGINE_SOURCES)
-	blood build bloodjs.main --slot $@ --release $(RELEASE) -o $@
+	blood build standalone.js.main --slot $@ --release $(RELEASE) -o $@
 
 bloodrun: $(ENGINE_SOURCES)
-	blood build bloodjs.run.main --slot $@ --release $(RELEASE) -o $@
+	blood build standalone.run.main --slot $@ --release $(RELEASE) -o $@
 
 bloodpack: $(ENGINE_SOURCES)
-	blood build bloodjs.pack.main --slot $@ --release $(RELEASE) -o $@
+	blood build standalone.pack.main --slot $@ --release $(RELEASE) -o $@
 
-build/libtransform.a: Makefile $(wildcard compiler/*.js) $(filter-out %_test.go,$(wildcard compiler/*.go)) compiler/go.mod compiler/go.sum
+build/libtransform.a: Makefile tools/go_archive.py $(wildcard compiler/*.js) $(filter-out %_test.go,$(wildcard compiler/*.go)) compiler/go.mod compiler/go.sum
 	mkdir -p build
 	cd compiler && $(CGO_ENV) go build -trimpath -buildvcs=false -buildmode=c-archive -o ../build/libtransform.a .
+ifeq ($(PLATFORM),Linux)
+	python3 tools/go_archive.py build/libtransform.a || { rm build/libtransform.a; exit 1; }
+endif
 
 node_modules/.bloodtest: package.json package-lock.json
 	npm ci --ignore-scripts --no-audit --no-fund

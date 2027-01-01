@@ -67,6 +67,60 @@ class MapSetPropsAndProxy(unittest.TestCase):
             console.log(Object.keys(mm).join(","), Object.hasOwn(mm, "add"), Object.hasOwn(mm, "size"));
         """, "2 1,2 3\n2 2\n1 false\nadd,remove true false\n")
 
+    def test_collections_with_a_collection_or_nothing_as_prototype(self):
+        self.compare("""
+            for (const make of [n => new Map(Array.from({ length: n }, (_, i) => [i, i])), n => new Set(Array(n).keys())]) {
+                const child = make(1), middle = make(2), top = make(3), proto = Object.getPrototypeOf(child);
+                Object.setPrototypeOf(middle, top); Object.setPrototypeOf(child, middle); top.extra = "own";
+                console.log(child.size, middle.size, top.size, child.has(0), child.has(1), child.extra, child.missing);
+                const between = Object.create(top);
+                Object.setPrototypeOf(child, Object.create(between));
+                console.log(child.size, child.has(1), child.extra);
+                try { console.log(between.size); } catch (error) { console.log(error.name, error.message.includes("incompatible receiver")); }
+                Object.defineProperty(between, "size", { configurable: true, get() { return this === child; } });
+                console.log(child.size);
+                Object.setPrototypeOf(child, middle);
+                Object.setPrototypeOf(top, new Proxy(proto, {}));
+                console.log(child.size, child.has(1), child.extra);
+                Object.defineProperty(middle, "size", { value: "own" });
+                console.log(child.size);
+            }
+            Object.setPrototypeOf(Number.prototype, null); delete Number.prototype.toFixed;
+            console.log(Number.prototype.toFixed, (1).toFixed);
+        """, "1 2 3 true false own undefined\n1 false own\nTypeError true\ntrue\n1 false own\nown\n" * 2 + "undefined undefined\n")
+
+    def test_size_below_weak_collections_and_changed_prototypes(self):
+        self.compare("""
+            const read = make => { try { return String(make().size); } catch (error) { return error.name; } };
+            console.log(read(() => Object.create(new WeakMap())), read(() => Object.create(new WeakSet())));
+            for (const C of [Map, Set]) {
+                const size = Object.getOwnPropertyDescriptor(C.prototype, "size"), all = () => [read(() => new C()), read(() => Object.create(new C()))].join();
+                const before = all();
+                Object.defineProperty(C.prototype, "size", { value: 7, configurable: true });
+                const replaced = all();
+                Object.defineProperty(C.prototype, "size", { value: size.get, configurable: true });
+                console.log(Object.create(new C()).size === size.get);
+                Object.defineProperty(C.prototype, "size", { get() { return 8; }, configurable: true });
+                const getter = all();
+                delete C.prototype.size;
+                const deleted = all();
+                Object.defineProperty(C.prototype, "size", size);
+                console.log(before, replaced, getter, deleted, all());
+            }
+        """, "undefined undefined\n" + "true\n0,TypeError 7,7 8,8 undefined,undefined 0,TypeError\n" * 2)
+
+    def test_collections_with_a_proxy_as_prototype(self):
+        self.compare("""
+            for (const make of [() => new Map([[1, 2]]), () => new Set([1])]) {
+                const log = [], c = make(), deep = make(), proto = Object.getPrototypeOf(c);
+                const proxy = new Proxy(proto, { get(t, k, r) { log.push(String(k), r === c); return Reflect.get(t, k, r); } });
+                Object.setPrototypeOf(c, proxy);
+                Object.setPrototypeOf(deep, Object.create(new Proxy(proto, {})));
+                c.own = 1;
+                console.log(c.has(1), c.size, c.missing, c.own, log.join(), deep.has(1), deep.size);
+            }
+        """, "true 1 undefined 1 has,true,size,true,missing,true true 1\n" * 2)
+
     def test_map_set_weak_own_props_and_fields_isolation(self):
         self.compare("""
             const m = new Map([["foo", 10], ["bar", 20]]);

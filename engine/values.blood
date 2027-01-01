@@ -41,13 +41,13 @@ fn ErrorKind.name(kind: ErrorKind) -> str {
 // Objects and closures have identity. References are arena offsets, never
 // pointers into a Vec that may grow during a nested call.
 struct Value {
-    realm: u64 = 0,
+    realm: u32 = 0,
     kind: Kind = Kind.Undefined,
     // Error.scope, when nonzero, is the one-based index of a details record.
     error_type: ErrorKind = ErrorKind.Generic,
     message_omitted: bool = false,
     null_prototype: bool = false,
-    flags: RegexFlags = RegexFlags {},
+    flags: FlagBits = FlagBits {},
     // The UTF-16 or code point interval cache entry for this exact text, or 0.
     text_mark: u32 = 0,
     text: str = "",
@@ -58,8 +58,14 @@ struct Value {
 struct Property {
     name: str, value: Value,
     enumerable: bool = true, writable: bool = true, configurable: bool = true,
-    accessor: bool = false, setters: Vec<Value> = [],
+    accessor: bool = false, setters: Setters = Setters {},
 }
+// Only accessors have one, so a data property just holds a null pointer.
+struct Setters { slot: Option<std.Box<Value>> = .None }
+
+fn setter_of(move value: Value) -> Setters { Setters { slot: .Some(std.Box.new(value)) } }
+fn Setters.is_empty(s: Setters) -> bool { s.slot.is_none() }
+
 // Only wide scopes, wide objects and keyed collections need a hash
 // table. Keep the table itself out of every small arena entry.
 struct NameTable { slots: Map<str, u64>, shift: u64 = 0 }
@@ -91,27 +97,82 @@ fn NameIndex.remove(mut index: NameIndex, name: str, shift: bool = false) {
     index.table = .Some(box)
 }
 
-// Only records with deleted lazy properties need a set. Keep one nullable
-// pointer in every other record, including arrays and plain objects.
-struct RemovedNames { names: Option<std.Box<Set<str>>> = .None }
+// What almost no record needs. Keep one nullable pointer in every other
+// record, including arrays and plain objects.
+struct RareFields {
+    // A deleted lazy property must not be reconstructed from its intrinsic
+    // table. A later definition lives in properties at its new insertion point.
+    removed: Set<str> = Set.new(),
+    // Zero for dense arrays. Otherwise items is the dense prefix.
+    sparse_length: u64 = 0,
+    trees: Option<std.Box<PackedTrees>> = .None,
+    // How many fields the latest instance of this class had.
+    width: u64 = 0,
+}
+struct Rare { fields: Option<std.Box<RareFields>> = .None }
 
-fn RemovedNames.contains(removed: RemovedNames, name: str) -> bool {
-    if removed.names is .Some(names) { names.view().contains(name) } else { false }
+fn sparse_array(length: u64) -> Rare {
+    let rare = Rare {}
+    rare.set_sparse_length(length)
+    rare
 }
 
-fn RemovedNames.insert(mut removed: RemovedNames, move name: str) {
-    let names = removed.names.take() ?? std.Box.new(Set.new<str>())
-    let set = names.view_of_mut()
-    let _ = set[0].insert(name)
-    removed.names = .Some(names)
+@inline(always)
+fn Rare.sparse_length(rare: Rare) -> u64 {
+    if rare.fields is .Some(box) { box.view().sparse_length } else { 0 }
+}
+
+fn Rare.set_sparse_length(mut rare: Rare, length: u64) {
+    if length == 0 && rare.fields.is_none() { return }
+    let box = rare.fields.take() ?? std.Box.new(RareFields {})
+    let fields = box.view_of_mut()
+    fields[0].sparse_length = length
+    rare.fields = .Some(box)
+}
+
+@inline(always)
+fn Rare.removed(rare: Rare, name: str) -> bool {
+    if rare.fields is .Some(box) { box.view().removed.contains(name) } else { false }
+}
+
+fn Rare.remove(mut rare: Rare, move name: str) {
+    let box = rare.fields.take() ?? std.Box.new(RareFields {})
+    let fields = box.view_of_mut()
+    let _ = fields[0].removed.insert(name)
+    rare.fields = .Some(box)
+}
+
+@inline(always)
+fn Rare.width(rare: Rare) -> u64 { if rare.fields is .Some(box) { box.view().width } else { 0 } }
+
+fn Rare.set_width(mut rare: Rare, width: u64) {
+    let box = rare.fields.take() ?? std.Box.new(RareFields {})
+    let fields = box.view_of_mut()
+    fields[0].width = width
+    rare.fields = .Some(box)
+}
+
+fn Rare.has_trees(rare: Rare) -> bool { if rare.fields is .Some(box) { box.view().trees.is_some() } else { false } }
+
+fn Rare.set_trees(mut rare: Rare, move trees: std.Box<PackedTrees>) {
+    let box = rare.fields.take() ?? std.Box.new(RareFields {})
+    let fields = box.view_of_mut()
+    fields[0].trees = .Some(trees)
+    rare.fields = .Some(box)
+}
+
+fn Rare.take_trees(mut rare: Rare) -> Option<std.Box<PackedTrees>> {
+    let box = rare.fields.take() ?? return .None
+    let fields = box.view_of_mut()
+    let trees = fields[0].trees.take()
+    rare.fields = .Some(box)
+    trees
 }
 
 @derive(Copy, std.Eq)
 enum ExpectAPI { Shared, Jest, Bun }
 
 struct Record {
-    // Zero for dense arrays. Otherwise items is the dense prefix.
-    sparse_length: u64 = 0,
     legacy_caller: bool = false,
     mapped_arguments: bool = false,
     range_paid: u32 = 0,
@@ -130,11 +191,8 @@ struct Record {
     // Error subclasses have [[ErrorData]] independently of their current prototype.
     error_data: bool = false,
     raw_json: bool = false,
-    // A deleted lazy property must not be reconstructed from its intrinsic
-    // table. A later definition lives in properties at its new insertion point.
-    removed: RemovedNames = RemovedNames {},
+    rare: Rare = Rare {},
     fields: NameIndex = NameIndex {},
-    trees: Option<std.Box<PackedTrees>> = .None,
     properties: Vec<Property> = [],
     items: Vec<Value> = [],
     keys: Vec<Value> = [],
@@ -254,10 +312,10 @@ struct TailCall {
 }
 
 struct Machine {
-    realm: u64 = 0,
+    realm: u32 = 0,
     intl_fallback: Value = Value {},
     realms: Vec<Realm> = [],
-    constructor_caller: u64 = 0,
+    constructor_caller: u32 = 0,
     shadow: ShadowState = ShadowState {},
     shadow_pool: Vec<ParkedRealm> = [],
     tail_call: Option<TailCall> = .None,
@@ -328,6 +386,7 @@ struct Machine {
     addresses: Vec<Address> = [],
     // Translated numeric functions, and the closure scope of the running one.
     kernels: Vec<Kernel> = [],
+    core: Core = Core {},
     kernel_scope: u64 = 0,
     process: Value = Value {},
     event_emitter: Value = Value {},
@@ -384,6 +443,7 @@ struct Machine {
     root: Option<view std.sync.Shared<Program>> = .None,
     // The programs loaded later, borrowed in the same way.
     pool: Option<view std.sync.Shared<std.sync.Mutex<ProgramPool>>> = .None,
+    disk: Option<view std.sync.Shared<std.sync.Mutex<DiskWrites>>> = .None,
     dyn_root: Vec<Program> = [],
     dyn_root_caches: Vec<ProgCache> = [],
     dyn_modules: Map<str, (u64, u64)> = Map.new(),
@@ -550,7 +610,7 @@ fn number_text(n: f64) -> str {
     out
 }
 fn Value.display(v: Value) -> str {
-    if v.kind == Kind.Pattern { return "/${v.text}/${v.flags.names()}" }
+    if v.kind == Kind.Pattern { return "/${v.text}/${v.flags.open().names()}" }
     if v.kind == Kind.Number { return number_text(v.number) }
     if v.kind is .String | .BigInt { return v.text.clone() }
     if v.kind == Kind.Symbol { return "Symbol(${v.text})" }
@@ -625,6 +685,8 @@ fn Machine.record(mut vm: Machine, kind: Kind, move data: Record, line: u64) -> 
     }
     let index = vm.heap.len()
     vm.charge(96 + data.items.len() * 64 + data.properties.len() * 96, line)?
+    make_room(mut vm.heap, true)
+    make_room(mut vm.gc.born, true)
     vm.heap.push(data)
     vm.gc.born.push(vm.gc.epoch)
     Value { kind, index, realm: vm.realm }
@@ -653,7 +715,7 @@ priv fn Machine.format_value(vm: Machine, val: Value, depth: u64, mut remaining:
             let label = val.error_type.name()
             let message = val.text.clone()
             if vm.application_index(val) is .Some(id) {
-                if vm.heap[id].removed.contains("message") { message = "" }
+                if vm.heap[id].rare.removed("message") { message = "" }
                 for prop in vm.heap[id].properties {
                     if prop.accessor { continue }
                     if prop.name == "name" && prop.value.kind != Kind.Undefined { label = prop.value.display() }
@@ -702,6 +764,11 @@ fn Record.comparison_item(r: Record, heap: Vec<Record>, i: u64) -> Value fails {
     rules.properties[at].value.clone()
 }
 
+@inline(always)
+priv fn Value.leaf_pair(a: Value, b: Value) -> bool {
+    a.primitive() && b.primitive() && a.null_prototype == b.null_prototype
+}
+
 fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, date_times: Map<u64, f64>, a: Value, b: Value, mode: Equality, mut budget: u64, mut stack: Vec<(u64, u64)>, node: Option<NodeComparison> = .None) -> bool fails { Issue } {
     let strict = mode != Equality.Loose && mode != Equality.JestBun
     // Chai tells a missing key from undefined, but not classes or holes.
@@ -710,7 +777,7 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, date_times: Map<u64, f64>, 
     budget -= 1
     // Both sides must be primitive: the other operand could be a matcher.
     // Node's legacy comparison can coerce values and charges its own steps.
-    if mode != Equality.Node && a.primitive() && b.primitive() && a.null_prototype == b.null_prototype {
+    if mode != Equality.Node && a.leaf_pair(b) {
         return a.same(b, true)
     }
     if a.kind == Kind.Import || b.kind == Kind.Import {
@@ -728,7 +795,7 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, date_times: Map<u64, f64>, 
         fail Issue { line: 0, message: "Unsupported deep comparison of a Proxy" }
     }
     // An array slot holds the getter of an accessor element.
-    if a.is_getter() || b.is_getter() {
+    if (!(a.kind is .Object | .Array) && a.is_getter()) || (!(b.kind is .Object | .Array) && b.is_getter()) {
         if a.same(b, true) { return true }
         fail Issue { line: 0, message: "Unsupported deep comparison of an array accessor" }
     }
@@ -792,7 +859,7 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, date_times: Map<u64, f64>, 
     let x = heap[a.index]
     let y = heap[b.index]
     let common = x.items.len()
-    if a.kind == Kind.Array && (x.sparse_length != 0 || y.sparse_length != 0) {
+    if a.kind == Kind.Array && (x.rare.sparse_length() != 0 || y.rare.sparse_length() != 0) {
         if x.array_length() != y.array_length() && mode != Equality.JestBun { return false }
         let end = std.num.max(x.array_length(), y.array_length())
         if end > budget { fail Issue { line: 0, message: "Comparison limit exceeded" } }
@@ -880,6 +947,8 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, date_times: Map<u64, f64>, 
         }
         return true
     }
+    // Most entries are leaves. Compare them here as the nested call would.
+    let leaves = mode != Equality.Node && stack.len() <= 96
     let dense = legacy
     for i in 0..common {
         // Node 24's legacy dense-array comparison accepts any element
@@ -887,7 +956,10 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, date_times: Map<u64, f64>, 
         if dense && y.items[i].hole() { dense = false }
         if dense && y.items[i].kind == Kind.Null { continue }
         if exact && x.items[i].hole() != y.items[i].hole() { return false }
-        if !deep_equal(heap, locals, date_times, x.items[i], y.items[i], mode, mut budget, mut stack, node)? { return false }
+        if leaves && budget != 0 && x.items[i].leaf_pair(y.items[i]) {
+            budget -= 1
+            if !x.items[i].same(y.items[i], true) { return false }
+        } else if !deep_equal(heap, locals, date_times, x.items[i], y.items[i], mode, mut budget, mut stack, node)? { return false }
     }
     // Only enumerable own keys participate in structural equality. A
     // hidden property on the other side is equivalent to an absent one.
@@ -904,7 +976,10 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, date_times: Map<u64, f64>, 
         } else { y.property(prop.name) }
         if at is .Some(i) && y.properties[i].enumerable {
             if y.properties[i].accessor { fail Issue { line: 0, message: "Unsupported getter during deep comparison" } }
-            if !deep_equal(heap, locals, date_times, prop.value, y.properties[i].value, mode, mut budget, mut stack, node)? { return false }
+            if leaves && budget != 0 && prop.value.leaf_pair(y.properties[i].value) {
+                budget -= 1
+                if !prop.value.same(y.properties[i].value, true) { return false }
+            } else if !deep_equal(heap, locals, date_times, prop.value, y.properties[i].value, mode, mut budget, mut stack, node)? { return false }
         } else if strict || prop.value.kind != Kind.Undefined { return false }
     }
     for j in prefix..y.properties.len() {
@@ -972,51 +1047,39 @@ fn js_power(x: f64, y: f64) -> Value {
     number(x.pow(y))
 }
 
-priv fn utf16_code_cmp(a: u64, b: u64) -> i64 {
-    let af = if a > 0xffff { 0xd800 + ((a - 0x10000) >> 10) } else { a }
-    let bf = if b > 0xffff { 0xd800 + ((b - 0x10000) >> 10) } else { b }
-    if af != bf { return if af < bf { -1 } else { 1 } }
-    if a == b { 0 } else if a < b { -1 } else { 1 }
-}
-
 fn js_string_cmp(a: str, b: str) -> i64 {
-    if a == b { return 0 }
-    if a.contains(UNIT_PREFIX) || b.contains(UNIT_PREFIX) {
-        let idx = 0u64
-        while true {
-            let ua = js_unit_at(a, idx, false)
-            let ub = js_unit_at(b, idx, false)
-            match (ua, ub) {
-                (.None, .None) => return 0,
-                (.None, .Some(_)) => return -1,
-                (.Some(_), .None) => return 1,
-                (.Some(x), .Some(y)) => {
-                    if x != y { return if x < y { -1 } else { 1 } }
-                    idx += 1
-                },
-            }
-        }
-    }
-    let i = 0u64
-    let j = 0u64
     let alen = a.len()
     let blen = b.len()
-    while i < alen && j < blen {
-        let ab = a.byte(i)
-        let bb = b.byte(j)
-        if ab < 128 && bb < 128 {
-            if ab != bb { return if ab < bb { -1 } else { 1 } }
-            i += 1
-            j += 1
-            continue
-        }
-        let ac = std.text.decode_char(a, i)
-        let bc = std.text.decode_char(b, j)
-        if ac.c != bc.c { return utf16_code_cmp(ac.c.to_u64(), bc.c.to_u64()) }
-        i += ac.len
-        j += bc.len
+    let k = std.bytes.common_prefix_len(a, b)
+    if k == alen && k == blen { return 0 }
+    let ab_s: [u8] = a
+    let bb_s: [u8] = b
+    if k < alen && k < blen {
+        let ab = ab_s[k]
+        let bb = bb_s[k]
+        if ab < 128 && bb < 128 { return if ab < bb { -1 } else { 1 } }
+    } else if k < 3 || ab_s[k - 3] != 0xef || ab_s[k - 2] != 0xb7 || ab_s[k - 1] != 0x90 {
+        return if k == alen { -1 } else { 1 }
     }
-    if i == alen { if j == blen { 0 } else { -1 } } else { 1 }
+    let at = k
+    if (at < alen && (ab_s[at] & 0xc0) == 0x80) || (at < blen && (bb_s[at] & 0xc0) == 0x80) {
+        if at > 0 { at -= 1 }
+        while at > 0 && (ab_s[at] & 0xc0) == 0x80 { at -= 1 }
+    }
+    while at >= 3 && ab_s[at - 3] == 0xef && ab_s[at - 2] == 0xb7 && ab_s[at - 1] == 0x90 {
+        at -= 3
+    }
+    let ca = UnitCursor { at }
+    let cb = UnitCursor { at }
+    while true {
+        match (ca.next(a), cb.next(b)) {
+            (.None, .None) => return 0,
+            (.None, .Some(_)) => return -1,
+            (.Some(_), .None) => return 1,
+            (.Some(x), .Some(y)) => if x != y { return if x < y { -1 } else { 1 } },
+        }
+    }
+    0
 }
 
 fn Machine.binary(mut vm: Machine, op: str, a: Value, b: Value, line: u64) -> Value fails { Issue } {
@@ -1175,7 +1238,7 @@ fn Machine.to_primitive_default(mut vm: Machine, p: Program, value: Value, line:
             let item = vm.call(p, method, [], line, false, value)?
             if item.primitive() || (item.kind is .Symbol | .BigInt) { return item }
         }
-        return string("/${value.text}/${value.flags.names()}")
+        return string("/${value.text}/${value.flags.open().names()}")
     }
     if value.kind == Kind.Map { return string(if value.text.is_empty() { "[object Map]" } else { "[object ${value.text}]" }) }
     if value.kind == Kind.Set { return string(if value.text.is_empty() { "[object Set]" } else { "[object ${value.text}]" }) }
@@ -1226,7 +1289,7 @@ fn Machine.add_values(mut vm: Machine, p: Program, left: Value, right: Value, li
 
 test "small records grow from a single property into an indexed object" {
     let r = Record { ordinary: true }
-    assert std.mem.size_of<Record>() <= 144
+    assert std.mem.size_of<Value>() <= 64 && std.mem.size_of<Record>() <= 120 && std.mem.size_of<Property>() <= 104
     r.set_field("child", number(1.0))
     assert r.properties.cap() == 1
     r.set_field("child", number(2.0))
@@ -1238,10 +1301,10 @@ test "small records grow from a single property into an indexed object" {
 
 test "cloned records keep deleted lazy names independently" {
     let r = Record {}
-    assert !r.removed.contains("message")
-    r.removed.insert("message")
+    assert !r.rare.removed("message")
+    r.rare.remove("message")
     let copy = r.clone()
-    copy.removed.insert("stack")
-    assert copy.removed.contains("message") && copy.removed.contains("stack")
-    assert r.removed.contains("message") && !r.removed.contains("stack")
+    copy.rare.remove("stack")
+    assert copy.rare.removed("message") && copy.rare.removed("stack")
+    assert r.rare.removed("message") && !r.rare.removed("stack")
 }
