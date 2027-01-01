@@ -21,7 +21,8 @@ priv enum CoreCode {
     Closure, Eval, Free, Exec, Done,
     Iterate, Next, Close, Slot, Tail, Rest, Object2,
     Try, EndTry, Throw, Dead, Fixed,
-    Poll, Loop, Charge, Return, Nothing, Properties, Find, Unit,
+    Poll, Loop, Charge, Return, Nothing, Properties,
+    Lend,
 }
 
 // A jump keeps its target in c.
@@ -60,6 +61,8 @@ struct Core {
     frames: Vec<CoreFrame> = [],
     scopes: Vec<CoreScope> = [],
     tries: Vec<CoreTry> = [],
+    // Registers that hold a lent text.
+    held: Vec<u64> = [],
 }
 
 // Address.leaf of a function body: never called, called once, no translation,
@@ -74,6 +77,14 @@ priv const CORE_FIRST: u32 = 2
 priv const CORE_DEPTH: u64 = 10000
 // A translated node costs a fraction of an interpreted one.
 priv const CORE_RATE: u64 = 8
+
+// How an expression uses the text of a variable or property. Appending to it
+// then needs no copy.
+priv const LEND_WRITE: u32 = 2
+// Texts up to this size are stored in the value itself.
+priv const LEND_BYTES: u64 = 24
+// The Value.text_mark of a text whose UTF-16 indices are byte offsets.
+priv const CORE_ASCII: u32 = std.u32.MAX
 
 priv struct CoreName { name: str, reg: u32 = 0, scoped: bool = false, writable: bool = true, ready: bool = true }
 priv struct CoreLoop {
@@ -388,6 +399,41 @@ priv fn CoreBuilder.operand(mut b: CoreBuilder, vm: Machine, p: Program, id: u64
     reg
 }
 
+// Let the operation that read a variable or property lend its text instead.
+// Registers below the mark are variables.
+priv fn CoreBuilder.lend(mut b: CoreBuilder, reg: u32, mark: u32, how: u32) {
+    let last = b.ops.len()
+    if reg < mark || last == 0 || b.label >= last || b.ops[last - 1].a != reg { return }
+    match b.ops[last - 1].code {
+        .Outer => { b.ops[last - 1].code = .Lend; b.ops[last - 1].flag = how == LEND_WRITE },
+        .Field => { b.ops[last - 1].c = how },
+        _ => {},
+    }
+}
+
+// Whether evaluating the other nodes cannot replace what a place holds.
+// User code that they run copies the lent texts first.
+priv fn CoreBuilder.steady(b: CoreBuilder, nodes: Vec<Node>, place: Node, others: Vec<u64>) -> bool {
+    if place.form != Form.Name && (place.form != Form.Member || place.optional) { return false }
+    for other in others {
+        let left = 256u64
+        if b.deep.contains(other) || replaces(nodes, other, place, mut left) { return false }
+    }
+    true
+}
+
+priv fn replaces(nodes: Vec<Node>, id: u64, place: Node, mut left: u64) -> bool {
+    if left == 0 { return true }
+    left -= 1
+    let n = nodes[id]
+    if (n.form is .Assign | .Update | .PrefixUpdate | .PostfixUpdate) || (n.form == Form.Unary && n.text == "delete") {
+        let target = nodes[n.children[0]]
+        if target.text == place.text || (target.form == Form.Index && place.form == Form.Member) { return true }
+    }
+    for child in n.children { if replaces(nodes, child, place, mut left) { return true } }
+    false
+}
+
 priv fn small_integer(n: Node) -> Option<u32> {
     if n.form != Form.Number || n.numeric.trunc() != n.numeric || n.numeric.abs() > 1000000000.0 || n.numeric.to_bits() == (-0.0f64).to_bits() { return .None }
     .Some((n.numeric + 1073741824.0).to_u32())
@@ -596,6 +642,7 @@ priv fn CoreBuilder.assign(mut b: CoreBuilder, vm: Machine, p: Program, id: u64,
             .Member => { let _ = b.emit(CoreOp { code: .Field, a: value, b: base, node: place_id.to_u32() })?; value },
             _ => { let _ = b.emit(CoreOp { code: .Index, a: value, b: base, c: key, node: place_id.to_u32() })?; value },
         }
+        if unused && n.text == "+=" && small_integer(p.nodes[n.children[1]]).is_none() && b.steady(p.nodes, place, [n.children[1]]) { b.lend(value, mark, LEND_WRITE) }
     }
     let inferred = if place.form == Form.Name && !place.grouped && (plain || logic) { place_id + 1 } else { 0u64 }
     let source = value
@@ -1673,6 +1720,7 @@ priv fn Machine.core_constructed(mut vm: Machine, result: Value, line: u64) -> V
 @inline(never)
 priv fn Machine.core_unwind(mut vm: Machine, p: Program, bottom: u64, floor: u64, failure: Issue) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let error = try { vm.catchable(failure)? } catch { e => e.clone() }
+    vm.core.held.clear()
     while vm.core.tries.len() > floor {
         let entry = vm.core.tries[vm.core.tries.len() - 1]
         vm.core.tries.truncate(vm.core.tries.len() - 1)
@@ -1722,12 +1770,23 @@ priv fn Machine.core_loop(mut vm: Machine, p: Program, bottom: u64, mut span: Gc
                 if vm.core.regs[b].kind == Kind.Number { vm.core.set_number(a, vm.core.regs[b].number) }
                 else { vm.core.regs[a] = vm.core.regs[b].clone() }
             },
+            .Lend => {
+                let i = vm.core_near(scope, op, p.nodes[node].text)
+                if i != std.u64.MAX && vm.locals[i].slot.plain() {
+                    if vm.locals[i].slot.value.lendable() && (!op.flag || (vm.locals[i].slot.writable && !vm.locals[i].slot.function_name)) {
+                        vm.core.regs[a] = lent_text(i, 0, .Local)
+                        vm.core.held.push(a)
+                    } else { vm.core.regs[a] = vm.locals[i].slot.value.clone() }
+                } else { vm.core_outer(p, pc - 1, a, scope)? }
+            },
             .Outer => {
                 let i = vm.core_near(scope, op, p.nodes[node].text)
                 if i != std.u64.MAX && vm.locals[i].slot.plain() { vm.core.regs[a] = vm.locals[i].slot.value.clone() }
                 else { vm.core_outer(p, pc - 1, a, scope)? }
             },
             .SetOuter => {
+                // The text was appended where it is.
+                if vm.core.regs[a].lent() { vm.gc_stored(vm.core.regs[a].realm); vm.core.release(a); continue }
                 let i = vm.core_near(scope, op, p.nodes[node].text)
                 if i == std.u64.MAX || !vm.write_near(i, vm.core.regs[a].clone()) { vm.core_set_outer(p, pc - 1, a, scope)? }
             },
@@ -1827,7 +1886,7 @@ priv fn Machine.core_loop(mut vm: Machine, p: Program, bottom: u64, mut span: Gc
                 if yes == op.flag { pc = op.c.to_u64() }
             },
             .Field => {
-                if !vm.core_field(a, b, node, p.nodes[node].text) { vm.core_member(p, a, b, node)? }
+                if !vm.core_field(a, b, node, p.nodes[node].text, op.c) { vm.core_member(p, a, b, node)? }
             },
             .Index => {
                 let c = base + op.c.to_u64()
@@ -1901,7 +1960,7 @@ priv fn Machine.core_loop(mut vm: Machine, p: Program, bottom: u64, mut span: Gc
             .Poll => vm.gc_poll(mut span, scope),
             .Charge => vm.core_spend(p, op.b.to_u64(), node)?,
             .Enter | .Leave | .Turn | .Separate => { scope = vm.core_scope(p, pc - 1, scope)? },
-            .Exec | .Done | .Iterate | .Next | .Unit => { if vm.core_ask(p, pc - 1, base, scope)? { pc = if op.code == CoreCode.Unit { pc + 1 } else { op.c.to_u64() } } },
+            .Exec | .Done | .Iterate | .Next => { if vm.core_ask(p, pc - 1, base, scope)? { pc = op.c.to_u64() } },
             .Try => vm.core.tries.push(CoreTry { frame: vm.core.frames.len() - 1, scopes: vm.core.scopes.len(), pc: op.c.to_u64(), reg: a, scope, iterator: false, line: 0 }),
             .EndTry => vm.core.tries.truncate(vm.core.tries.len() - op.b.to_u64()),
             _ => vm.core_rare(p, pc - 1, base, scope)?,
@@ -1957,7 +2016,7 @@ priv fn Machine.core_outer(mut vm: Machine, p: Program, at: u64, a: u64, scope: 
     if i != std.u64.MAX { vm.core.regs[a] = vm.read_lexical(i, n.text, n.line)?; return }
     // The interpreter may have found the name from another scope.
     vm.addresses[id] = Address {}
-    vm.core.regs[a] = vm.lexical_name(p, scope, id, n.text, n.line, if op.flag { .Callee } else { .Ordinary })?
+    vm.core.regs[a] = vm.lexical_name(p, scope, id, n.text, n.line, if op.flag && op.code == CoreCode.Outer { .Callee } else { .Ordinary })?
 }
 
 @inline(never)
@@ -1973,15 +2032,20 @@ priv fn Machine.core_set_outer(mut vm: Machine, p: Program, at: u64, a: u64, sco
 @inline(never)
 priv fn Machine.core_add(mut vm: Machine, p: Program, a: u64, b: u64, c: u64, node: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let line = p.nodes[node].line
-    if a == b && b != c && vm.core.regs[a].kind == Kind.String && (vm.core.regs[c].kind is .String | .Number) {
+    if a == b && b != c && vm.core.regs[a].textual() && (vm.core.regs[c].kind is .String | .Number) {
         vm.charge(16, line)?
-        let text = std.mem.take(mut vm.core.regs[a].text)
-        vm.core.regs[a].text_mark = 0
-        if vm.core.regs[c].kind == Kind.Number { vm.append_fragment(mut text, number_text(vm.core.regs[c].number), line)? }
-        else { vm.append_fragment(mut text, vm.core.regs[c].text.clone(), line)? }
-        vm.core.regs[a].text = move text
+        let digits = vm.core.regs[c].kind == Kind.Number
+        let part = if digits { number_text(vm.core.regs[c].number) } else { std.mem.take(mut vm.core.regs[c].text) }
+        let (text, mark) = vm.core_lift(a)
+        defer {
+            vm.core_lower(a, move text, mark)
+            if !digits { vm.core.regs[c].text = move part }
+        }
+        if mark != CORE_ASCII || !part.is_ascii() { mark = 0 }
+        vm.append_fragment(mut text, part, line)?
         return
     }
+    if vm.core.regs[b].lent() { vm.core_keep() }
     vm.core.regs[a] = vm.add_values(p, vm.core.regs[b].clone(), vm.core.regs[c].clone(), line)?
 }
 
@@ -2036,15 +2100,27 @@ priv fn Machine.core_compare_small(mut vm: Machine, p: Program, a: u64, bits: u3
 
 // A stored property of an ordinary object.
 @inline(always)
-priv fn Machine.core_field(mut vm: Machine, a: u64, b: u64, node: u64, name: str) -> bool {
+priv fn Machine.core_field(mut vm: Machine, a: u64, b: u64, node: u64, name: str, lend: u32 = 0) -> bool {
     if vm.core.regs[b].kind != Kind.Object || vm.core.regs[b].index == vm.object_proto.index { return false }
     let .Some(at) = vm.plain_slot_hint(vm.core.regs[b], vm.addresses[node], name) else { return false }
     if at.record == MISSING { return false }
     vm.addresses[node] = at.address()
     let prop = vm.heap[at.record].properties[at.slot]
     if prop.accessor || prop.value.kind == Kind.Builtin || prop.value.is_getter() { return false }
-    if prop.value.kind == Kind.Number { vm.core.set_number(a, prop.value.number) } else { vm.core.regs[a] = prop.value.clone() }
+    if prop.value.kind == Kind.Number { vm.core.set_number(a, prop.value.number) }
+    else if lend != 0 && prop.value.lendable() && (lend != LEND_WRITE || vm.core_appends(vm.core.regs[b].index, at)) {
+        vm.core.regs[a] = lent_text(at.record, at.slot, .Property)
+        vm.core.held.push(a)
+    } else { vm.core.regs[a] = prop.value.clone() }
     true
+}
+
+// Whether an own property can change in place. Anything unusual is left to
+// assign_member.
+priv fn Machine.core_appends(vm: Machine, base: u64, at: PlainSlot) -> bool {
+    if at.record != base || base < vm.prior_heap { return false }
+    let record = vm.heap[base]
+    record.extensible && !record.frozen && record.keys.is_empty() && record.private_store == std.u64.MAX && record.properties[at.slot].writable
 }
 
 @inline(never)
@@ -2071,6 +2147,82 @@ priv fn Machine.core_text(mut vm: Machine, at: u64) -> bool {
     vm.utf16_cache.len_known && !vm.utf16_cache.lent && vm.builtin_record("String.prototype").is_none()
 }
 
+// Lent texts. Strings own their bytes, so reading a variable copies them. The
+// register instead says where the text is, until user code could replace it.
+
+@derive(Copy, std.Eq)
+priv enum LentFrom { Local, Register, Property }
+
+// The collector does not read these fields of a pending value.
+@inline(always)
+priv fn lent_text(at: u64, slot: u64, from: LentFrom) -> Value {
+    Value { kind: Kind.Pending, realm: at, text_mark: slot.to_u32() + 1, null_prototype: from == LentFrom.Property, message_omitted: from == LentFrom.Register }
+}
+
+@inline(always)
+priv fn Value.lendable(v: Value) -> bool { v.kind == Kind.String && v.text.len() >= LEND_BYTES }
+@inline(always)
+priv fn Value.lent(v: Value) -> bool { v.kind == Kind.Pending && v.text_mark != 0 }
+@inline(always)
+priv fn Value.textual(v: Value) -> bool { v.kind == Kind.String || v.lent() }
+
+@inline(always)
+priv fn Value.lent_from(v: Value, at: u64) -> (u64, u64, LentFrom) {
+    if v.kind == Kind.String { return (at, 0, LentFrom.Register) }
+    (v.realm, v.text_mark.to_u64() - 1, if v.null_prototype { LentFrom.Property } else if v.message_omitted { LentFrom.Register } else { LentFrom.Local })
+}
+
+// Take the text of a register out of its place, and put it back.
+priv fn Machine.core_lift(mut vm: Machine, at: u64) -> (str, u32) {
+    let (i, slot, from) = vm.core.regs[at].lent_from(at)
+    let mark = match from {
+        .Local => vm.locals[i].slot.value.text_mark,
+        .Register => vm.core.regs[i].text_mark,
+        .Property => vm.heap[i].properties[slot].value.text_mark,
+    }
+    let text = match from {
+        .Local => std.mem.take(mut vm.locals[i].slot.value.text),
+        .Register => std.mem.take(mut vm.core.regs[i].text),
+        .Property => std.mem.take(mut vm.heap[i].properties[slot].value.text),
+    }
+    (text, mark)
+}
+
+priv fn Machine.core_lower(mut vm: Machine, at: u64, move text: str, mark: u32) {
+    let (i, slot, from) = vm.core.regs[at].lent_from(at)
+    match from {
+        .Local => { vm.locals[i].slot.value.text = move text; vm.locals[i].slot.value.text_mark = mark },
+        .Register => { vm.core.regs[i].text = move text; vm.core.regs[i].text_mark = mark },
+        .Property => { vm.heap[i].properties[slot].value.text = move text; vm.heap[i].properties[slot].value.text_mark = mark },
+    }
+}
+
+// The operation that wanted a lent text is done with it.
+@inline(always)
+priv fn Core.release(mut c: Core, at: u64) {
+    let last = c.held.len()
+    if last != 0 && c.held[last - 1] == at { c.held.truncate(last - 1) }
+}
+
+priv fn Machine.core_settle(mut vm: Machine, at: u64) {
+    if !vm.core.regs[at].lent() { return }
+    let (text, mark) = vm.core_lift(at)
+    let copy = Value { kind: Kind.String, text: text.clone(), text_mark: mark }
+    vm.core_lower(at, move text, mark)
+    vm.core.regs[at] = copy
+}
+
+// Copy all lent texts, before code runs that could replace them.
+@inline(never)
+fn Machine.core_keep(mut vm: Machine) {
+    while !vm.core.held.is_empty() {
+        let last = vm.core.held.len() - 1
+        let at = vm.core.held[last]
+        vm.core.held.truncate(last)
+        vm.core_settle(at)
+    }
+}
+
 @inline(never)
 priv fn Machine.core_index(mut vm: Machine, p: Program, a: u64, b: u64, c: u64, node: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if vm.core.regs[b].kind == Kind.String && vm.core.regs[c].kind == Kind.Number && vm.core_text(b) {
@@ -2088,6 +2240,8 @@ priv fn Machine.core_index(mut vm: Machine, p: Program, a: u64, b: u64, c: u64, 
 priv fn Machine.core_set_field(mut vm: Machine, p: Program, a: u64, b: u64, pc: u64, scope: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let op = vm.core.ops[pc]
     let node = op.node.to_u64()
+    // The text was appended where it is.
+    if vm.core.regs[b].lent() { vm.core.release(b); return }
     let base = vm.core.regs[a].index
     if op.flag && vm.core.regs[a].kind == Kind.Object && vm.core.regs[a].realm == vm.realm && base >= vm.prior_heap && base != vm.object_proto.index &&
         (vm.core.regs[a].text.is_empty() || vm.core.regs[a].text == "instance") {
@@ -2162,6 +2316,7 @@ priv fn Machine.core_direct(mut vm: Machine, p: Program, row: u64) -> u64 {
 @inline(never)
 priv fn Machine.core_push(mut vm: Machine, p: Program, u: u64, out: u64, row: u64, count: u64, node: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let n = p.nodes[node]
+    if !vm.core.held.is_empty() { vm.core_keep() }
     if vm.core.frames.len() >= CORE_DEPTH { fail Issue { line: n.line, message: "BloodJS recursion limit exceeded" } }
     vm.call_at(n)
     let dated = vm.date_times.len() != 0
@@ -2191,6 +2346,7 @@ priv fn Machine.core_push(mut vm: Machine, p: Program, u: u64, out: u64, row: u6
 // Every other call, with its arguments behind the receiver.
 @inline(never)
 priv fn Machine.core_invoke(mut vm: Machine, p: Program, a: u64, row: u64, count: u64, node: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if !vm.core.held.is_empty() { vm.core_keep() }
     let args = vm.argument_pool.pop() ?? Vec.with_capacity<Value>(count)
     defer { args.clear(); vm.argument_pool.push(move args) }
     for i in row + 2..row + 2 + count {
@@ -2283,7 +2439,7 @@ priv fn Machine.core_ask(mut vm: Machine, p: Program, pc: u64, base: u64, scope:
             }
             return true
         },
-        _ => return vm.core_unit_at(p, op, a, b, base + op.c.to_u64())?,
+        _ => return false,
     }
 }
 
@@ -2479,11 +2635,6 @@ priv fn Machine.core_rare(mut vm: Machine, p: Program, pc: u64, base: u64, scope
                 vm.parameter_properties(p, ctor, vm.core.regs[base + 1].clone(), frame.root)?
             }
         },
-        .Find => {
-            let i = vm.find_slot(scope, n.text)
-            let long = i != std.u64.MAX && vm.locals[i].slot.plain() && vm.locals[i].slot.value.kind == Kind.String && vm.locals[i].slot.value.text.len() >= 256
-            vm.core.set_number(a, if long { i.to_f64() } else { -1.0 })
-        },
         _ => fail Issue { line, message: "Unknown core operation" },
     }
 }
@@ -2508,10 +2659,4 @@ priv fn Machine.core_spread(mut vm: Machine, p: Program, a: u64, input: Value, l
         vm.charge(64 + (if call { item.text.len() } else { 0u64 }), line)?
         vm.heap[list].items.push(item)
     }
-}
-
-// Read a unit or a part of a string without copying all of it. Returns
-// whether that worked, then the general path after it is skipped.
-priv fn Machine.core_unit_at(mut vm: Machine, p: Program, op: CoreOp, a: u64, b: u64, c: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    false
 }
