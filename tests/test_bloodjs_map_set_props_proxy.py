@@ -73,6 +73,13 @@ class MapSetPropsAndProxy(unittest.TestCase):
                 const child = make(1), middle = make(2), top = make(3), proto = Object.getPrototypeOf(child);
                 Object.setPrototypeOf(middle, top); Object.setPrototypeOf(child, middle); top.extra = "own";
                 console.log(child.size, middle.size, top.size, child.has(0), child.has(1), child.extra, child.missing);
+                const between = Object.create(top);
+                Object.setPrototypeOf(child, Object.create(between));
+                console.log(child.size, child.has(1), child.extra);
+                try { console.log(between.size); } catch (error) { console.log(error.name, error.message.includes("incompatible receiver")); }
+                Object.defineProperty(between, "size", { configurable: true, get() { return this === child; } });
+                console.log(child.size);
+                Object.setPrototypeOf(child, middle);
                 Object.setPrototypeOf(top, new Proxy(proto, {}));
                 console.log(child.size, child.has(1), child.extra);
                 Object.defineProperty(middle, "size", { value: "own" });
@@ -80,7 +87,7 @@ class MapSetPropsAndProxy(unittest.TestCase):
             }
             Object.setPrototypeOf(Number.prototype, null); delete Number.prototype.toFixed;
             console.log(Number.prototype.toFixed, (1).toFixed);
-        """, "1 2 3 true false own undefined\n1 false own\nown\n" * 2 + "undefined undefined\n")
+        """, "1 2 3 true false own undefined\n1 false own\nTypeError true\ntrue\n1 false own\nown\n" * 2 + "undefined undefined\n")
 
     def test_collections_with_a_proxy_as_prototype(self):
         self.compare("""
