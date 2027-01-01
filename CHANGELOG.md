@@ -7,6 +7,7 @@
 - BloodJS collects garbage earlier and stores values, properties and objects in less memory.
 - BloodJS reads source files and searches, compares and trims text in blocks of 16 or 32 bytes. Large sources load with about 30% fewer instructions.
 - Two halves of a surrogate pair that meet through `join`, `concat`, `repeat`, `replace`, `replaceAll` or `String.raw` form one character in BloodJS.
+- Arrays, Maps and Sets in BloodJS follow a prototype set with `Object.setPrototypeOf` and methods added to or deleted from their prototypes. A call of a missing method throws the `TypeError` of Node.
 - Building needs Blood 0.0.30.
 
 ## 0.3.0

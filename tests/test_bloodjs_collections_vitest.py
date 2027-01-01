@@ -206,7 +206,9 @@ class BloodjsCollectionsVitestTest(unittest.TestCase):
             """,
         )
         weak_summary = self.run_bjs(["weak_errors.test.ts"], (0, 2, 0))
-        self.assertIn("Unsupported weak collection method", json.dumps(weak_summary))
+        self.assertEqual(len(weak_summary["errors"]), 2)
+        for error in weak_summary["errors"]:
+            self.assertIn("TypeError: (intermediate value).forEach is not a function", error)
 
         self.write(
             "infinite.test.ts",
