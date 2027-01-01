@@ -67,6 +67,21 @@ class MapSetPropsAndProxy(unittest.TestCase):
             console.log(Object.keys(mm).join(","), Object.hasOwn(mm, "add"), Object.hasOwn(mm, "size"));
         """, "2 1,2 3\n2 2\n1 false\nadd,remove true false\n")
 
+    def test_collections_with_a_collection_or_nothing_as_prototype(self):
+        self.compare("""
+            for (const make of [n => new Map(Array.from({ length: n }, (_, i) => [i, i])), n => new Set(Array(n).keys())]) {
+                const child = make(1), middle = make(2), top = make(3), proto = Object.getPrototypeOf(child);
+                Object.setPrototypeOf(middle, top); Object.setPrototypeOf(child, middle); top.extra = "own";
+                console.log(child.size, middle.size, top.size, child.has(0), child.has(1), child.extra, child.missing);
+                Object.setPrototypeOf(top, new Proxy(proto, {}));
+                console.log(child.size, child.has(1), child.extra);
+                Object.defineProperty(middle, "size", { value: "own" });
+                console.log(child.size);
+            }
+            Object.setPrototypeOf(Number.prototype, null); delete Number.prototype.toFixed;
+            console.log(Number.prototype.toFixed, (1).toFixed);
+        """, "1 2 3 true false own undefined\n1 false own\nown\n" * 2 + "undefined undefined\n")
+
     def test_collections_with_a_proxy_as_prototype(self):
         self.compare("""
             for (const make of [() => new Map([[1, 2]]), () => new Set([1])]) {

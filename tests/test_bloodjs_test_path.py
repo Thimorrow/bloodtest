@@ -153,6 +153,7 @@ class TestPath(unittest.TestCase):
         self.assertEqual(errors[0], errors[1])
         counts = [[data[key] for key in ("passed", "failed", "skipped")] for data in results]
         self.assertEqual(counts[0], counts[1])
+        self.assertEqual(counts[0][2], 0)
         return results[0]
 
     def test_callbacks_that_can_see_the_context_get_it(self):

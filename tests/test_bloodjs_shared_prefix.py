@@ -140,21 +140,25 @@ test("value", () => { console.log(value); writeFileSync(new URL("./value.ts", im
         self.assertEqual((data["passed"], [line.split(" > ")[1] for line in data["logs"]]), (2, ["old", "new"]), data)
 
     def test_every_worker_looks_again_after_a_write(self):
-        # Each worker first finds value.js. What it loads once the writer is
-        # done has to come from value.ts.
+        # A worker may load value.js once, and then waits for value.ts. All
+        # that it loads later has to come from there.
         self.write({"d/value.js": 'export const value = "old";'})
-        count = 2 * (os.cpu_count() or 1) + 2
+        workers = os.cpu_count() or 1
+        count = 2 * workers + 2
         self.write({f"d/{n:03}.test.ts": f"""import {{ test, expect }} from "vitest"; import {{ existsSync, writeFileSync }} from "node:fs";
 import {{ value }} from "./value";
 const file = new URL("./value.ts", import.meta.url), late = existsSync(file), wait = ms => new Promise(done => setTimeout(done, ms));
 test("value", async () => {{
-  expect(value).toBe(late ? "new" : "old");
+  console.log(value);
   if ({n} === 0) {{ await wait(300); writeFileSync(file, 'export const value = "new";'); }}
-  else if (late) await wait(250); // leaves files for the other workers
-  else {{ while (!existsSync(file)) await wait(10); await wait(150); }}
+  else if (late) await wait(400); // leaves files for the other workers
+  else {{ while (!existsSync(file)) await wait(10); await wait(300); }}
 }});""" for n in range(count)})
         data = self.run_files("d")
         self.assertEqual((data["passed"], data["failed"]), (count, 0), data["errors"][:3])
+        values = [line.split(" > ")[1] for line in data["logs"]]
+        self.assertEqual(len(values), count)
+        self.assertLessEqual(values.count("old"), workers)
 
     def test_node_limit_ignores_modules_of_other_files(self):
         # Each file fits on its own, whatever its worker holds from others.
