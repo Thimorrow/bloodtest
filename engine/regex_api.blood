@@ -118,12 +118,13 @@ priv fn Machine.validated_pattern(mut vm: Machine, source: Value, options: Value
     vm.charge(text.len(), line)?
     vm.spend_steps(text.len(), line)?
     // Escaping slashes and newlines can grow the exposed source.
-    let work = try { pattern_validation_work(text, line, flags, vm.large)? } catch {
+    let matcher = Value { kind: Kind.String, text, flags: flags.pack() }
+    let work = try { vm.pattern_work(matcher, line)? } catch {
         Issue { syntax: true, message, .. } => fail vm.node_error(line, "", message, "SyntaxError")?,
         issue => fail issue,
     }
     vm.spend_steps(work, line)?
-    Value { kind: Kind.String, text, flags: flags.pack() }
+    matcher
 }
 
 // Pattern values are copied into bindings. Keep the optional replacement
@@ -155,9 +156,10 @@ fn Machine.regexp_compile(mut vm: Machine, p: Program, receiver: Value, args: Ve
     receiver.clone()
 }
 
-fn Machine.pattern_code(mut vm: Machine, re: Value, line: u64) -> RegexCode fails { Issue } {
-    let recent = vm.recent_pattern(re.text, re.flags.open())
-    let code = if vm.recent_patterns[recent].code is .Some(known) { known.clone() } else {
+// Takes the code out of the recent patterns. Without keep_code the next
+// match gets another copy.
+priv fn Machine.compiled_pattern(mut vm: Machine, recent: u64, re: Value, line: u64) -> RegexCode fails { Issue } {
+    let code = if std.mem.take(mut vm.recent_patterns[recent].code) is .Some(known) { known } else {
         let key = "${if vm.large { "+" } else { "-" }}${re.flags.open().names()}/${re.text}"
         let code = if vm.regex_codes.get_cloned(key) is .Some(known) { known } else { compile_pattern(re.text, line, re.flags.open(), vm.large)? }
         let size = code.steps.len() + code.ranges.len() + code.words.len()
@@ -167,15 +169,53 @@ fn Machine.pattern_code(mut vm: Machine, re: Value, line: u64) -> RegexCode fail
                 vm.regex_steps += size
                 vm.regex_codes.insert(key, code.clone())
             }
-            vm.recent_patterns[recent].code = .Some(code.clone())
+            // Only the first match pays for the unused end of the tables.
+            code.spare = (code.ranges.cap() - code.ranges.len()) * 8 + (code.words.cap() - code.words.len()) * 4
+            code.ranges = code.ranges.clone()
+            code.words = code.words.clone()
+            code.place = PatternPlace { at: recent, turn: vm.recent_patterns[recent].turn }
         }
         code
     }
     code.line = line
+    code
+}
+
+// What validation of a constructed pattern costs. The first match then finds
+// the result in the cache, as does the next construction.
+priv fn Machine.pattern_work(mut vm: Machine, re: Value, line: u64) -> u64 fails { Issue } {
+    check_pattern_size(re.text, line, vm.large)?
+    let recent = vm.recent_pattern(re.text, re.flags.open())
+    if !vm.recent_patterns[recent].extended {
+        let sequence = vm.pattern_sequence(re, line)?
+        let work = sequence.range_work
+        vm.keep_sequence(move sequence)
+        return work
+    }
+    let code = vm.compiled_pattern(recent, re, line)?
+    let work = code.work
+    vm.keep_code(move code)
+    work
+}
+
+fn Machine.pattern_code(mut vm: Machine, re: Value, line: u64) -> RegexCode fails { Issue } {
+    let recent = vm.recent_pattern(re.text, re.flags.open())
+    vm.recent_code(recent, re, line)?
+}
+
+fn Machine.recent_code(mut vm: Machine, recent: u64, re: Value, line: u64) -> RegexCode fails { Issue } {
+    let code = vm.compiled_pattern(recent, re, line)?
+    let spare = code.spare
+    code.spare = 0
     // Each match still pays for a compilation, so the limits do not depend on the cache.
     vm.spend_steps(code.work + re.text.len(), line)?
-    if code.steps.len() * 96 + code.ranges.cap() * 8 + code.words.cap() * 4 > vm.bytes { fail Issue { line, message: "Regular expression allocation limit exceeded" } }
+    if code.steps.len() * 96 + code.ranges.cap() * 8 + code.words.cap() * 4 + spare > vm.bytes { fail Issue { line, message: "Regular expression allocation limit exceeded" } }
     code
+}
+
+fn Machine.keep_code(mut vm: Machine, move code: RegexCode) {
+    let place = code.place
+    if place.turn != 0 && vm.recent_patterns[place.at].turn == place.turn { vm.recent_patterns[place.at].code = .Some(code) }
 }
 
 // Keep positions in matcher units until materializing a string. Only the
@@ -247,6 +287,7 @@ priv fn Machine.match_indices(mut vm: Machine, doc: RegexText, slots: Vec<u64>, 
 priv fn Machine.match_array(mut vm: Machine, doc: RegexText, slots: Vec<u64>, code: RegexCode, line: u64, shared: Value = Value {}, has_indices: bool = false) -> Value fails { Issue } {
     let (data, groups) = vm.captures(doc, slots, code, line)?
     if shared.kind == Kind.Undefined { vm.charge(doc.text.len(), line)? }
+    data.properties.reserve(if has_indices { 4u64 } else { 3u64 })
     data.append_field("index", number(doc.position(slots[0]).to_f64()))
     data.append_field("input", if shared.kind == Kind.Import { shared.clone() }
         else { Value { kind: Kind.String, text: doc.text.to_owned() } })
@@ -255,7 +296,7 @@ priv fn Machine.match_array(mut vm: Machine, doc: RegexText, slots: Vec<u64>, co
     vm.record(Kind.Array, move data, line)?
 }
 
-fn Machine.regex_find(mut vm: Machine, doc: RegexText, code: RegexCode, re: Value, cursor: Option<f64> = .None, publish: bool = true) -> Option<Vec<u64>> fails { Issue } {
+fn Machine.regex_find(mut vm: Machine, doc: RegexText, mut code: RegexCode, re: Value, cursor: Option<f64> = .None, publish: bool = true) -> Option<Vec<u64>> fails { Issue } {
     let update = re.flags.open().global || re.flags.open().sticky
     let start = if update { doc.start(cursor ?? vm.heap[re.index].properties[0].value.number) } else { 0u64 }
     let result = code.search(doc, start, re.flags.open().sticky, mut vm)?
@@ -271,6 +312,7 @@ fn Machine.match_text(mut vm: Machine, text: str, re: Value, method: str, line: 
     vm.check_regex_input(text, line)?
     let doc = regex_input(text, re.flags.open())
     let code = vm.pattern_code(re, line)?
+    defer { vm.keep_code(move code) }
     if method == "search" {
         let .Some(hit) = code.search(doc, 0, re.flags.open().sticky, mut vm)? else { return number(-1.0) }
         vm.save_regexp(doc, hit, line)?
@@ -292,7 +334,7 @@ fn Machine.match_text(mut vm: Machine, text: str, re: Value, method: str, line: 
         if result.items.is_empty() { return Value { kind: Kind.Null } }
         return vm.record(Kind.Array, move result, line)?
     }
-    let .Some(hit) = vm.regex_find(doc, code, re, cursor)? else { return Value { kind: Kind.Null } }
+    let .Some(hit) = vm.regex_find(doc, mut code, re, cursor)? else { return Value { kind: Kind.Null } }
     vm.match_array(doc, hit, code, line, Value {}, re.flags.open().has_indices)?
 }
 
@@ -306,7 +348,8 @@ fn Machine.regexp_native_next(mut vm: Machine, iterator: Value, line: u64) -> Op
     vm.check_regex_input(subject.text, line)?
     let doc = regex_input(subject.text, re.flags.open())
     let code = vm.pattern_code(re, line)?
-    let .Some(hit) = vm.regex_find(doc, code, re, .None, false)? else {
+    defer { vm.keep_code(move code) }
+    let .Some(hit) = vm.regex_find(doc, mut code, re, .None, false)? else {
         vm.heap[iterator.index].items.clear()
         return .None
     }
@@ -335,6 +378,7 @@ fn Machine.split_groups(mut vm: Machine, text: str, re: Value, limit: u64, line:
     vm.check_regex_input(text, line)?
     let doc = regex_input(text, re.flags.open())
     let code = vm.pattern_code(re, line)?
+    defer { vm.keep_code(move code) }
     let items: Vec<Value> = []
     if text.is_empty() && code.search(doc, 0, true, mut vm)? is .Some(hit) {
         vm.save_regexp(doc, hit, line)?

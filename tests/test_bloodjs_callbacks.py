@@ -166,6 +166,16 @@ class Callbacks(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn("4 passed", run.stdout + run.stderr)
 
+    def test_dates_that_were_set(self):
+        self.check("""
+            const days = [3, 1, 2].map(n => new Date(n));
+            const held = days.slice();
+            days.forEach((d, i) => { const x = i; held[x].setTime(d.getTime() * 10); });
+            console.log(days.map(d => { const t = d.getTime(); return t; }).join(), held.map(d => { return +d; }).join());
+            console.log(days.sort((a, b) => { const d = a - b; return d; }).map(Number).join());
+            console.log(days.filter(d => { const big = d > 15; return big; }).length, days.reduce((n, d) => { const t = n + +d; return t; }, 0));
+        """, ["30,10,20 30,10,20", "10,20,30", "2 60"])
+
     def test_call_position_of_later_elements(self):
         self.check(r"""
 function other(x) { return x + 1; }
