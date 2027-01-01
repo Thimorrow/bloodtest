@@ -315,12 +315,17 @@ priv fn FileGraph.join(mut graph: FileGraph, from: u64, to: u64) {
 }
 
 // Link a file exactly like run_file, but never run it.
-pub fn file_graph(path: str, options: TestOptions) -> FileGraph needs { std.sys.Fs } {
+pub fn file_graph(path: str, options: TestOptions) -> FileGraph needs { std.sys.Fs, std.sys.Threads } {
+    let compiler = start_plugins(!options.config.components.is_empty())
+    let plugins = plugin_sink(compiler)
     let api = options.registration_api(path)
-    let loader = LoadOptions { environment: false, test_entry: true, config: options.config.clone(), mocha_entry: options.mocha, jest: api == "jest", bun: api == "bun",
+    let loader = LoadOptions { plugins, environment: false, test_entry: true, config: options.config.clone(), mocha_entry: options.mocha, jest: api == "jest", bun: api == "bun",
         pngjs: options.pngjs, large: options.large || !options.hybrid, deep: options.stack_units > stack_units(POOL_STACK_BYTES) }
     let inputs = LoadInputs {}
-    let program = try { load_entry_tracked(path, loader, mut inputs)? } catch { e => return FileGraph { error: e.description() } }
+    let loaded = try { load_entry_tracked(path, loader, mut inputs)? }
+    let problem = stop_plugins(move compiler)
+    let program = try { loaded? } catch { e => return FileGraph { error: e.description() } }
+    if !problem.is_empty() { return FileGraph { error: problem } }
     let graph = FileGraph {
         manifests: program.watch_manifests.clone(), candidates: program.watch_candidates.clone(),
         packages: program.watch_packages.clone(), globs: program.globs.clone(),
@@ -392,7 +397,7 @@ struct FileQueue<T> { files: Vec<(str, TestOptions)>, next: u64 = 0, reports: Ve
 // as the tests nest, so neither `ulimit -s` nor the 8 MiB of a pool thread
 // decides how deep they can recurse. The thread serves many files, because
 // starting one costs as much as a small test file.
-linear struct FileWorker<T> { queue: std.sync.Shared<std.sync.Mutex<FileQueue<T>>>, parsed: Option<std.sync.Shared<std.sync.Mutex<ParsedModules>>> }
+linear struct FileWorker<T> { plugins: Option<std.sync.Sink<ComponentRequest>>, queue: std.sync.Shared<std.sync.Mutex<FileQueue<T>>>, parsed: Option<std.sync.Shared<std.sync.Mutex<ParsedModules>>> }
 
 priv fn FileWorker.take<T: std.Portable>(worker: FileWorker<T>, stack: u64) -> Option<(u64, str, TestOptions)> {
     worker.queue.with_mutex { mut queue =>
@@ -414,8 +419,13 @@ priv fn FileWorker.modules<T: std.Portable>(worker: FileWorker<T>) -> Option<vie
     if worker.parsed is .Some(shared) { .Some(shared) } else { .None }
 }
 
+priv fn FileWorker.compiler<T: std.Portable>(worker: FileWorker<T>) -> Option<view std.sync.Sink<ComponentRequest>> {
+    if worker.plugins is .Some(sink) { .Some(sink) } else { .None }
+}
+
 priv fn FileWorker.release<T: std.Portable>(move worker: FileWorker<T>) {
-    let FileWorker { queue, parsed } = move worker
+    let FileWorker { queue, parsed, plugins } = move worker
+    if move plugins is .Some(requests) { std.sync.Sink.release(move requests) }
     std.sync.Shared.release_mutex(move queue)
     match move parsed { .Some(shared) => release_modules(move shared), .None => {} }
 }
@@ -435,14 +445,15 @@ priv fn on_deep_stack<A: ?Discard + std.Portable, T: std.Portable>(move arg: A, 
     }
 }
 
-priv fn on_workers<T: std.Portable + std.Storable>(move files: Vec<(str, TestOptions)>, serial: bool, parsed: Option<view std.sync.Shared<std.sync.Mutex<ParsedModules>>>, work: (move (FileWorker<T>, u64)) -> bool) -> Vec<T> needs { std.tasks.Tasks, std.sys.Threads } {
+priv fn on_workers<T: std.Portable + std.Storable>(move files: Vec<(str, TestOptions)>, serial: bool, parsed: Option<view std.sync.Shared<std.sync.Mutex<ParsedModules>>>, work: (move (FileWorker<T>, u64)) -> bool) -> (Vec<T>, str) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Threads } {
+    let plugins = start_plugins(for file in files { if !file.1.config.components.is_empty() { break true } } else { false })
     let width = if serial { 1u64 } else { std.num.min(files.len(), std.tasks.Tasks.width()) }
     let reports: Vec<Option<T>> = []
     for _ in files { reports.push(.None) }
     let queue = std.sync.Shared.new_mutex(FileQueue { files: move files, reports })
     let threads = Vec.new_linear<std.sys.Thread<bool>>()
     for _ in 0..width {
-        let worker = FileWorker { queue: queue.share(), parsed: if parsed is .Some(shared) { .Some(shared.share()) } else { .None } }
+        let worker = FileWorker { plugins: if plugins is .Some(running) { .Some(running.requests.share()) } else { .None }, queue: queue.share(), parsed: if parsed is .Some(shared) { .Some(shared.share()) } else { .None } }
         match on_deep_stack(move worker, work) { .Ok(thread) => threads.push_linear(move thread), .Err(_) => {} }
     }
     Vec.drain_with(move threads) { move thread => let _ = std.sys.Thread.join(move thread) }
@@ -450,27 +461,34 @@ priv fn on_workers<T: std.Portable + std.Storable>(move files: Vec<(str, TestOpt
     std.sync.Shared.release_mutex(move queue)
     let result: Vec<T> = []
     for report in move done { if move report is .Some(value) { result.push(value) } }
-    result
+    (result, stop_plugins(move plugins))
 }
 
 // The hybrid mode declines a file it cannot run before any initializer. Its
 // smaller limits leave heavy files to JavaScriptCore.
 pub fn interpret_files(move files: Vec<(str, TestOptions)>, parsed: Option<view std.sync.Shared<std.sync.Mutex<ParsedModules>>> = .None, serial: bool = false) -> Vec<Option<FileReport>> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Threads } {
-    on_workers(move files, serial, parsed, { move input =>
+    let (reports, problem) = on_workers(move files, serial, parsed, { move input =>
         let (worker, stack): (FileWorker<Option<FileReport>>, u64) = move input
         while worker.take(stack) is .Some(file) {
             let (at, path, options) = file
-            let report: Option<FileReport> = if options.hybrid { try_file(path, options, worker.modules()) } else { .Some(run_file(path, options, worker.modules())) }
+            let report: Option<FileReport> = if options.hybrid { try_file(path, options, worker.modules(), worker.compiler()) } else { .Some(run_file(path, options, worker.modules(), worker.compiler())) }
             worker.put(at, if move report is .Some(kept) { .Some((move kept).for_run(options.once)) } else { .None })
         }
         worker.release()
         true
     })
+    if !problem.is_empty() && !reports.is_empty() {
+        let report = std.mem.replace(mut reports[0], .None) ?? FileReport {}
+        report.failed += 1
+        report.errors.push(problem)
+        reports[0] = .Some(report)
+    }
+    reports
 }
 
-priv fn run_file(path: str, options: TestOptions, parsed: Option<view std.sync.Shared<std.sync.Mutex<ParsedModules>>>) -> FileReport needs { std.sys.Fs, std.sys.Clock } {
+priv fn run_file(path: str, options: TestOptions, parsed: Option<view std.sync.Shared<std.sync.Mutex<ParsedModules>>>, plugins: Option<view std.sync.Sink<ComponentRequest>>) -> FileReport needs { std.sys.Fs, std.sys.Clock } {
     let api = options.registration_api(path)
-    let loader = LoadOptions { test_entry: true, config: options.config.clone(), mocha_entry: options.mocha, jest: api == "jest", bun: api == "bun",
+    let loader = LoadOptions { plugins, test_entry: true, config: options.config.clone(), mocha_entry: options.mocha, jest: api == "jest", bun: api == "bun",
         pngjs: options.pngjs, large: options.large || !options.hybrid, deep: options.stack_units > stack_units(POOL_STACK_BYTES), parsed }
     let report = CaseFile {}
     if options.report_cases { report.file = path.clone() }
@@ -531,9 +549,9 @@ priv fn safe_process_access(nodes: Vec<Node>) -> bool {
 
 // Only decline before running module initializers. Once evaluation starts,
 // every error is final, even an unsupported operation in a callback.
-priv fn try_file(path: str, options: TestOptions, parsed: Option<view std.sync.Shared<std.sync.Mutex<ParsedModules>>>) -> Option<FileReport> needs { std.sys.Fs, std.sys.Clock } {
+priv fn try_file(path: str, options: TestOptions, parsed: Option<view std.sync.Shared<std.sync.Mutex<ParsedModules>>>, plugins: Option<view std.sync.Sink<ComponentRequest>>) -> Option<FileReport> needs { std.sys.Fs, std.sys.Clock } {
     let api = options.registration_api(path)
-    let loader = LoadOptions { environment: false, test_entry: true, config: options.config.clone(), mocha_entry: options.mocha, jest: api == "jest", bun: api == "bun",
+    let loader = LoadOptions { plugins, environment: false, test_entry: true, config: options.config.clone(), mocha_entry: options.mocha, jest: api == "jest", bun: api == "bun",
         pngjs: options.pngjs, large: options.large || !options.hybrid, deep: options.stack_units > stack_units(POOL_STACK_BYTES), parsed }
     let program = try { load_entry(path, loader)? } catch { Issue { .. } => return .None }
     if program.dom || !ava_supported(program) || !mocks_supported(program) { return .None }
@@ -596,9 +614,9 @@ priv fn try_file(path: str, options: TestOptions, parsed: Option<view std.sync.S
     })
 }
 
-priv fn Results.run_path(mut r: Results, mut report: CaseFile, path: str, options: TestOptions, parsed: Option<view std.sync.Shared<std.sync.Mutex<ParsedModules>>>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn Results.run_path(mut r: Results, mut report: CaseFile, path: str, options: TestOptions, parsed: Option<view std.sync.Shared<std.sync.Mutex<ParsedModules>>>, plugins: Option<view std.sync.Sink<ComponentRequest>>) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let api = options.registration_api(path)
-    let loader = LoadOptions { test_entry: true, config: options.config.clone(), mocha_entry: options.mocha, jest: api == "jest", bun: api == "bun",
+    let loader = LoadOptions { plugins, test_entry: true, config: options.config.clone(), mocha_entry: options.mocha, jest: api == "jest", bun: api == "bun",
         pngjs: options.pngjs, large: options.large || !options.hybrid, deep: options.stack_units > stack_units(POOL_STACK_BYTES), parsed }
     let name = options.config.name
     let prefix = if name.is_empty() { "$path > " } else { "[$name] $path > " }
@@ -636,18 +654,19 @@ priv fn Results.run_group(mut r: Results, mut details: Vec<CaseFile>, files: Vec
     // in order within a file and aggregate reports in discovery order.
     let queued: Vec<(str, TestOptions)> = []
     for path in files { queued.push((path.clone(), options.clone())) }
-    let reports: Vec<PathReport> = on_workers(move queued, options.serial, parsed, { move input =>
+    let (reports, problem) = on_workers(move queued, options.serial, parsed, { move input =>
         let (worker, stack): (FileWorker<PathReport>, u64) = move input
         while worker.take(stack) is .Some(file) {
             let (at, path, chosen) = file
             let result = Results {}
             let report = CaseFile {}
-            let pending = result.run_path(mut report, path, chosen, worker.modules())
+            let pending = result.run_path(mut report, path, chosen, worker.modules(), worker.compiler())
             worker.put(at, PathReport { result, pending, report })
         }
         worker.release()
         true
     })
+    if !problem.is_empty() { r.failure(problem) }
     for row in move reports {
         let PathReport { result: item, pending, report } = row
         if options.report_cases { details.push(report) }

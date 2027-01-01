@@ -16,7 +16,6 @@ pub linear struct ParsedModules {
     bytes: u64,
     babel: Map<str, BabelFiles>,
     babel_turn: std.sync.Shared<std.sync.Mutex<bool>>,
-    components: Components,
 }
 
 // Bounds the retained syntax trees. Later modules are parsed every time.
@@ -28,7 +27,7 @@ priv const SHARED_BYTES: u64 = 16777216
 
 fn ParsedModules.new() -> ParsedModules {
     ParsedModules { slots: Map.new<str, u64>(), entries: Vec.new_linear<std.sync.Shared<ParsedModule>>(), nodes: 0, program_bytes: 0,
-        sources: Map.new<str, SourceText>(), bytes: 0, babel: Map.new<str, BabelFiles>(), babel_turn: std.sync.Shared.new_mutex(true), components: Components {} }
+        sources: Map.new<str, SourceText>(), bytes: 0, babel: Map.new<str, BabelFiles>(), babel_turn: std.sync.Shared.new_mutex(true) }
 }
 
 pub fn shared_modules() -> std.sync.Shared<std.sync.Mutex<ParsedModules>> { std.sync.Shared.new_mutex(ParsedModules.new()) }
@@ -153,8 +152,15 @@ fn Loader.parse_module(loader: Loader, path: str, source: str, typed: bool) -> (
     if path == loader.test_entry { return loader.parse_source(path, source, typed, candidate)? }
     let jsx = loader.config.jsx
     let key = "$path\0$typed$candidate${loader.large}${loader.bun}${loader.jest}${loader.config.root.is_empty()}${loader.config.drop_type_fields}\0${jsx.factory}\0${jsx.fragment}\0${jsx.source}"
+    if cached_tree(shared, key, source) is .Some(found) { return found }
+    let result = loader.parse_source(path, source, typed, candidate)?
+    shared.with_mutex { mut parsed => parsed.add(key, source, result.0, result.1) }
+    result
+}
+
+priv fn cached_tree(shared: std.sync.Shared<std.sync.Mutex<ParsedModules>>, key: str, source: str) -> Option<(Program, bool)> {
     // Hold the lock only to find the entry. Copy the tree without it.
-    let hit: Option<(Program, bool)> = match shared.with_mutex({ parsed => parsed.find(key) }) {
+    match shared.with_mutex({ parsed => parsed.find(key) }) {
         .Some(entry) => {
             defer { std.sync.Shared.release(move entry) }
             entry.with { module =>
@@ -163,10 +169,31 @@ fn Loader.parse_module(loader: Loader, path: str, source: str, typed: bool) -> (
         },
         .None => .None,
     }
-    if hit is .Some(found) { return found }
-    let result = loader.parse_source(path, source, typed, candidate)?
-    shared.with_mutex { mut parsed => parsed.add(key, source, result.0, result.1) }
-    result
+}
+
+// require() parses a script with its own grammar. Cache only plain JS under
+// a separate key, before linking rewrites node indices and source spans.
+// Re-read package metadata and re-link the edges for every isolated file.
+fn Loader.parse_required(loader: Loader, path: str, source: str, typed: bool, origin: RequireOrigin) -> Option<Program> needs { std.sys.Fs } fails { Issue } {
+    let jsx = jsx_source(path)
+    let key = if !typed && !jsx && !ts_extension(path) && loader.parsed.is_some() {
+        let config = loader.config.jsx
+        "require\0$path\0${loader.large}${loader.deep}${loader.config.drop_type_fields}\0${config.factory}\0${config.fragment}\0${config.source}"
+    } else { "" }
+    if !key.is_empty() && loader.parsed is .Some(shared) && cached_tree(shared, key, source) is .Some(found) { return .Some(found.0) }
+    let jsx_config = loader.config.jsx.clone()
+    let tokens = if jsx { tokenize_jsx(source, typed, mut jsx_config)? }
+        else { tokenize(source, if typed { LexMode.TypeScript } else { LexMode.JavaScript })? }
+    let decorators = loader.decorator_mode(path, tokens)?
+    let parser = Parser { tokens, typed, flow: typed && !ts_extension(path), jsx, jsx_config, jsx_script: jsx, large: loader.large, deep: loader.deep, drop_type_fields: loader.config.drop_type_fields, decorators }
+    let empty = parser.empty_export()
+    if empty && !(origin is .Mock) { return .None }
+    let file = parser.program(source)?
+    if empty || !commonjs_script(file) { return .None }
+    if !key.is_empty() && loader.parsed is .Some(shared) {
+        shared.with_mutex { mut parsed => parsed.add(key, source, file, false) }
+    }
+    .Some(file)
 }
 
 // The same inode with the same size and nanosecond change time still holds
@@ -283,5 +310,24 @@ test "modules still parse once the shared byte budget is spent" {
         assert shared.with_mutex({ parsed => parsed.program_bytes }) == PARSED_BYTES
         // Entries from before the limit are still found.
         assert loader.parse_module("/a.mjs", "export default 'one';", false)?.0.nodes[0].text == "one"
+    }
+}
+
+test "required scripts reuse only an unlinked tree with matching source and grammar" {
+    let shared = shared_modules()
+    defer release_modules(move shared)
+    let loader = Loader { parsed: .Some(shared) }
+    provide { std.sys.MemFs } {
+        let path = "/shared.js"
+        let source = "module.exports = 'one';"
+        let .Some(first) = loader.parse_required(path, source, false, .Local)? else { assert false; return }
+        first.nodes[first.modules[0].body].text = "/linked"
+        let .Some(second) = loader.parse_required(path, source, false, .Local)? else { assert false; return }
+        assert second.nodes[second.modules[0].body].text != "/linked"
+        assert shared.with_mutex({ parsed => parsed.entries.len() }) == 1
+        let changed = loader.parse_required(path, "export {};", false, .Local)?
+        assert changed.is_none()
+        let _ = loader.parse_module(path, source, false)?
+        assert shared.with_mutex({ parsed => parsed.entries.len() }) == 2
     }
 }

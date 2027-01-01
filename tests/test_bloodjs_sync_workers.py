@@ -1,5 +1,6 @@
 """Packages that call asynchronous code synchronously block in Atomics.wait while a worker thread answers."""
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -356,6 +357,38 @@ false MessagePort
     def test_wait_ends_when_the_engine_gives_up(self):
         for wait in ("Atomics.wait(cells, 0, 0);", "Atomics.wait(cells, 0, 0, 15000);"):
             self.stops("process.binding('unknown'); while (true) {}", "Worker thread: ", wait)
+
+    def test_jest_synchronous_worker_reply_and_explicit_deadline(self):
+        # Jest 30 runs its implicit timeout as a timer. It cannot interrupt
+        # a synchronous request, even when the response takes over 5 seconds.
+        source = """
+            const { Worker } = require("node:worker_threads");
+            function request(delay) {
+              const flag = new Int32Array(new SharedArrayBuffer(4));
+              const worker = new Worker(`
+                const { flag, delay } = require("node:worker_threads").workerData;
+                setTimeout(() => { Atomics.store(flag, 0, 1); Atomics.notify(flag, 0); }, delay);
+              `, {eval: true, workerData: {flag, delay}});
+              Atomics.wait(flag, 0, 0, 15000);
+              expect(Atomics.load(flag, 0)).toBe(1);
+            }
+            test("sync", () => request(5200));
+            test("explicit", () => request(1500), 100);
+            test("next", () => expect(2 + 2).toBe(4));
+        """
+        with TemporaryDirectory() as tmp:
+            (Path(tmp) / "wait.test.js").write_text(source, encoding="utf-8")
+            proc = subprocess.run([ROOT / "bloodtest", "--blood", "--framework", "jest",
+                                   "--json", "--test-ids", "wait.test.js"], cwd=tmp,
+                                  env={"HOME": tmp, "PATH": "", "TMPDIR": tmp},
+                                  capture_output=True, text=True, timeout=30)
+            report = json.loads(proc.stdout)
+            self.assertEqual(proc.returncode, 1, report)
+            self.assertEqual(report["engine"], "bloodjs")
+            self.assertEqual([(t["titles"], t["status"]) for t in report["tests"]],
+                             [(["sync"], "passed"), (["explicit"], "failed"), (["next"], "passed")])
+            self.assertEqual(len(report["errors"]), 1)
+            self.assertIn("Jest callback timed out after 100ms", report["errors"][0])
 
     def test_wait_counts_against_the_test_timeout(self):
         source = """

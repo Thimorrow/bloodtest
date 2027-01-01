@@ -1,0 +1,335 @@
+namespace bloodjs
+
+// Unary predicates can follow a tree much deeper than a leaf plan can
+// recurse. Compile their boolean expressions to branches and use an explicit
+// stack of return addresses. No user code, writes or escaping objects are
+// allowed. An unproven read hands the entire call back to the interpreter.
+@derive(Copy, std.Eq)
+priv enum PredicateOp {
+    Literal, Type, StringType, ObjectType, Equal, Has, IsArray, Finite, Integer, Recur,
+    And, Or, Not, Start, Add, Count,
+}
+
+priv struct PredicateStep {
+    op: PredicateOp, jump: u64 = 0, invert: bool = false,
+    field: str = "", literal: Value = Value {},
+}
+
+struct Predicate {
+    steps: Vec<PredicateStep> = [],
+    callee: str = "",
+    array: bool = false, number: bool = false, reduce: bool = false, uses_undefined: bool = false,
+}
+
+priv fn single_return(p: Program, id: u64) -> Option<u64> {
+    let body = p.nodes[id]
+    if !(body.form is .Block | .PlainBlock) || body.children.len() != 1 { return .None }
+    let result = p.nodes[body.children[0]]
+    if result.form != Form.Return || result.children.len() != 1 { return .None }
+    .Some(result.children[0])
+}
+
+fn recursive_predicate(p: Program, body: u64, param: str) -> Option<Predicate> {
+    let root = single_return(p, body) ?? return .None
+    let code = Predicate {}
+    if !code.alternatives(p, root, param) || code.callee.is_empty() { return .None }
+    .Some(code)
+}
+
+// A sequence of alternatives often repeats the same guards. Share only
+// a common prefix, keeping the order of the first reads. If any read could
+// be observable it abandons the plan before the first arm completes.
+priv fn predicate_terms(p: Program, id: u64, op: BinOp, mut out: Vec<u64>) {
+    let n = p.nodes[id]
+    if n.form != Form.Binary || n.binop != op { out.push(id); return }
+    predicate_terms(p, n.children[0], op, mut out)
+    predicate_terms(p, n.children[1], op, mut out)
+}
+
+priv fn same_condition(p: Program, a: u64, b: u64) -> bool {
+    let x = p.nodes[a]
+    let y = p.nodes[b]
+    if x.op != y.op || x.text != y.text || x.optional != y.optional || x.children.len() != y.children.len() { return false }
+    if !(x.form is .Binary | .Unary | .Method | .Member | .Name | .String | .Number | .Null | .Bool) { return false }
+    for i in 0..x.children.len() { if !same_condition(p, x.children[i], y.children[i]) { return false } }
+    true
+}
+
+priv fn Predicate.alternatives(mut code: Predicate, p: Program, root: u64, param: str) -> bool {
+    if p.nodes[root].binop != BinOp.Or { return code.condition(p, root, param, false) }
+    let arms: Vec<u64> = []
+    predicate_terms(p, root, BinOp.Or, mut arms)
+    let terms: Vec<Vec<u64>> = []
+    let shared = std.u64.MAX
+    for arm in arms {
+        let parts: Vec<u64> = []
+        predicate_terms(p, arm, BinOp.And, mut parts)
+        shared = std.num.min(shared, parts.len() - 1)
+        if !terms.is_empty() {
+            for i in 0..shared {
+                if !same_condition(p, terms[0][i], parts[i]) { shared = i; break }
+            }
+        }
+        if shared == 0 { return code.condition(p, root, param, false) }
+        terms.push(parts)
+    }
+    let done: Vec<u64> = []
+    for i in 0..shared {
+        if !code.condition(p, terms[0][i], param, false) { return false }
+        done.push(code.steps.len())
+        code.steps.push(PredicateStep { op: PredicateOp.And })
+    }
+    for i in 0..terms.len() {
+        let exits: Vec<u64> = []
+        for j in shared..terms[i].len() {
+            if j != shared {
+                exits.push(code.steps.len())
+                code.steps.push(PredicateStep { op: PredicateOp.And })
+            }
+            if !code.condition(p, terms[i][j], param, false) { return false }
+        }
+        for index in exits { code.steps[index].jump = code.steps.len() }
+        if i + 1 != terms.len() {
+            done.push(code.steps.len())
+            code.steps.push(PredicateStep { op: PredicateOp.Or })
+        }
+    }
+    for index in done { code.steps[index].jump = code.steps.len() }
+    true
+}
+
+// An empty field denotes the argument itself.
+priv fn predicate_source(p: Program, id: u64, param: str) -> Option<str> {
+    let n = p.nodes[id]
+    if n.form == Form.Name && n.text == param { return .Some("") }
+    if n.form != Form.Member || n.optional || n.text.is_empty() || n.text.starts_with("\0") { return .None }
+    let owner = p.nodes[n.children[0]]
+    if owner.form != Form.Name || owner.text != param { return .None }
+    .Some(n.text.clone())
+}
+
+priv fn Predicate.condition(mut code: Predicate, p: Program, id: u64, param: str, reducing: bool) -> bool {
+    let n = p.nodes[id]
+    if n.optional { return false }
+    let step = PredicateStep { op: PredicateOp.Literal }
+    match n.form {
+        .Bool => step.invert = n.text == "false",
+        .Unary if n.text == "!" => {
+            if !code.condition(p, n.children[0], param, reducing) { return false }
+            step.op = PredicateOp.Not
+        },
+        .Binary if n.binop is .And | .Or => {
+            if !code.condition(p, n.children[0], param, reducing) { return false }
+            let at = code.steps.len()
+            code.steps.push(PredicateStep { op: if n.binop == BinOp.And { PredicateOp.And } else { PredicateOp.Or } })
+            if !code.condition(p, n.children[1], param, reducing) { return false }
+            code.steps[at].jump = code.steps.len()
+            return true
+        },
+        .Binary if n.text == "in" => {
+            let key = p.nodes[n.children[0]]
+            if key.form != Form.String || key.text.starts_with("\0") { return false }
+            step.op = PredicateOp.Has
+            step.literal = string(key.text)
+            step.field = predicate_source(p, n.children[1], param) ?? return false
+        },
+        .Binary if n.binop is .StrictEq | .StrictNe => {
+            let left = p.nodes[n.children[0]]
+            let right = p.nodes[n.children[1]]
+            step.invert = n.binop == BinOp.StrictNe
+            if left.form == Form.Unary && left.text == "typeof" && right.form == Form.String {
+                step.op = match right.text { "string" => PredicateOp.StringType, "object" => PredicateOp.ObjectType, _ => PredicateOp.Type }
+                step.field = predicate_source(p, left.children[0], param) ?? return false
+                step.literal = string(right.text)
+            } else if !reducing && left.form == Form.Method && right.form == Form.Number {
+                if !code.tally(p, left, param) { return false }
+                step.op = PredicateOp.Count
+                step.literal = number(right.numeric)
+            } else {
+                step.op = PredicateOp.Equal
+                step.field = predicate_source(p, n.children[0], param) ?? return false
+                step.literal = match right.form {
+                    .Name if right.text == "undefined" && param != "undefined" => { code.uses_undefined = true; Value {} },
+                    .Null => Value { kind: Kind.Null }, .String => string(right.text),
+                    .Number => number(right.numeric), .Bool => boolean(right.text == "true"),
+                    _ => return false,
+                }
+            }
+        },
+        .Method if n.children.len() == 2 => {
+            let method = p.nodes[n.children[0]]
+            if method.form != Form.Member || method.optional { return false }
+            let owner = p.nodes[method.children[0]]
+            if owner.form != Form.Name || owner.text == param { return false }
+            if owner.text == "Array" && method.text == "isArray" {
+                code.array = true
+                step.op = PredicateOp.IsArray
+            } else if owner.text == "Number" && (method.text is "isFinite" | "isInteger") {
+                code.number = true
+                step.op = if method.text == "isInteger" { PredicateOp.Integer } else { PredicateOp.Finite }
+            } else { return false }
+            step.field = predicate_source(p, n.children[1], param) ?? return false
+        },
+        .Call if n.children.len() == 2 => {
+            let name = p.nodes[n.children[0]]
+            if name.form != Form.Name || name.text == param || (name.text is "arguments" | "eval") ||
+                (!code.callee.is_empty() && code.callee != name.text) { return false }
+            code.callee = name.text.clone()
+            step.op = PredicateOp.Recur
+            step.field = predicate_source(p, n.children[1], param) ?? return false
+            if step.field.is_empty() { return false }
+        },
+        _ => return false,
+    }
+    code.steps.push(step)
+    true
+}
+
+// Fuse a dense literal of booleans and a numeric counting reduction. The
+// callback may only test the current boolean and increment its own argument.
+// It cannot expose the array or observe when the additions take place.
+priv fn Predicate.tally(mut code: Predicate, p: Program, call: Node, param: str) -> bool {
+    if call.optional || call.children.len() != 3 { return false }
+    let method = p.nodes[call.children[0]]
+    let fn_node = p.nodes[call.children[1]]
+    let initial = p.nodes[call.children[2]]
+    if method.form != Form.Member || method.optional || method.text != "reduce" || initial.form != Form.Number ||
+        fn_node.op != "arrow" || !fn_node.simple_params || fn_node.children.len() < 3 { return false }
+    let list = p.nodes[method.children[0]]
+    if list.form != Form.Array { return false }
+    let sum = p.nodes[fn_node.children[0]].text
+    let item = p.nodes[fn_node.children[1]].text
+    let root = single_return(p, fn_node.children[fn_node.children.len() - 1]) ?? return false
+    let choice = p.nodes[root]
+    if choice.form != Form.Ternary { return false }
+    let increment = p.nodes[choice.children[1]]
+    let keep = p.nodes[choice.children[2]]
+    if keep.form != Form.Name || keep.text != sum || !(increment.form is .PrefixUpdate | .Binary) { return false }
+    let base = p.nodes[increment.children[0]]
+    if base.form != Form.Name || base.text != sum { return false }
+    if increment.form == Form.Binary {
+        let amount = p.nodes[increment.children[1]]
+        if increment.binop != BinOp.Add || amount.form != Form.Number || amount.numeric != 1.0 { return false }
+    } else if increment.text != "++" { return false }
+    let condition = p.nodes[choice.children[0]]
+    let invert = false
+    if condition.form == Form.Binary && (condition.binop is .StrictEq | .StrictNe) {
+        let value = p.nodes[condition.children[0]]
+        let expected = p.nodes[condition.children[1]]
+        if value.form != Form.Name || value.text != item || expected.form != Form.Bool { return false }
+        invert = (expected.text == "false") != (condition.binop == BinOp.StrictNe)
+    } else if condition.form != Form.Name || condition.text != item { return false }
+    code.reduce = true
+    code.steps.push(PredicateStep { op: PredicateOp.Start, literal: number(initial.numeric) })
+    for child in list.children {
+        if !code.condition(p, child, param, true) { return false }
+        code.steps.push(PredicateStep { op: PredicateOp.Add, invert })
+    }
+    true
+}
+
+// Other builtins can have been materialized independently of these methods.
+fn Machine.original_method(vm: Machine, owner: str, key: str) -> bool {
+    if vm.builtin_spies.is_empty() { return true }
+    if vm.builtin_spies.contains("$owner.$key") { return false }
+    let record = vm.builtin_record(owner) ?? return true
+    !vm.heap[record].removed.contains(key) && vm.heap[record].property(key).is_none()
+}
+
+fn Machine.predicate_builtin(vm: Machine, outer: u64, name: str) -> bool {
+    if vm.global_owner(name).is_some() || vm.stubbed.property(name).is_some() { return false }
+    let i = vm.local_slot(0, name)
+    i != std.u64.MAX && i == vm.find_slot(outer, name) && vm.locals[i].slot.value.kind == Kind.Builtin &&
+        vm.locals[i].slot.value.text == name && vm.locals[i].slot.value.realm == vm.realm
+}
+
+@derive(Copy)
+priv struct PredicateFrame {
+    input: u64, pc: u64 = 0, sum: f64 = 0.0,
+    anchor: u64 = std.u64.MAX,
+    // Only this activation can reuse its last child's answer. Places remain
+    // stable for the duration of a run because no record can change.
+    child: u64 = std.u64.MAX, answer: bool = false,
+}
+
+fn Machine.predicate_self(vm: Machine, target: Value, name: str) -> bool {
+    let binding = vm.find_slot(target.scope, name)
+    binding != std.u64.MAX && binding != vm.local_slot(0, name) && !vm.locals[binding].slot.mapped &&
+        vm.locals[binding].slot.value.same(target, true)
+}
+
+fn Machine.run_predicate(vm: Machine, code: Predicate, target: Value, input: u64, cost: u64, limit: u64) -> Option<(bool, u64)> {
+    if cost > limit || vm.realm != 0 || vm.agents.is_some() || !vm.predicate_self(target, code.callee) { return .None }
+    if !vm.builtin_spies.is_empty() {
+        if code.array && !vm.original_method("Array", "isArray") { return .None }
+        if code.number && (!vm.original_method("Number", "isFinite") || !vm.original_method("Number", "isInteger")) { return .None }
+        if code.reduce && !vm.original_method("Array.prototype", "reduce") { return .None }
+    }
+    if code.uses_undefined && vm.find_slot(target.scope, "undefined") != vm.local_slot(0, "undefined") { return .None }
+    if code.array && !vm.predicate_builtin(target.scope, "Array") { return .None }
+    if code.number && !vm.predicate_builtin(target.scope, "Number") { return .None }
+    let stack: Vec<PredicateFrame> = []
+    let frame = PredicateFrame { input }
+    let result = false
+    let spent = cost
+    while true {
+        if frame.pc == code.steps.len() {
+            let parent = stack.pop() ?? return .Some((result, spent))
+            parent.child = frame.input
+            parent.answer = result
+            frame = parent
+            continue
+        }
+        let step = code.steps[frame.pc]
+        frame.pc += 1
+        match step.op {
+            .And | .Or => {
+                if result == (step.op == PredicateOp.Or) { frame.pc = step.jump }
+                continue
+            },
+            .Not => { result = !result; continue },
+            .Start => { frame.sum = step.literal.number; continue },
+            .Add => { if result != step.invert { frame.sum += 1.0 }; continue },
+            .Count => { result = (frame.sum == step.literal.number) != step.invert; continue },
+            .Literal => { result = !step.invert; continue },
+            _ => {},
+        }
+        let at = if step.field.is_empty() { frame.input } else { vm.predicate_field(frame.input, step.field) ?? return .None }
+        let value = vm.leaf_at(at)
+        match step.op {
+            .Recur => {
+                if frame.child == at { result = frame.answer; continue }
+                // Check against a periodically renewed ancestor to catch
+                // longer cycles without a full path scan at every step.
+                if frame.input == at || frame.anchor == at { return .None }
+                let depth = stack.len() + 1
+                if (vm.depth + vm.leaf.active.len() + depth) * 2 + vm.expr_depth >= vm.stack_units ||
+                    spent + cost > limit || spent + cost >= vm.steps { return .None }
+                let anchor = if depth & (depth - 1) == 0 { frame.input } else { frame.anchor }
+                spent += cost
+                stack.push(frame)
+                frame = PredicateFrame { input: at, anchor }
+            },
+            .StringType => result = (value.kind == Kind.String) != step.invert,
+            .ObjectType => {
+                let object = value.kind == Kind.Object || value.kind == Kind.Null || (!value.primitive() && value.type_name() == "object")
+                result = object != step.invert
+            },
+            .Type => result = (value.type_name() == step.literal.text) != step.invert,
+            .Equal => {
+                let same = if step.literal.kind == Kind.String { value.kind == Kind.String && value.text == step.literal.text }
+                    else { value.same(step.literal, false) }
+                result = same != step.invert
+            },
+            .Has => result = (vm.plain_slot(value, step.literal.text) ?? return .None).0 != MISSING,
+            .IsArray => {
+                if value.kind == Kind.Proxy || value.kind == Kind.Builtin || value.instance() { return .None }
+                result = value.kind == Kind.Array
+            },
+            .Finite | .Integer => result = value.kind == Kind.Number && value.number.is_finite() &&
+                (step.op == PredicateOp.Finite || value.number.trunc() == value.number),
+            _ => return .None,
+        }
+    }
+    .None
+}
