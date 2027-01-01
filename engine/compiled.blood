@@ -34,6 +34,8 @@ priv struct CoreUnit {
     start: u64, regs: u64, params: u64, node: u64, cost: u64,
     // The function needs a scope of its own.
     scoped: bool, own_this: bool, rest: bool, separate: bool, strict: bool,
+    // The number kernel can only win back the cost of its call with a loop.
+    loops: bool,
 }
 
 @derive(Copy)
@@ -57,6 +59,8 @@ priv struct CoreTry { frame: u64, scopes: u64, pc: u64, reg: u64, scope: u64, it
 struct Core {
     ops: Vec<CoreOp> = [],
     units: Vec<CoreUnit> = [],
+    // The name each unit's function has in the source.
+    names: Vec<str> = [],
     regs: Vec<Value> = [],
     frames: Vec<CoreFrame> = [],
     scopes: Vec<CoreScope> = [],
@@ -1453,6 +1457,7 @@ priv fn Machine.core_translate(mut vm: Machine, p: Program, id: u64) -> u32 {
         vm.core.ops.push(op)
     }
     vm.core.units.push(unit)
+    vm.core.names.push(p.nodes[id].text.clone())
     (vm.core.units.len() - 1).to_u32()
 }
 
@@ -1480,8 +1485,9 @@ priv fn CoreBuilder.function(mut b: CoreBuilder, vm: Machine, p: Program, id: u6
         // The constructor reads these from its scope.
         if param.parameter_property { for name in binding_names(p.nodes, f.children[i]) { let _ = b.captured.insert(name.clone()) }; deep = true }
     }
-    // A sloppy function can be asked for its caller.
-    let scoped = deep || f.sloppy_function || f.uses_new_target || f.uses_super || strict_directive(p.nodes, body_id)
+    // A sloppy function can be asked for its caller, but not in the program of
+    // a test, where no scope counts as sloppy.
+    let scoped = deep || (f.sloppy_function && !(vm.testing && vm.dyn_active == 0)) || f.uses_new_target || f.uses_super || strict_directive(p.nodes, body_id)
     b.real = scoped
     let separate = false
     let rest = count > 0 && (p.nodes[f.children[count - 1]].op is "rest_param" | "rest_pattern")
@@ -1530,6 +1536,7 @@ priv fn CoreBuilder.function(mut b: CoreBuilder, vm: Machine, p: Program, id: u6
     CoreUnit {
         start: 0, regs: b.most.to_u64() + 1, params: count, node: id, cost: 1 + b.nodes / CORE_RATE,
         scoped, own_this: b.own_this, rest, separate: separate && scoped, strict: strict_directive(p.nodes, body_id),
+        loops: core_loops(p.nodes, body_id, mut left),
     }
 }
 
@@ -2078,6 +2085,22 @@ fn Core.forget_places(mut c: Core) {
     for i in 0..c.ops.len() { if c.ops[i].code is .Outer | .SetOuter | .Lend | .Peek { c.ops[i].c = CORE_NONE } }
 }
 
+// What Machine.math_call gives for the most frequent functions of Math when
+// every argument is a number already.
+priv fn quick_math(name: str, x: f64, y: f64) -> Option<f64> {
+    if !name.starts_with("Math.") { return .None }
+    .Some(match name {
+        "Math.max" => if x.is_nan() || y.is_nan() { std.f64.NAN } else { std.f64.maximum(x, y) },
+        "Math.min" => if x.is_nan() || y.is_nan() { std.f64.NAN } else { std.f64.minimum(x, y) },
+        "Math.floor" => x.floor(),
+        "Math.ceil" => x.ceil(),
+        "Math.abs" => x.abs(),
+        "Math.sqrt" => x.sqrt(),
+        "Math.trunc" => x.trunc(),
+        _ => return .None,
+    })
+}
+
 @inline(never)
 priv fn Machine.core_outer(mut vm: Machine, p: Program, at: u64, a: u64, scope: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let op = vm.core.ops[at]
@@ -2547,10 +2570,9 @@ priv fn Machine.core_direct(mut vm: Machine, p: Program, row: u64) -> u64 {
     let owner = vm.scopes[target.scope]
     if owner.prog != vm.dyn_active || owner.with_scope != std.u64.MAX { return std.u64.MAX }
     let id = target.index
-    if vm.addresses[id].hops != KERNEL_NEVER { return std.u64.MAX }
-    let f = p.nodes[id]
-    let state = vm.addresses[f.children[f.children.len() - 1]].leaf
-    if state < CORE_NEVER { state.to_u64() } else { std.u64.MAX }
+    let unit = vm.core_unit(p, id)
+    if unit == std.u64.MAX || (vm.addresses[id].hops != KERNEL_NEVER && vm.core.units[unit].loops) { return std.u64.MAX }
+    unit
 }
 
 @inline(never)
@@ -2567,9 +2589,8 @@ priv fn Machine.core_push(mut vm: Machine, p: Program, u: u64, out: u64, row: u6
     let target = vm.core.regs[row]
     let unit = vm.core.units[u]
     if !unit.scoped && !unit.rest && (!unit.own_this || vm.scopes[target.scope].strict) {
-        let f = p.nodes[target.index]
         let closure = target.scope
-        vm.frames.push(CallFrame { name: target.call_name(f), node: unit.node, scope: closure, line: n.line, column: if n.label > 0 { n.label } else { 1 }, identity: target.number.to_u64(), regs: row })
+        vm.frames.push(CallFrame { node: unit.node, scope: closure, line: n.line, column: if n.label > 0 { n.label } else { 1 }, identity: target.number.to_u64(), regs: row, unit: u })
         vm.core.frames.push(CoreFrame { pc: unit.start, base: row, scope: closure, unit: u, out, scopes: vm.core.scopes.len(), tries: vm.core.tries.len(), root: std.u64.MAX })
         vm.core.reserve(row + unit.regs)
         for i in count..unit.params { vm.core.regs[row + 2 + i] = Value {} }
@@ -2589,6 +2610,13 @@ priv fn Machine.core_invoke(mut vm: Machine, p: Program, a: u64, row: u64, count
     if vm.core.regs[row].kind == Kind.Pending && vm.core.regs[row].index >= CORE_TEXT {
         if vm.core_text_call(p, a, row, count, node)? { return }
         vm.core.regs[row] = Value { kind: Kind.Pending, text: p.nodes[p.nodes[node].children[0]].text.clone() }
+    }
+    if (count == 1 || (count == 2 && vm.core.regs[row + 3].kind == Kind.Number)) && vm.core.regs[row].kind == Kind.Builtin && vm.core.regs[row + 2].kind == Kind.Number {
+        let x = vm.core.regs[row + 2].number
+        if quick_math(vm.core.regs[row].text, x, if count == 2 { vm.core.regs[row + 3].number } else { x }) is .Some(result) {
+            vm.core.set_number(a, result)
+            return
+        }
     }
     if !vm.core.held.is_empty() { vm.core_keep() }
     let args = vm.argument_pool.pop() ?? Vec.with_capacity<Value>(count)
