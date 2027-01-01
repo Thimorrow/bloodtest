@@ -35,6 +35,8 @@ function grow(d) { return d === 0 ? new Error("x").stack.split("\n").slice(1, 4)
 for (let i = 0; i < 40; i++) if (i % 13 === 0) out.push(grow(3));
 const bad = x => x.y.z; for (let i = 0; i < 50; i++) { try { bad(i % 2 ? null : {}); } catch (e) { if (i > 47) out.push(e.constructor.name + ": " + e.message); } }
 const max = Math.max; Math.max = () => 42; for (let i = 0; i < 40; i++) total = Math.max(i, 1); out.push(total); Math.max = max; for (let i = 0; i < 40; i++) total = Math.max(i, 1); out.push(total);
+function built(x) { const names = []; for (const make of [() => new Math.abs(x), () => new Math.max(x, 2), () => new parseInt(x), () => new "a".charCodeAt(x)]) try { names.push(make()); } catch (e) { names.push(e.constructor.name); } return names.join(); }
+for (let i = 0; i < 4; i++) out.push(built(-1));
 let rec = 0; const dive = () => { rec++; dive(); }; try { dive(); } catch (e) { out.push(e.name, rec > 1000); }
 function Self(x) { this.x = x; } for (let i = 0; i < 40; i++) total += new Self(i).x; out.push(total, new Self() instanceof Self);
 return out.map(String);
