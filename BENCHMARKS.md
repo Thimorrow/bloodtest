@@ -31,7 +31,7 @@ Use `--require-faster` for a local performance check. It exits unsuccessfully un
 
 ## BloodJS and native compilation
 
-Run `make bench-blood` with Bun 1.5.0 and Blood 0.0.25 on `PATH`. The [harness](tests/bench_blood.py) reuses the 1,000-case arithmetic fixture below. It runs the same TypeScript source in Bun, the Bloodtest JavaScriptCore mode, Bloodtest with `--blood` and standalone BloodJS. Each process starts fresh. Three warmups precede 31 samples per runner, in rotating order. Change the sample count with `RUNS=51 make bench-blood`.
+Run `make bench-blood` with Bun 1.5.0 and Blood 0.0.30 on `PATH`. The [harness](tests/bench_blood.py) reuses the 1,000-case arithmetic fixture below. It runs the same TypeScript source in Bun, the Bloodtest JavaScriptCore mode, Bloodtest with `--blood` and standalone BloodJS. Each process starts fresh. Three warmups precede 31 samples per runner, in rotating order. Change the sample count with `RUNS=51 make bench-blood`.
 
 The `executable` row measures a previously built binary. Its source is static and the native compiler may fold constant expressions. Compilation is measured separately for the original, broken and repaired inputs. Never present execution of that binary as the time to test changed source. All five modes must report 1,000 passes, 1,000 failures after changing the implementation and 1,000 passes after repair. Raw timings, versions and hashes are in `build/bloodjs-samples.json`.
 

@@ -33,7 +33,7 @@ PROFDATA ?= $(shell xcrun -f llvm-profdata)
 endif
 endif
 .PHONY: all test check install tools
-ENGINE_SOURCES = workspace.blood $(wildcard engine/*.blood) engine/native/napi.c
+ENGINE_SOURCES = workspace.blood $(wildcard engine/*.blood standalone/*.blood) engine/native/napi.c
 TOOLS = bloodjs bloodrun bloodpack
 all: bloodtest bloodtest-sharp.so $(TOOLS)
 tools: $(TOOLS)
@@ -45,13 +45,13 @@ install: all
 # A Blood build takes ownership of its compiler slot. Give the four entry
 # points separate slots so make -j cannot cancel a sibling compilation.
 bloodjs: $(ENGINE_SOURCES)
-	blood build bloodjs.main --slot $@ --release $(RELEASE) -o $@
+	blood build standalone.js.main --slot $@ --release $(RELEASE) -o $@
 
 bloodrun: $(ENGINE_SOURCES)
-	blood build bloodjs.run.main --slot $@ --release $(RELEASE) -o $@
+	blood build standalone.run.main --slot $@ --release $(RELEASE) -o $@
 
 bloodpack: $(ENGINE_SOURCES)
-	blood build bloodjs.pack.main --slot $@ --release $(RELEASE) -o $@
+	blood build standalone.pack.main --slot $@ --release $(RELEASE) -o $@
 
 build/libtransform.a: Makefile $(wildcard compiler/*.js) $(filter-out %_test.go,$(wildcard compiler/*.go)) compiler/go.mod compiler/go.sum
 	mkdir -p build

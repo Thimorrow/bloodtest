@@ -19,7 +19,7 @@ Isolated built-in tests try BloodJS first. A file that needs unsupported feature
 
 ## Run the examples
 
-Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Go 1.27.4, Node.js 24.22.2 with npm (see [.node-version](.node-version)), and Python 3.9 or later. Bun is optional for the examples.
+Install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), Go 1.27.4, Node.js 24.22.2 with npm (see [.node-version](.node-version)), and Python 3.9 or later. Bun is optional for the examples.
 
 On macOS, install the Xcode Command Line Tools. On Ubuntu 24.04, install the Linux build tools and JavaScriptCoreGTK headers.
 
@@ -51,7 +51,7 @@ test("twice", () => expect(twice(3)).toBe(6));
 
 ## Try the Blood toolchain
 
-With Blood 0.0.25 and the platform build tools, `make tools` builds the three standalone programs. The full `make` target also builds Bloodtest. Try the same TypeScript entry as interpreted code, an ES module and a native executable.
+With Blood 0.0.30 and the platform build tools, `make tools` builds the three standalone programs. The full `make` target also builds Bloodtest. Try the same TypeScript entry as interpreted code, an ES module and a native executable.
 
 ```sh
 make tools

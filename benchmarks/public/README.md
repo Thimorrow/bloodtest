@@ -10,7 +10,7 @@ No user project, network service or application data is involved.
 ## Reproduce
 
 Use a clean checkout of the benchmark commit with the [repository build prerequisites](../../README.md#run-the-examples).
-Put Blood 0.0.25, Go 1.27.4, Node 24.22.2 with npm, Bun 1.3.13 and
+Put Blood 0.0.30, Go 1.27.4, Node 24.22.2 with npm, Bun 1.3.13 and
 Python 3.9+ on PATH. Use macOS arm64 or Linux x86-64. From the repository root:
 
 ```sh
