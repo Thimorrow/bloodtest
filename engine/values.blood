@@ -58,8 +58,14 @@ struct Value {
 struct Property {
     name: str, value: Value,
     enumerable: bool = true, writable: bool = true, configurable: bool = true,
-    accessor: bool = false, setters: Vec<Value> = [],
+    accessor: bool = false, setters: Setters = Setters {},
 }
+// Only accessors have one, so a data property just holds a null pointer.
+struct Setters { slot: Option<std.Box<Value>> = .None }
+
+fn setter_of(move value: Value) -> Setters { Setters { slot: .Some(std.Box.new(value)) } }
+fn Setters.is_empty(s: Setters) -> bool { s.slot.is_none() }
+
 // Only wide scopes, wide objects and keyed collections need a hash
 // table. Keep the table itself out of every small arena entry.
 struct NameTable { slots: Map<str, u64>, shift: u64 = 0 }
@@ -91,27 +97,82 @@ fn NameIndex.remove(mut index: NameIndex, name: str, shift: bool = false) {
     index.table = .Some(box)
 }
 
-// Only records with deleted lazy properties need a set. Keep one nullable
-// pointer in every other record, including arrays and plain objects.
-struct RemovedNames { names: Option<std.Box<Set<str>>> = .None }
+// What almost no record needs. Keep one nullable pointer in every other
+// record, including arrays and plain objects.
+struct RareFields {
+    // A deleted lazy property must not be reconstructed from its intrinsic
+    // table. A later definition lives in properties at its new insertion point.
+    removed: Set<str> = Set.new(),
+    // Zero for dense arrays. Otherwise items is the dense prefix.
+    sparse_length: u64 = 0,
+    trees: Option<std.Box<PackedTrees>> = .None,
+    // How many fields the latest instance of this class had.
+    width: u64 = 0,
+}
+struct Rare { fields: Option<std.Box<RareFields>> = .None }
 
-fn RemovedNames.contains(removed: RemovedNames, name: str) -> bool {
-    if removed.names is .Some(names) { names.view().contains(name) } else { false }
+fn sparse_array(length: u64) -> Rare {
+    let rare = Rare {}
+    rare.set_sparse_length(length)
+    rare
 }
 
-fn RemovedNames.insert(mut removed: RemovedNames, move name: str) {
-    let names = removed.names.take() ?? std.Box.new(Set.new<str>())
-    let set = names.view_of_mut()
-    let _ = set[0].insert(name)
-    removed.names = .Some(names)
+@inline(always)
+fn Rare.sparse_length(rare: Rare) -> u64 {
+    if rare.fields is .Some(box) { box.view().sparse_length } else { 0 }
+}
+
+fn Rare.set_sparse_length(mut rare: Rare, length: u64) {
+    if length == 0 && rare.fields.is_none() { return }
+    let box = rare.fields.take() ?? std.Box.new(RareFields {})
+    let fields = box.view_of_mut()
+    fields[0].sparse_length = length
+    rare.fields = .Some(box)
+}
+
+@inline(always)
+fn Rare.removed(rare: Rare, name: str) -> bool {
+    if rare.fields is .Some(box) { box.view().removed.contains(name) } else { false }
+}
+
+fn Rare.remove(mut rare: Rare, move name: str) {
+    let box = rare.fields.take() ?? std.Box.new(RareFields {})
+    let fields = box.view_of_mut()
+    let _ = fields[0].removed.insert(name)
+    rare.fields = .Some(box)
+}
+
+@inline(always)
+fn Rare.width(rare: Rare) -> u64 { if rare.fields is .Some(box) { box.view().width } else { 0 } }
+
+fn Rare.set_width(mut rare: Rare, width: u64) {
+    let box = rare.fields.take() ?? std.Box.new(RareFields {})
+    let fields = box.view_of_mut()
+    fields[0].width = width
+    rare.fields = .Some(box)
+}
+
+fn Rare.has_trees(rare: Rare) -> bool { if rare.fields is .Some(box) { box.view().trees.is_some() } else { false } }
+
+fn Rare.set_trees(mut rare: Rare, move trees: std.Box<PackedTrees>) {
+    let box = rare.fields.take() ?? std.Box.new(RareFields {})
+    let fields = box.view_of_mut()
+    fields[0].trees = .Some(trees)
+    rare.fields = .Some(box)
+}
+
+fn Rare.take_trees(mut rare: Rare) -> Option<std.Box<PackedTrees>> {
+    let box = rare.fields.take() ?? return .None
+    let fields = box.view_of_mut()
+    let trees = fields[0].trees.take()
+    rare.fields = .Some(box)
+    trees
 }
 
 @derive(Copy, std.Eq)
 enum ExpectAPI { Shared, Jest, Bun }
 
 struct Record {
-    // Zero for dense arrays. Otherwise items is the dense prefix.
-    sparse_length: u64 = 0,
     legacy_caller: bool = false,
     mapped_arguments: bool = false,
     range_paid: u32 = 0,
@@ -130,11 +191,8 @@ struct Record {
     // Error subclasses have [[ErrorData]] independently of their current prototype.
     error_data: bool = false,
     raw_json: bool = false,
-    // A deleted lazy property must not be reconstructed from its intrinsic
-    // table. A later definition lives in properties at its new insertion point.
-    removed: RemovedNames = RemovedNames {},
+    rare: Rare = Rare {},
     fields: NameIndex = NameIndex {},
-    trees: Option<std.Box<PackedTrees>> = .None,
     properties: Vec<Property> = [],
     items: Vec<Value> = [],
     keys: Vec<Value> = [],
@@ -656,7 +714,7 @@ priv fn Machine.format_value(vm: Machine, val: Value, depth: u64, mut remaining:
             let label = val.error_type.name()
             let message = val.text.clone()
             if vm.application_index(val) is .Some(id) {
-                if vm.heap[id].removed.contains("message") { message = "" }
+                if vm.heap[id].rare.removed("message") { message = "" }
                 for prop in vm.heap[id].properties {
                     if prop.accessor { continue }
                     if prop.name == "name" && prop.value.kind != Kind.Undefined { label = prop.value.display() }
@@ -795,7 +853,7 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, date_times: Map<u64, f64>, 
     let x = heap[a.index]
     let y = heap[b.index]
     let common = x.items.len()
-    if a.kind == Kind.Array && (x.sparse_length != 0 || y.sparse_length != 0) {
+    if a.kind == Kind.Array && (x.rare.sparse_length() != 0 || y.rare.sparse_length() != 0) {
         if x.array_length() != y.array_length() && mode != Equality.JestBun { return false }
         let end = std.num.max(x.array_length(), y.array_length())
         if end > budget { fail Issue { line: 0, message: "Comparison limit exceeded" } }
@@ -1229,7 +1287,7 @@ fn Machine.add_values(mut vm: Machine, p: Program, left: Value, right: Value, li
 
 test "small records grow from a single property into an indexed object" {
     let r = Record { ordinary: true }
-    assert std.mem.size_of<Record>() <= 144
+    assert std.mem.size_of<Record>() <= 120 && std.mem.size_of<Property>() <= 112
     r.set_field("child", number(1.0))
     assert r.properties.cap() == 1
     r.set_field("child", number(2.0))
@@ -1241,10 +1299,10 @@ test "small records grow from a single property into an indexed object" {
 
 test "cloned records keep deleted lazy names independently" {
     let r = Record {}
-    assert !r.removed.contains("message")
-    r.removed.insert("message")
+    assert !r.rare.removed("message")
+    r.rare.remove("message")
     let copy = r.clone()
-    copy.removed.insert("stack")
-    assert copy.removed.contains("message") && copy.removed.contains("stack")
-    assert r.removed.contains("message") && !r.removed.contains("stack")
+    copy.rare.remove("stack")
+    assert copy.rare.removed("message") && copy.rare.removed("stack")
+    assert r.rare.removed("message") && !r.rare.removed("stack")
 }
