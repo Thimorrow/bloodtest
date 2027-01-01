@@ -197,6 +197,20 @@ class SimdTextParity(unittest.TestCase):
             console.log(JSON.stringify(out));
         """)
 
+    def test_surrogate_halves_that_meet_are_one_character(self):
+        self.compare(r"""
+            const H = "\ud83d", L = "\ude00", out = [];
+            for (const pad of ["", "a".repeat(40), "é".repeat(20)]) {
+                const s = pad + H + "xyz" + L, one = pad + H + "x" + L;
+                out.push(one.replace("x", ""), s.replace("xyz", ""), one.replace("x", "$$").replace("$", ""),
+                    (pad + "x" + L).replace("x", H), one.replace("x", () => ""), one.replace(/x/, ""),
+                    one.replaceAll("x", ""), (pad + "x" + L).replaceAll("x", H), one.replaceAll("x", () => ""),
+                    [pad + H, L].join(""), [[pad + H], L].join(""), (pad + "😀").split("").join(""),
+                    (pad + H).concat(L), (L + pad + H).repeat(3), String.raw`${pad + H}${L}`, (pad + H) + L);
+            }
+            console.log(JSON.stringify(out.map(s => [s, s.length, Array.from(s).length])));
+        """)
+
 
 if __name__ == "__main__":
     unittest.main()
