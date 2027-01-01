@@ -12,6 +12,7 @@
 - Passing assertions and small tests take a shorter path in BloodJS. A file with 200,000 `expect` calls needs about half the instructions. Large projects change little.
 - Calls of small functions and of `Math.max`, `Math.floor` and the like need fewer instructions in BloodJS, above all in CommonJS modules of a test. A plain call takes about 40% fewer.
 - `bind` in BloodJS leaves the name and length of the new function until something reads them, and instances of derived classes get new fields on a shorter path. zod needs about 25% fewer instructions.
+- On Linux, `bloodtest --blood` starts the Go runtime only when it needs it, and the programs load at a fixed address. A small test file takes about half the wall time and a third of the CPU time of before (Linux x86-64, one fresh process per run). Parallel files look up the `package.json` of their directory once.
 - Building needs Blood 0.0.30.
 
 ## 0.3.0

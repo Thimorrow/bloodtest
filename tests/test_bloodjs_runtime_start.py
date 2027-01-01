@@ -122,6 +122,30 @@ class RuntimeStart(unittest.TestCase):
         self.cli("--blood", cwd=link, env={"PWD": str(link)})
         self.assertEqual(list((self.cache / "bloodtest/last-failed").glob("*")), [])
 
+    def test_cpu_count(self):
+        (self.root / "a.test.ts").write_text("""
+            import { test } from "bun:test";
+            import os from "node:os";
+            test("cpus", () => console.log(`count ${os.availableParallelism()} ${os.cpus().length}`));
+        """)
+        for count in (1, 3):
+            log, = self.cli("--blood", env={"BLOOD_THREADS": str(count)})["logs"]
+            self.assertTrue(log.endswith(f"count {count} {count}"), log)
+
+    def test_parallel_files_keep_the_facts_of_their_package(self):
+        source = 'test("version", () => console.log("bun " + process.versions.bun));\n'
+        for name, pin in (("old", "bun@1.3.9"), ("new", "bun@1.5.0")):
+            folder = self.root / name / "src"
+            folder.mkdir(parents=True)
+            (self.root / name / "package.json").write_text(json.dumps({"packageManager": pin, "scripts": {"test": "bun test"}}))
+            for i in range(4):
+                (folder / f"{i}.test.ts").write_text(source)
+        for flags in ((), ("--serial",)):
+            logs = self.cli("--blood", *flags)["logs"]
+            self.assertEqual(len(logs), 8)
+            for log in logs:
+                self.assertTrue(log.endswith("bun 1.3.9" if "/old/" in log else "bun 1.5.0"), log)
+
 
 if __name__ == "__main__":
     unittest.main()
