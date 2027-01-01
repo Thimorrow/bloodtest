@@ -43,7 +43,7 @@ const cases = {
         class A { constructor() { this.run = this.run.bind(this); this.go = this.go.bind(this); this.v = 1; } run() { return this.v; } go(a, b) { return a; } }
         class B extends A { constructor() { super(); this.w = 2; this.extra = this.extra.bind(this); } extra() { return this.w + this.run(); } }
         const b = new B(), { run, extra } = b;
-        return [run(), extra(), b.go.name, b.go.length, Object.keys(b).join(), inspect(b, { breakLength: Infinity }), b.run !== A.prototype.run, Object.hasOwn(A.prototype, "run")];
+        return [run(), extra(), b.go.name, b.go.length, Object.keys(b).join(), inspect(b).replace(/\s+/g, " "), b.run !== A.prototype.run, Object.hasOwn(A.prototype, "run")];
     },
     setters() {
         const seen = [];
