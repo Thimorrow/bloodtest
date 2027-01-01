@@ -11,6 +11,7 @@
 - A BloodJS worker keeps the syntax trees of shared modules for its next test file. The more source code test files share, the more this saves: about 11% of the CPU time in zod, nothing when they only share a few lines. Every file still links and evaluates its own modules.
 - Passing assertions and small tests take a shorter path in BloodJS. A file with 200,000 `expect` calls needs about half the instructions. Large projects change little.
 - Calls of small functions and of `Math.max`, `Math.floor` and the like need fewer instructions in BloodJS, above all in CommonJS modules of a test. A plain call takes about 40% fewer.
+- `bind` in BloodJS leaves the name and length of the new function until something reads them, and instances of derived classes get new fields on a shorter path. zod needs about 25% fewer instructions.
 - Building needs Blood 0.0.30.
 
 ## 0.3.0
