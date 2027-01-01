@@ -392,6 +392,22 @@ class NodeVM(unittest.TestCase):
             console.log(attempt(() => new vm.Script("while (true) {}").runInThisContext({timeout: 5})));
         """)
 
+    def test_timeout_ends_a_long_stringify(self):
+        # The loop stops just before the limit, so that it passes in stringify.
+        self.check("""
+            import vm from "node:vm";
+            test("stringify", () => {
+                let g = 0;
+                for (let i = 0; i < 8; i++) g = Array(4).fill(g);
+                const code = "const start = Date.now(); while (Date.now() - start < 7) {} JSON.stringify(g).length";
+                const run = timeout => vm.runInNewContext(code, {g, Date, JSON}, {timeout});
+                expect(run(60000)).toBe(174761);
+                let error;
+                try { run(8); } catch (e) { error = e; }
+                expect(error?.code).toBe("ERR_SCRIPT_EXECUTION_TIMEOUT");
+            });
+        """)
+
     def test_timeout_leaves_steps_for_the_caller(self):
         self.check("""
             import vm from "node:vm";

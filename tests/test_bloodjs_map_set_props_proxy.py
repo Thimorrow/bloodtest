@@ -89,6 +89,24 @@ class MapSetPropsAndProxy(unittest.TestCase):
             console.log(Number.prototype.toFixed, (1).toFixed);
         """, "1 2 3 true false own undefined\n1 false own\nTypeError true\ntrue\n1 false own\nown\n" * 2 + "undefined undefined\n")
 
+    def test_size_below_weak_collections_and_changed_prototypes(self):
+        self.compare("""
+            const read = make => { try { return String(make().size); } catch (error) { return error.name; } };
+            console.log(read(() => Object.create(new WeakMap())), read(() => Object.create(new WeakSet())));
+            for (const C of [Map, Set]) {
+                const size = Object.getOwnPropertyDescriptor(C.prototype, "size"), all = () => [read(() => new C()), read(() => Object.create(new C()))].join();
+                const before = all();
+                Object.defineProperty(C.prototype, "size", { value: 7, configurable: true });
+                const replaced = all();
+                Object.defineProperty(C.prototype, "size", { get() { return 8; }, configurable: true });
+                const getter = all();
+                delete C.prototype.size;
+                const deleted = all();
+                Object.defineProperty(C.prototype, "size", size);
+                console.log(before, replaced, getter, deleted, all());
+            }
+        """, "undefined undefined\n" + "0,TypeError 7,7 8,8 undefined,undefined 0,TypeError\n" * 2)
+
     def test_collections_with_a_proxy_as_prototype(self):
         self.compare("""
             for (const make of [() => new Map([[1, 2]]), () => new Set([1])]) {
