@@ -98,6 +98,8 @@ class MapSetPropsAndProxy(unittest.TestCase):
                 const before = all();
                 Object.defineProperty(C.prototype, "size", { value: 7, configurable: true });
                 const replaced = all();
+                Object.defineProperty(C.prototype, "size", { value: size.get, configurable: true });
+                console.log(Object.create(new C()).size === size.get);
                 Object.defineProperty(C.prototype, "size", { get() { return 8; }, configurable: true });
                 const getter = all();
                 delete C.prototype.size;
@@ -105,7 +107,7 @@ class MapSetPropsAndProxy(unittest.TestCase):
                 Object.defineProperty(C.prototype, "size", size);
                 console.log(before, replaced, getter, deleted, all());
             }
-        """, "undefined undefined\n" + "0,TypeError 7,7 8,8 undefined,undefined 0,TypeError\n" * 2)
+        """, "undefined undefined\n" + "true\n0,TypeError 7,7 8,8 undefined,undefined 0,TypeError\n" * 2)
 
     def test_collections_with_a_proxy_as_prototype(self):
         self.compare("""
