@@ -1,0 +1,380 @@
+namespace bloodjs
+
+// Date strings follow V8. The ISO format comes first. What it leaves unread
+// goes through V8's legacy rules, which take numbers, month names, zones and
+// clocks in almost any order. A rejected string is an invalid date.
+priv const UNSET: i64 = -1
+
+@derive(Copy, std.Eq)
+priv enum DateWord { Unknown, Month, Meridiem, Zone, Separator }
+
+// One token of lookahead. Kind is 0 at the end, '0' for a number, 'a' for a
+// word, ' ' for a white space, '?' for other text or the symbol itself.
+priv struct DateScan {
+    text: view str,
+    at: u64 = 0,
+    kind: u8 = 0,
+    number: i64 = 0,
+    size: u64 = 0,
+    word: DateWord = .Unknown,
+}
+
+// The first three letters decide, padded with NUL. Months may be longer.
+priv const DATE_WORDS: str = "janfebmaraprmayjunjulaugsepoctnovdecam\0pm\0ut\0utcgmtedtcdtestcstmdtmstpdtpst"
+priv fn date_word(prefix: u64, size: u64) -> (DateWord, i64) {
+    if size == 1 { return if prefix == 'z' * 65536 { (.Zone, 0) } else if prefix == 't' * 65536 { (.Separator, 0) } else { (.Unknown, 0) } }
+    for i in 0..DATE_WORDS.len() / 3 {
+        let at = 3 * i
+        if prefix != DATE_WORDS.byte(at).to_u64() * 65536 + DATE_WORDS.byte(at + 1).to_u64() * 256 + DATE_WORDS.byte(at + 2).to_u64() { continue }
+        if i < 12 { return (.Month, i.to_i64() + 1) }
+        if size > 3 { break }
+        if i < 14 { return (.Meridiem, if i == 12 { 0 } else { 12 }) }
+        if i < 17 { return (.Zone, 0) }
+        return (.Zone, -4 - ((i - 16) / 2).to_i64())
+    }
+    (.Unknown, 0)
+}
+
+@inline(always)
+priv fn DateScan.advance(mut s: DateScan) {
+    let start = s.at
+    s.kind = 0
+    s.number = 0
+    if s.at >= s.text.len() || s.text.byte(s.at) == 0 { return }
+    let c = s.text.byte(s.at)
+    if std.text.is_ascii_digit(c) {
+        s.kind = '0'
+        // Only the first nine digits after leading zeros count.
+        let n = 0i64
+        let at = s.at
+        while at < s.text.len() {
+            let digit = s.text.byte(at)
+            if !std.text.is_ascii_digit(digit) { break }
+            if n < 100000000 { n = 10 * n + (digit - '0').to_i64() }
+            at += 1
+        }
+        s.number = n
+        s.at = at
+        s.size = at - start
+        return
+    }
+    if c is ':' | '-' | '+' | '.' | ')' { s.kind = c; s.at += 1; return }
+    s.other(c)
+}
+// Words, white space, comments and unknown text.
+priv fn DateScan.other(mut s: DateScan, c: u8) {
+    if c == '(' {
+        s.kind = '?'
+        let depth = 0u64
+        while s.at < s.text.len() && s.text.byte(s.at) != 0 {
+            if s.text.byte(s.at) == '(' { depth += 1 }
+            if s.text.byte(s.at) == ')' { depth -= 1 }
+            s.at += 1
+            if depth == 0 { break }
+        }
+        return
+    }
+    let prefix = 0u64
+    s.size = 0
+    // A word runs over everything from 'A' upwards, including other scripts.
+    while s.at < s.text.len() && s.text.byte(s.at) >= 'A' {
+        let next = s.text.byte(s.at)
+        let width = 1u64
+        if next >= 128 {
+            let ch = std.text.decode_char(s.text, s.at)
+            if is_js_whitespace(ch.c) { break }
+            width = ch.len
+        }
+        if s.size < 3 { prefix = 256 * prefix + (next | 32).to_u64() }
+        s.size += 1
+        s.at += width
+    }
+    if s.size > 0 {
+        s.kind = 'a'
+        for i in s.size..3 { prefix *= 256 }
+        let (word, value) = date_word(prefix, s.size)
+        s.word = word
+        s.number = value
+        return
+    }
+    let ch = std.text.decode_char(s.text, s.at)
+    s.kind = if is_js_whitespace(ch.c) { ' ' } else { '?' }
+    s.at += ch.len
+}
+@inline(always)
+priv fn DateScan.skip(mut s: DateScan, kind: u8) -> bool {
+    if s.kind != kind { return false }
+    s.advance()
+    true
+}
+priv fn DateScan.is_word(s: DateScan, word: DateWord) -> bool { s.kind == 'a' && s.word == word }
+// A number with exactly this many digits within these bounds.
+@inline(always)
+priv fn DateScan.fixed(mut s: DateScan, size: u64, low: i64, high: i64) -> Option<i64> {
+    if s.kind != '0' || s.size != size || s.number < low || s.number > high { return .None }
+    let n = s.number
+    s.advance()
+    .Some(n)
+}
+priv fn DateScan.milliseconds(s: DateScan) -> i64 {
+    let n = s.number
+    for i in s.size..3 { n *= 10 }
+    for i in 3..std.num.min(s.size, 9) { n /= 10 }
+    n
+}
+
+priv struct ParsedDate {
+    day: [i64; 3] = [1, 1, 1],
+    days: u64 = 0,
+    month: i64 = 0,
+    iso: bool = false,
+    time: [i64; 4] = [0, 0, 0, 0],
+    times: u64 = 0,
+    meridiem: i64 = UNSET,
+    sign: i64 = 0,
+    hour: i64 = UNSET,
+    minute: i64 = UNSET,
+}
+
+priv fn ParsedDate.add_time(mut f: ParsedDate, n: i64, last: bool = false) -> bool {
+    if f.times == 4 { return false }
+    f.time[f.times] = n
+    f.times = if last { 4 } else { f.times + 1 }
+    true
+}
+priv fn ParsedDate.add_day(mut f: ParsedDate, n: i64) -> bool {
+    if f.days == 3 { return false }
+    f.day[f.days] = n
+    f.days += 1
+    true
+}
+// Whether the clock has begun and its next part can hold this number.
+priv fn ParsedDate.clock_takes(f: ParsedDate, n: i64) -> bool {
+    match f.times { 1 | 2 => n < 60, 3 => n < 1000, _ => false }
+}
+priv fn ParsedDate.zone(mut f: ParsedDate, hours: i64) {
+    f.sign = if hours < 0 { -1 } else { 1 }
+    f.hour = hours.abs()
+    f.minute = 0
+}
+
+priv enum IsoDate { Complete, Partial, Invalid }
+
+// Read an ISO string. Partial leaves the first token that does not fit.
+priv fn ParsedDate.iso_date(mut f: ParsedDate, mut s: DateScan) -> IsoDate {
+    if s.kind is '+' | '-' {
+        // The legacy rules ignore a leading sign, so an unused one can go.
+        let negative = s.kind == '-'
+        s.advance()
+        let year = s.fixed(6, 0, 999999) ?? return .Partial
+        if negative && year == 0 { return .Partial }
+        let _ = f.add_day(if negative { -year } else { year })
+    } else {
+        let _ = f.add_day(s.fixed(4, 0, 9999) ?? return .Partial)
+    }
+    if s.skip('-') {
+        let _ = f.add_day(s.fixed(2, 1, 12) ?? return .Partial)
+        if s.skip('-') { let _ = f.add_day(s.fixed(2, 1, 31) ?? return .Partial) }
+    }
+    if s.is_word(.Separator) {
+        s.advance()
+        let hour = s.fixed(2, 0, 24) ?? return .Invalid
+        let most = if hour == 24 { 0i64 } else { 59 }
+        let _ = f.add_time(hour)
+        if !s.skip(':') { return .Invalid }
+        let _ = f.add_time(s.fixed(2, 0, most) ?? return .Invalid)
+        if s.skip(':') {
+            let _ = f.add_time(s.fixed(2, 0, most) ?? return .Invalid)
+            if s.skip('.') {
+                if s.kind != '0' || (hour == 24 && s.number > 0) { return .Invalid }
+                let _ = f.add_time(s.milliseconds())
+                s.advance()
+            }
+        }
+        if s.is_word(.Zone) && s.size == 1 {
+            s.advance()
+            f.zone(0)
+        } else if s.kind is '+' | '-' {
+            f.sign = if s.kind == '-' { -1 } else { 1 }
+            s.advance()
+            if s.fixed(4, 0, 2359) is .Some(both) {
+                f.hour = both / 100
+                f.minute = both % 100
+                if f.minute > 59 { return .Invalid }
+            } else {
+                f.hour = s.fixed(2, 0, 23) ?? return .Invalid
+                if !s.skip(':') { return .Invalid }
+                f.minute = s.fixed(2, 0, 59) ?? return .Invalid
+            }
+        }
+        if s.kind != 0 { return .Invalid }
+    } else if s.kind != 0 { return .Partial }
+    // Only a date without a clock is in UTC.
+    if f.times == 0 { f.zone(0) }
+    f.iso = true
+    .Complete
+}
+
+priv fn ParsedDate.legacy(mut f: ParsedDate, mut s: DateScan) -> bool {
+    let numbered = f.days != 0
+    while s.kind != 0 {
+        let kind = s.kind
+        let n = s.number
+        let word = s.word
+        s.advance()
+        if kind == '0' {
+            numbered = true
+            if s.skip(':') {
+                if s.skip(':') {
+                    if f.times != 0 { return false }
+                    let _ = f.add_time(n)
+                    let _ = f.add_time(0)
+                } else {
+                    if !f.add_time(n) { return false }
+                    let _ = s.skip('.')
+                }
+            } else if s.kind == '.' && f.clock_takes(n) {
+                s.advance()
+                let _ = f.add_time(n)
+                if s.kind != '0' { return false }
+                let _ = f.add_time(s.milliseconds(), true)
+                s.advance()
+            } else if f.hour != UNSET && f.minute == UNSET && n < 60 { f.minute = n }
+            else if f.clock_takes(n) {
+                let _ = f.add_time(n, true)
+                if !(s.kind is 0 | ' ' | '+' | '-') && !(s.is_word(.Zone) && s.size == 1) { return false }
+            } else {
+                if !f.add_day(n) { return false }
+                let _ = s.skip('.')
+                let _ = s.skip('-')
+            }
+        } else if kind == 'a' {
+            if word == DateWord.Meridiem && f.times != 0 { f.meridiem = n }
+            else if word == DateWord.Month {
+                f.month = n
+                let _ = s.skip('-')
+            } else if word == DateWord.Zone && numbered { f.zone(n) }
+            // Other words may only precede the first number, set apart from it.
+            else if numbered || s.kind == '0' { return false }
+        } else if (kind is '+' | '-') && (f.times != 0 || (f.hour == 0 && f.minute == 0)) {
+            f.sign = if kind == '-' { -1 } else { 1 }
+            let offset = 0i64
+            let size = 0u64
+            if s.kind == '0' {
+                offset = s.number
+                size = s.size
+                s.advance()
+            }
+            numbered = true
+            if s.kind == ':' {
+                f.hour = offset
+                f.minute = UNSET
+            } else if size is 1 | 2 {
+                f.hour = offset
+                f.minute = 0
+            } else if size is 3 | 4 {
+                f.hour = offset / 100
+                f.minute = offset % 100
+            } else { return false }
+        } else if (kind is '+' | '-' | ')') && numbered { return false }
+    }
+    true
+}
+
+// The time in milliseconds and whether it still lacks the local zone's offset.
+priv fn ParsedDate.write(f: ParsedDate) -> (f64, bool) {
+    let bad = (std.f64.NAN, false)
+    if f.days == 0 { return bad }
+    let first = f.day[0] >= 1 && f.day[0] <= 31
+    let (year, month, day) = if f.month > 0 {
+        if first { (f.day[1], f.month, f.day[0]) } else { (f.day[0], f.month, f.day[1]) }
+    } else if f.iso || !first { (f.day[0], f.day[1], f.day[2]) } else { (f.day[2], f.day[0], f.day[1]) }
+    if !f.iso && year >= 0 && year < 100 { year += if year < 50 { 2000 } else { 1900 } }
+    if month < 1 || month > 12 || day < 1 || day > 31 { return bad }
+    let hour = f.time[0]
+    if f.meridiem != UNSET {
+        if hour > 12 { return bad }
+        hour = hour % 12 + f.meridiem
+    }
+    if f.time[1] > 59 || f.time[2] > 59 || f.time[3] > 999 || hour > 24 ||
+        (hour == 24 && f.time[1] + f.time[2] + f.time[3] > 0) { return bad }
+    let time = date_time(date_days(year.to_f64(), month.to_f64() - 1.0, day.to_f64()),
+        hour.to_f64(), f.time[1].to_f64(), f.time[2].to_f64(), f.time[3].to_f64())
+    if f.sign == 0 { return (time, true) }
+    let offset = 3600 * std.num.max(f.hour, 0) + 60 * std.num.max(f.minute, 0)
+    if offset > 2147483647 { return bad }
+    (time - (f.sign * offset).to_f64() * 1000.0, false)
+}
+
+// The number at a fixed place, or -1.
+@inline(always)
+priv fn digits_at(text: str, at: u64, size: u64) -> i64 {
+    let n = 0i64
+    for i in at..at + size {
+        let c = text.byte(i)
+        if !std.text.is_ascii_digit(c) { return -1 }
+        n = 10 * n + (c - '0').to_i64()
+    }
+    n
+}
+
+// The two shapes toISOString and most JSON use, without the token scan. Anything else is left to it.
+priv fn common_iso(text: str) -> Option<f64> {
+    let size = text.len()
+    if !(size is 10 | 20 | 24) || text.byte(4) != '-' || text.byte(7) != '-' { return .None }
+    let (year, month, day) = (digits_at(text, 0, 4), digits_at(text, 5, 2), digits_at(text, 8, 2))
+    if year < 0 || month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let days = date_days(year.to_f64(), month.to_f64() - 1.0, day.to_f64())
+    if size == 10 { return .Some(days * 86400000.0) }
+    if text.byte(10) != 'T' || text.byte(13) != ':' || text.byte(16) != ':' || text.byte(size - 1) != 'Z' { return .None }
+    let (hour, minute, second) = (digits_at(text, 11, 2), digits_at(text, 14, 2), digits_at(text, 17, 2))
+    let milli = if size == 20 { 0i64 } else if text.byte(19) == '.' { digits_at(text, 20, 3) } else { -1i64 }
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 || milli < 0 { return .None }
+    .Some(date_time(days, hour.to_f64(), minute.to_f64(), second.to_f64(), milli.to_f64()))
+}
+
+fn parse_date(text: str) -> (f64, bool) {
+    if common_iso(text) is .Some(time) { return (time, false) }
+    let s = DateScan { text }
+    s.advance()
+    let f = ParsedDate {}
+    let read = match f.iso_date(mut s) { .Complete => true, .Invalid => false, .Partial => f.legacy(mut s) }
+    if read { f.write() } else { (std.f64.NAN, false) }
+}
+
+// Whether JavaScriptCore reads this literal like V8 on every host: an ISO date
+// that exists, or a date and time with a zone.
+fn portable_date(text: str) -> bool {
+    if !has_digit(text) { return true }
+    let s = DateScan { text }
+    s.advance()
+    let f = ParsedDate {}
+    match f.iso_date(mut s) { .Complete => {}, _ => return false }
+    let (time, local) = f.write()
+    !local && !time.is_nan() && f.day[2] <= std.time.days_in_month(f.day[0].to_i32(), std.time.Month(f.day[1].to_u8())).to_i64()
+}
+
+// Text without a digit is an invalid date in every engine.
+priv fn has_digit(text: str) -> bool {
+    for i in 0..text.len() {
+        if std.text.is_ascii_digit(text.byte(i)) { break true }
+    } else { false }
+}
+
+test "date strings follow V8's ISO and legacy rules" {
+    let dates: Vec<(str, f64)> = [
+        ("October 13, 2014 11:13:00Z", 1413198780000.0), ("-001234-06-05 10:08:09 UTC", -101095048311000.0),
+        ("2014-10-13T11:13+0130", 1413193380000.0), ("Oct 13 2014 11:13 PM GMT-8", 1413270780000.0),
+        ("2024-02-30", 1709251200000.0),
+    ]
+    for (text, time) in dates {
+        let (got, local) = parse_date(text)
+        assert got == time && !local
+    }
+    let (time, local) = parse_date("10/13/2014, 11:13:00\u{202f}AM")
+    assert time == 1413198780000.0 && local
+    for text in ["", "5x", "2024-01-01T10:00ZZ", "1 2 3 4", "Oct 13 2014 13:00 PM"] {
+        let (bad, _) = parse_date(text)
+        assert bad.is_nan()
+    }
+}

@@ -26,7 +26,9 @@ class NodeWriteStream(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name).resolve()
+        # The folder above the project belongs to the test as well.
+        self.root = Path(tmp.name).resolve() / "project"
+        self.root.mkdir()
 
     def write(self, name, source):
         path = self.root / name
@@ -222,9 +224,13 @@ class NodeWriteStream(unittest.TestCase):
         """, [True, ["write", True], ["end", True], ["error", True], ["close", True, 0, ""]])
 
     def test_no_host_writes_or_path_redirection(self):
-        host = self.write("canary", "unchanged")
-        for target in [str(host), "canary", "/tmp/bloodjs/../forbidden",
-                       "/tmp/bloodjs/../bloodjs/reentry"]:
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        host = Path(outside.name).resolve() / "canary"
+        host.write_text("unchanged")
+        (self.root / "link").symlink_to(host)
+        for target, code in [(str(host), "EACCES"), ("../forbidden-bloodjs", "EACCES"), ("link", "EACCES"),
+                             ("missing/../canary", "ENOENT")]:
             with self.subTest(target=target):
                 script = self.write("guard.mjs", IMPORTS + """
                     const target = TARGET;
@@ -235,7 +241,8 @@ class NodeWriteStream(unittest.TestCase):
                     s.on("close", () => console.log(JSON.stringify(log)));
                     s.end("changed", err => log.push(err.code));
                 """.replace("TARGET", json.dumps(target)))
-                self.assertEqual(json.loads(self.cli(BIN, script)), ["EACCES", ["EACCES", True, "open"]])
+                self.assertEqual(json.loads(self.cli(BIN, script)), [code, [code, True, "open"]])
+                self.assertFalse((self.root.parent / "forbidden-bloodjs").exists())
                 self.assertEqual(host.read_text(), "unchanged")
 
     def test_replaced_file_is_never_overwritten(self):
@@ -250,15 +257,16 @@ class NodeWriteStream(unittest.TestCase):
                 log.push(fs.readFileSync(path, "utf8"));
                 console.log(JSON.stringify(log));
             });
-            s.end("incorrect", err => log.push(err.code));
+            s.end("unlinked", err => log.push(err ?? null));
         """)
-        self.assertEqual(json.loads(self.cli(BIN, script)), ["EIO", "EIO", "replacement"])
+        self.assertEqual(json.loads(self.cli(BIN, script)), [None, "replacement"])
 
     def test_await_and_file_isolation(self):
         files = [self.write(f"writer{i}.test.ts", """
             import {test, expect} from "vitest";
             import {createWriteStream, existsSync, readFileSync} from "node:fs";
-            const dest = "/tmp/bloodjs/shared";
+            import {tmpdir} from "node:os";
+            const dest = tmpdir() + "/shared";
             test("write", async () => {
                 expect(existsSync(dest)).toBe(false);
                 const s = createWriteStream(dest, {flags:"wx"});
@@ -281,8 +289,9 @@ class NodeWriteStream(unittest.TestCase):
         path = self.write("collection.test.ts", """
             import {describe, test, expect} from "vitest";
             import * as fs from "node:fs";
+            import {tmpdir} from "node:os";
             describe("nested", () => {
-                const path = "/tmp/bloodjs/out";
+                const path = tmpdir() + "/out";
                 fs.createWriteStream(path).end("done");
                 test("read", () => expect(fs.readFileSync(path,"utf8")).toBe("done"));
                 test("exclusive", async () => {
@@ -304,13 +313,14 @@ class NodeWriteStream(unittest.TestCase):
             import {test} from "node:test";
             import assert from "node:assert/strict";
             import {createWriteStream, readFileSync} from "node:fs";
-            test("access", () => { createWriteStream("/tmp/bloodjs/missing/out").end("x"); });
+            import {tmpdir} from "node:os";
+            test("access", () => { createWriteStream(tmpdir() + "/missing/out").end("x"); });
             test("callback", () => {
-                const s = createWriteStream("/tmp/bloodjs/cb");
+                const s = createWriteStream(tmpdir() + "/cb");
                 s.end("ok", () => assert.equal(readFileSync(s.path,"utf8"), "wrong", "callback check"));
             });
             test("listener", () => {
-                const s = createWriteStream("/tmp/bloodjs/listener");
+                const s = createWriteStream(tmpdir() + "/listener");
                 s.on("close", () => assert.equal(s.bytesWritten, 99, "listener check"));
                 s.end("ok");
             });
@@ -320,12 +330,13 @@ class NodeWriteStream(unittest.TestCase):
         self.write(path.name, source.replace("missing/out", "out").replace("wrong", "ok").replace("99", "2"))
         self.check(path, passed=3)
 
-    def test_cumulative_file_limit_and_file_urls(self):
+    def test_appended_streams_and_file_urls(self):
         path = self.write("boundary.test.ts", """
             import {test, expect} from "vitest";
             import fs from "node:fs";
             import {pathToFileURL} from "node:url";
-            const dest = pathToFileURL("/tmp/bloodjs/boundary");
+            import {tmpdir} from "node:os";
+            const dest = pathToFileURL(tmpdir() + "/boundary");
             function chunk() {
                 const s = fs.createWriteStream(dest, {flags:"a"});
                 s.end(Buffer.alloc(524288));
@@ -335,28 +346,32 @@ class NodeWriteStream(unittest.TestCase):
             test("second", chunk);
             test("third", chunk);
             test("fourth", chunk);
-            test("at limit", () => expect(fs.statSync(dest).size).toBe(2097152));
-            test("overflow", () => {
-                const s = fs.createWriteStream(dest, {flags:"a"});
-                s.on("error", () => {});
-                s.end("x");
+            test("whole", () => expect(fs.readFileSync(dest).length).toBe(2097152));
+            test("fifth", chunk);
+            test("stat", () => expect(fs.statSync(dest).size).toBe(2621440));
+            test("whole files over 2 MiB", () => {
+                const text = "é".repeat(1500000);
+                expect(fs.readFileSync(dest).length).toBe(2621440);
+                fs.writeFileSync(dest, text);
+                fs.copyFileSync(dest, tmpdir() + "/copy");
+                expect(fs.readFileSync(tmpdir() + "/copy", "utf8") === text).toBe(true);
             });
-            test("unchanged", () => expect(fs.statSync(dest).size).toBe(2097152));
+            test("one chunk over 2 MiB", async () => {
+                const s = fs.createWriteStream(tmpdir() + "/chunk");
+                s.end(Buffer.alloc(3000000));
+                await new Promise((resolve, reject) => s.on("finish", resolve).on("error", reject));
+                expect(fs.statSync(tmpdir() + "/chunk").size).toBe(3000000);
+            });
         """)
-        self.check(path, passed=6, errors=["2 MiB maximum"])
+        self.check(path, passed=9)
 
     def test_unsupported_options_and_limits_cannot_be_caught_as_success(self):
         path = self.write("limits.test.js", """
             import {test} from "node:test";
             import {createWriteStream} from "node:fs";
-            const path = "/tmp/bloodjs/limits";
+            import {tmpdir} from "node:os";
+            const path = tmpdir() + "/limits";
             test("fd", () => { try { createWriteStream(path, {fd:1}); } catch (e) {} });
             test("flags", () => { try { createWriteStream(path, {flags:"r+"}); } catch (e) {} });
-            test("limit", () => {
-                const s = createWriteStream(path);
-                s.on("error", () => {});
-                const mb = Buffer.alloc(1048576);
-                try { s.write(mb); s.write(mb); s.end("!"); } catch (e) {}
-            });
         """)
-        self.check(path, passed=0, errors=["option 'fd'", "option 'flags'", "2 MiB maximum"])
+        self.check(path, passed=0, errors=["option 'fd'", "option 'flags'"])

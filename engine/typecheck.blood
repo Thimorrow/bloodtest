@@ -1,0 +1,195 @@
+namespace bloodjs
+
+// Vitest's test.typecheck. The checker of the project reads the types, and a
+// test passes if no error lies in its callback. Nothing in the files runs.
+@derive(std.Json)
+struct Typecheck {
+    checker: str = "tsc",
+    include: Vec<str> = [],
+    exclude: Option<Vec<str>> = .None,
+    allow_js: bool = false,
+    ignore_source_errors: bool = false,
+    tsconfig: str = "",
+}
+
+pub struct TypeReport {
+    file: str,
+    report: FileReport = FileReport {},
+}
+
+priv struct TypeError { file: str, line: u64, column: u64, message: str, used: bool = false }
+
+priv struct TypeTest { titles: Vec<str>, start: u64, end: u64, status: str }
+
+priv fn type_issue(line: u64, message: str) -> Issue { Issue { line, message: "Typecheck: $message" } }
+
+pub fn typecheck(cfg: ViteConfig, filter: str) -> Vec<TypeReport> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let reports: Vec<TypeReport> = []
+    try { cfg.typecheck_files(filter, mut reports)? } catch {
+        e => reports.push(TypeReport { file: "typecheck", report: FileReport { failed: 1, errors: [e.description()] } }),
+    }
+    reports
+}
+
+priv fn ViteConfig.typecheck_files(cfg: ViteConfig, filter: str, mut reports: Vec<TypeReport>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Issue } {
+    let .Some(plan) = cfg.typecheck else { return }
+    let scan = cfg.clone()
+    scan.include = plan.include.clone()
+    if plan.exclude is .Some(exclude) { scan.exclude = exclude.clone() }
+    let files = vitest_filter(absolutize_files(cfg.root, scan.discover()?), cfg.typecheck_filters, std.sys.Fs.resolve(".") ?? "")
+    if files.is_empty() { return }
+    let output = run_checker(cfg.root, plan)?
+    let text = "${output.stdout}\n${output.stderr}"
+    if text.contains("The TypeScript Compiler - Version") || text.contains("COMMON COMMANDS") {
+        fail type_issue(0, "${plan.checker} found no tsconfig.json")
+    }
+    let errors = type_errors(text, cfg.root)
+    let failed = false
+    for file in files {
+        let report = FileReport {}
+        try { check_types(file, cfg.root, filter, mut errors, mut report)? } catch {
+            e => { report.failed += 1; report.errors.push(e.description()) },
+        }
+        failed = failed || report.failed > 0
+        reports.push(TypeReport { file: file.clone(), report })
+    }
+    let rest = FileReport {}
+    for error in errors {
+        if error.used { continue }
+        failed = true
+        if !plan.ignore_source_errors { rest.errors.push("${error.file}:${error.line}:${error.column}: ${error.message}") }
+    }
+    // A checker that ended without a usable message has checked nothing.
+    if !failed && output.status != (std.sys.Exit.Code { code: 0 }) { rest.errors.push("${plan.checker} failed: ${std.text.trim(text)}") }
+    rest.failed = rest.errors.len()
+    if rest.failed > 0 { reports.push(TypeReport { file: "typecheck", report: rest }) }
+}
+
+priv fn run_checker(root: str, plan: Typecheck) -> std.sys.Output needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Issue } {
+    let program = plan.checker.clone()
+    let dir = root.clone()
+    while !plan.checker.contains("/") {
+        let local = std.path.join(dir, "node_modules/.bin/${plan.checker}")
+        if try { let _ = std.sys.Fs.stat(local)?; true } catch { std.sys.IoError { .. } => false } { program = local; break }
+        dir = std.path.parent(dir) ?? break
+    }
+    try {
+        let temp = std.r#test.TempDir.with_prefix("typecheck-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cmd = std.sys.command(program)
+        cmd.cwd = root.clone()
+        cmd.args = ["--noEmit", "--pretty", "false", "--incremental", "--tsBuildInfoFile", temp.join("tsconfig.tmp.tsbuildinfo")?]
+        if plan.allow_js { cmd.args.push("--allowJs"); cmd.args.push("--checkJs") }
+        if !plan.tsconfig.is_empty() { cmd.args.push("-p"); cmd.args.push(std.path.join(root, plan.tsconfig)) }
+        cmd.timeout_ns = 300000000000
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail type_issue(0, "Cannot run ${plan.checker}"),
+    }
+}
+
+// Lines such as "a.ts(3,5): error TS2322: Text", with indented details below.
+priv fn type_errors(text: str, root: str) -> Vec<TypeError> {
+    let errors: Vec<TypeError> = []
+    for raw in text.split("\n") {
+        let line = std.text.trim_end(raw)
+        if line.starts_with(" ") {
+            if !errors.is_empty() { errors[errors.len() - 1].message.push("\n$line") }
+            continue
+        }
+        let end = line.find("): error TS") ?? continue
+        let open = line[0..end].rfind("(") ?? continue
+        let place = line[open + 1..end].clone().split(",")
+        if place.len() != 2 { continue }
+        errors.push(TypeError { file: std.path.normalize(std.path.join(root, line[0..open].clone())), line: std.num.parse_u64(place[0]) ?? 0, column: std.num.parse_u64(place[1]) ?? 0, message: line[end + 3..line.len()].clone() })
+    }
+    errors
+}
+
+priv fn check_types(file: str, root: str, filter: str, mut errors: Vec<TypeError>, mut report: FileReport) needs { std.sys.Fs } fails { Issue } {
+    let source = std.sys.Fs.read_text(file) ?? fail type_issue(0, "Cannot read $file")
+    let program = parse_file(source, true)?
+    let name = if file.starts_with("$root/") { file[root.len() + 1..file.len()].clone() } else { file.clone() }
+    let tests: Vec<TypeTest> = []
+    collect_types(program, source, program.modules[0].body, [name], "", mut tests)?
+    let lines = source.split("\n")
+    for error in mut errors {
+        if error.file != file { continue }
+        error.used = true
+        let at = 0u64
+        for i in 0..lines.len() { if i + 1 < error.line { at += lines[i].len() + 1 } }
+        if error.line > 0 && error.line <= lines.len() && error.column > 0 { at = utf16_seek_forward(source, at, 0, error.column - 1).0 }
+        let text = "${error.line}:${error.column}: ${error.message}"
+        let owner: Option<u64> = for i in 0..tests.len() { if tests[i].start <= at && at < tests[i].end { break .Some(i) } } else { .None }
+        if owner is .Some(i) {
+            if tests[i].status == "skipped" { continue }
+            tests[i].status = "failed"
+            text = "${std.text.join(tests[i].titles, " > ")} > $text"
+        } else { report.failed += 1 }
+        report.errors.push(text)
+    }
+    for item in tests {
+        if item.status != "failed" && !std.text.join(item.titles.slice(1, item.titles.len()), " ").contains(filter) { continue }
+        match item.status {
+            "passed" => report.passed += 1,
+            "failed" => report.failed += 1,
+            _ => report.skipped += 1,
+        }
+        report.cases.push(CaseResult { titles: item.titles.clone(), status: item.status.clone() })
+    }
+}
+
+// Vitest reads the names from the source, without running it.
+priv fn collect_types(program: Program, source: str, id: u64, titles: Vec<str>, inherited: str, mut tests: Vec<TypeTest>) fails { Issue } {
+    let node = program.nodes[id]
+    if node.op == "call" {
+        let callee = node.children[0]
+        let words: Vec<str> = []
+        while program.nodes[callee].op == "get" {
+            words.push(program.nodes[callee].text.clone())
+            callee = program.nodes[callee].children[0]
+        }
+        let base = program.nodes[callee]
+        let made = base.op == "call" && called_api(program, callee)
+        if made || (base.op == "id" && base.text is "test" | "it" | "describe" | "suite") {
+            let mode = inherited.clone()
+            for word in words {
+                match word {
+                    "skip" | "todo" => mode = "skipped",
+                    "concurrent" | "sequential" => {},
+                    _ => fail type_issue(node.line, "Unsupported ${base.text}.$word"),
+                }
+            }
+            if made { fail type_issue(node.line, "Unsupported dynamic test") }
+            if node.children.len() < 2 || program.nodes[node.children[1]].op != "str" { fail type_issue(node.line, "Unsupported test name") }
+            let title = program.nodes[node.children[1]].text.clone()
+            if !source.contains(title) { fail type_issue(node.line, "Unsupported escape in a test name") }
+            let path = titles.clone()
+            path.push(title)
+            if base.text is "describe" | "suite" {
+                for i in 2..node.children.len() { collect_types(program, source, node.children[i], path, mode, mut tests)? }
+                return
+            }
+            let entry = TypeTest { titles: path, start: 0, end: 0, status: if mode.is_empty() { "passed" } else { mode } }
+            for i in 2..node.children.len() {
+                let arg = program.nodes[node.children[i]]
+                if arg.op == "object" { fail type_issue(node.line, "Unsupported test options") }
+                if arg.source_span != 0 {
+                    let span = program.sources.spans[arg.source_span - 1]
+                    entry.start = span.start
+                    entry.end = span.end
+                }
+            }
+            tests.push(entry)
+            return
+        }
+    }
+    for child in node.children { collect_types(program, source, child, titles, inherited, mut tests)? }
+}
+
+// A call such as test.each([])("name", ...) or test.skipIf(x)("name", ...).
+priv fn called_api(program: Program, call: u64) -> bool {
+    let id = call
+    while program.nodes[id].op is "call" | "get" { id = program.nodes[id].children[0] }
+    program.nodes[id].op == "id" && program.nodes[id].text is "test" | "it" | "describe" | "suite"
+}

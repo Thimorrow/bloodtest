@@ -59,6 +59,7 @@ type vitestCompile struct {
 	GlobalDefines map[string]string
 	KitRuntime    string
 	Lingui        bool
+	LinguiMacros  bool
 	External      []string
 	viteResolve
 	HookKey     string
@@ -567,6 +568,9 @@ func (r *settingsReader) plugins(v any) error {
 		case svelteTesting:
 			r.config.testing = &item
 		case plugin:
+			if item.name == "@lingui/swc-plugin" {
+				r.config.LinguiMacros = true
+			}
 			if item.name == "@tailwindcss/vite" {
 				r.config.notes = append(r.config.notes, "Tailwind CSS generation (CSS processing is disabled)")
 			}

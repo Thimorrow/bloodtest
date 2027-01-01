@@ -201,11 +201,11 @@ class NodeDeprecate(unittest.TestCase):
     def test_recursion_does_not_bypass_the_vm_limit(self):
         self.write("loop.mjs", IMPORTS + """
             const f = deprecate(function loop() { return f(); }, "loop");
-            try { f(); } catch (e) { console.log("swallowed"); }
+            try { f(); } catch (e) { if (e instanceof RangeError) throw e; console.log("swallowed"); }
         """)
         for tool in TOOLS:
             proc = self.cli(tool, "loop.mjs", status=1)
-            self.assertIn("recursion limit", proc.stderr)
+            self.assertIn("Maximum call stack size exceeded", proc.stderr)
             self.assertEqual(proc.stderr.count("DeprecationWarning: loop"), 1)
             self.assertEqual(proc.stdout, "")
 

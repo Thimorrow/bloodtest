@@ -6,6 +6,7 @@
 #include <JavaScriptCore/JavaScript.h>
 #include <dlfcn.h>
 #include <limits.h>
+#include <poll.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
@@ -27,6 +28,54 @@ extern void JSContextGroupClearExecutionTimeLimit(JSContextGroupRef);
 extern void JSGlobalContextSetUnhandledRejectionCallback(JSGlobalContextRef,
                                                          JSObjectRef,
                                                          JSValueRef *);
+
+// JSC exports this SPI on macOS and in JavaScriptCoreGTK 4.1. Unlike
+// JSObjectSetPrivate, the collector traces the value.
+extern bool JSObjectSetPrivateProperty(JSContextRef, JSObjectRef, JSStringRef,
+                                       JSValueRef);
+extern JSValueRef JSObjectGetPrivateProperty(JSContextRef, JSObjectRef,
+                                             JSStringRef);
+
+// These optional JSC exports let bun:jsc report real heap statistics.
+// Never replace a requested synchronous collection with a no-op.
+#ifdef __APPLE__
+#define BT_OPTIONAL_JSC __attribute__((weak_import))
+#else
+#define BT_OPTIONAL_JSC __attribute__((weak))
+#endif
+extern JSObjectRef JSGetMemoryUsageStatistics(JSContextRef) BT_OPTIONAL_JSC;
+extern void JSSynchronousGarbageCollectForDebugging(JSContextRef) BT_OPTIONAL_JSC;
+
+#if defined(__linux__) && !defined(BT_LIST_JSC)
+// Pure BloodJS needs no JavaScriptCore. Load the library on
+// the first actual API call, which may come from a compiler or VM thread.
+static void *required_symbol(void *library, const char *name) {
+  void *address = dlsym(library, name);
+  if (!address) {
+    fprintf(stderr, "bloodtest: %s\n", dlerror());
+    _exit(1);
+  }
+  return address;
+}
+
+#include "../build/jsc-api.h"
+
+static void load_jsc(void) {
+  // Existing optional SPI lookups and native adapters use RTLD_DEFAULT.
+  void *library = dlopen("libjavascriptcoregtk-4.1.so.0", RTLD_LAZY | RTLD_GLOBAL);
+  if (!library) {
+    fprintf(stderr, "bloodtest: cannot load JavaScriptCoreGTK 4.1: %s\n", dlerror());
+    _exit(1);
+  }
+  bind_jsc(library);
+}
+
+static inline const struct JSApi *jsc_api(void) {
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  pthread_once(&once, load_jsc);
+  return &api;
+}
+#endif
 
 // Persistent C-only thread pool for JavaScriptCore. JSC can suspend and scan
 // VM threads between runs, while Blood workers enter Go and switch stacks.
@@ -873,16 +922,6 @@ static void compile_classes(void) {
   JSStringRelease(code);
 }
 
-// These optional JSC exports let bun:jsc report real heap statistics.
-// Never replace a requested synchronous collection with a no-op.
-#ifdef __APPLE__
-#define BT_OPTIONAL_JSC __attribute__((weak_import))
-#else
-#define BT_OPTIONAL_JSC __attribute__((weak))
-#endif
-extern JSObjectRef JSGetMemoryUsageStatistics(JSContextRef) BT_OPTIONAL_JSC;
-extern void JSSynchronousGarbageCollectForDebugging(JSContextRef) BT_OPTIONAL_JSC;
-
 static JSValueRef heap_call(JSContextRef ctx, JSObjectRef fn, JSObjectRef self,
                             size_t argc, const JSValueRef args[], JSValueRef *err) {
   if (!JSGetMemoryUsageStatistics)
@@ -1004,6 +1043,11 @@ static char *sharp_bridge_path(void) {
   return path;
 }
 
+// engine/native/napi.c. Both libraries define Node-API, so its functions must
+// come first and pass on the calls that belong to the bridge.
+extern void bn_export(void);
+extern void *bn_foreign;
+
 static void load_sharp_bridge(void) {
   char *bridge = sharp_bridge_path();
   const char *reason = NULL;
@@ -1012,7 +1056,9 @@ static void load_sharp_bridge(void) {
   } else if (bridge[0] != '/') {
     reason = "The sharp bridge path must be absolute";
   } else {
+    bn_export();
     void *library = dlopen(bridge, RTLD_NOW | RTLD_GLOBAL);
+    bn_foreign = library;
     if (library) sharp_init = (SharpInit)dlsym(library, "bt_sharp_init");
     if (!sharp_init) reason = dlerror();
   }
@@ -1153,11 +1199,9 @@ static int64_t drain_timers(File *f, JSObjectRef state) {
       return error(f, f->callback_deadline
                           ? "Timer queue exceeded the test callback limit"
                           : "Timer queue exceeded the five-second limit");
-    if (delay > 0) {
-      long ms = (long)delay;
-      struct timespec pause = {ms / 1000, (ms % 1000) * 1000000};
-      nanosleep(&pause, NULL);
-    }
+    // macOS stretches nanosleep() many times over in a background job.
+    if (delay > 0)
+      poll(NULL, 0, (int)delay);
   }
 }
 
@@ -1485,8 +1529,19 @@ static char *path_of(File *f) {
   return path;
 }
 
+#ifdef __linux__
+// Present only in the training build (PGO=1), whose counters _exit would drop.
+extern int __llvm_profile_write_file(void) __attribute__((weak));
+#endif
+
 // Skip destroying VMs and caches that the system reclaims at once.
-void bt_quit(int32_t status) { _exit(status); }
+void bt_quit(int32_t status) {
+#ifdef __linux__
+  if (__llvm_profile_write_file)
+    __llvm_profile_write_file();
+#endif
+  _exit(status);
+}
 
 static void renew(void *opaque) {
   release(opaque);

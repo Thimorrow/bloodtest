@@ -5,9 +5,8 @@ namespace bloodjs
 // that identity. A setter records the new time in Machine.date_times. Date
 // methods, operators, property keys, call arguments and host calls take the
 // time from there, so reading a variable or a property costs nothing extra.
-// Scripts use wall time unless a file's fake clock is active. Neither supplies a
-// local time zone. Local getters, setters, multi-argument construction and strings use UTC on every host.
-// Date-only strings use midnight UTC. A time still needs a zone.
+// Scripts use wall time unless a file's fake clock is active. Local methods use
+// the zone in date_zone.blood.
 priv const DAY_MS: i64 = 86400000
 
 // Own properties share the Date identity, independently of time mutations.
@@ -43,42 +42,17 @@ priv fn refresh_copies(times: Map<u64, f64>, mut values: Vec<Value>) {
         if value.kind == Kind.Date && times.lookup(value.index) is .Some(time) { value.number = time }
     }
 }
-priv fn refresh_record(times: Map<u64, f64>, mut data: Record) {
-    refresh_copies(times, mut data.items)
-    refresh_copies(times, mut data.keys)
-    for prop in mut data.properties {
-        if prop.value.kind == Kind.Date && times.lookup(prop.value.index) is .Some(time) { prop.value.number = time }
-    }
-}
 
 // An operand may be evaluated before a sibling mutates the same date. Update
-// such temporaries before a call frame or an object keeps them.
+// such temporaries before a call frame keeps them.
 fn Machine.fresh_values(vm: Machine, mut values: Vec<Value>) {
     if vm.date_times.len() != 0 { refresh_copies(vm.date_times, mut values) }
 }
-fn Machine.fresh_record(vm: Machine, mut data: Record) {
-    if vm.date_times.len() != 0 { refresh_record(vm.date_times, mut data) }
-}
 
-// Host operations such as JSON.stringify and the matchers read nested dates
-// straight from the arenas. Update the stored copies once after a mutation,
-// before the next host call that can reach them. The result replaces the
-// arguments when one of them is an old copy.
-fn Machine.sync_dates(mut vm: Machine, target: Value, args: Vec<Value>, receiver: Value, line: u64) -> Option<Vec<Value>> fails { Issue } {
-    if vm.dates_stale && !target.text.starts_with("Date.") {
-        let reaches = target.kind == Kind.Matcher || (receiver.object_like() && receiver.kind != Kind.Date) ||
-            for arg in args { if arg.object_like() && arg.kind != Kind.Date { break true } } else { false }
-        if reaches {
-            vm.spend_steps(vm.heap.len() / 64, line)?
-            for data in mut vm.heap { refresh_record(vm.date_times, mut data) }
-            for local in mut vm.locals {
-                if local.slot.value.kind == Kind.Date && vm.date_times.lookup(local.slot.value.index) is .Some(time) {
-                    local.slot.value.number = time
-                }
-            }
-            vm.dates_stale = false
-        }
-    }
+// Host operations with direct Date arguments expect their latest time value.
+// Nested Date readers consult vm.date_times directly instead of scanning the heap.
+fn Machine.sync_dates(vm: Machine, args: Vec<Value>) -> Option<Vec<Value>> {
+    if args.is_empty() { return .None }
     let old = for arg in args {
         if vm.old_date(arg) { break true }
     } else { false }
@@ -96,7 +70,7 @@ fn time_clip(time: f64) -> f64 {
 
 // Every engine bounds the year and month before it applies the day offset. The
 // specification leaves the bounds open. These are V8's.
-priv fn date_days(year: f64, month: f64, day: f64) -> f64 {
+fn date_days(year: f64, month: f64, day: f64) -> f64 {
     if year.is_nan() || month.is_nan() || year.abs() > 1000000.0 || month.abs() > 10000000.0 { return std.f64.NAN }
     let months = 12 * year.to_i64() + month.to_i64()
     let whole = std.i64.div_floor(months, 12)
@@ -104,277 +78,8 @@ priv fn date_days(year: f64, month: f64, day: f64) -> f64 {
     std.time.days_from_civil(first).to_f64() + day - 1.0
 }
 
-priv fn date_time(days: f64, hour: f64, minute: f64, second: f64, milli: f64) -> f64 {
-    time_clip(days * 86400000.0 + (hour * 3600000.0 + minute * 60000.0 + second * 1000.0 + milli))
-}
-
-@derive(Copy)
-priv struct DateScan { text: view str, at: u64 = 0, ok: bool = true }
-
-priv fn DateScan.eat(mut s: DateScan, byte: u8) -> bool {
-    if s.at >= s.text.len() || s.text.byte(s.at) != byte { return false }
-    s.at += 1
-    true
-}
-priv fn DateScan.need(mut s: DateScan, byte: u8) { if !s.eat(byte) { s.ok = false } }
-priv fn DateScan.digit(mut s: DateScan) -> Option<u64> {
-    if s.at >= s.text.len() || !std.text.is_ascii_digit(s.text.byte(s.at)) { return .None }
-    s.at += 1
-    .Some((s.text.byte(s.at - 1) - '0').to_u64())
-}
-priv fn DateScan.digits(mut s: DateScan, count: u64) -> u64 {
-    let n = 0u64
-    for i in 0..count {
-        let .Some(digit) = s.digit() else { s.ok = false; return 0 }
-        n = 10 * n + digit
-    }
-    n
-}
-// Engines ignore digits after the third. V8 misreads some fractions of more than
-// nine digits, so leave the rest unread and let the caller reject the string.
-priv fn DateScan.fraction(mut s: DateScan) -> u64 {
-    let milli = 100 * s.digits(1)
-    let scale = 10u64
-    for i in 1..9 {
-        let .Some(digit) = s.digit() else { break }
-        milli += scale * digit
-        scale /= 10
-    }
-    milli
-}
-
-// Lowercase ASCII letters.
-priv fn DateScan.word(mut s: DateScan) -> str {
-    let out = ""
-    while s.at < s.text.len() {
-        let c = s.text.byte(s.at) | 32
-        if c < 'a' || c > 'z' { break }
-        out.push_byte(c)
-        s.at += 1
-    }
-    out
-}
-priv fn DateScan.one_or_two(mut s: DateScan) -> u64 {
-    let n = s.digits(1)
-    if s.digit() is .Some(digit) { 10 * n + digit } else { n }
-}
-
-priv fn unsupported_date(line: u64) -> Issue {
-    Issue { line, message: "Unsupported date string. Use an ISO 8601 date, or a date and time with a zone" }
-}
-priv fn past_month_end(line: u64) -> Issue {
-    Issue { line, message: "Unsupported date string. Engines disagree about a day past the end of its month" }
-}
-
-// The one-based position of a full or three-letter English name.
-priv fn name_position(names: str, word: str) -> Option<u64> {
-    let all = names.split(" ")
-    for i in 0..all.len() {
-        if word == all[i] || word == all[i][0..3] { return .Some(i + 1) }
-    }
-    .None
-}
-
-priv fn DateScan.legacy_clock(mut s: DateScan) -> (u64, u64, u64, u64) {
-    let hour = s.one_or_two()
-    s.need(':')
-    let minute = s.digits(2)
-    let second = 0u64
-    let milli = 0u64
-    if s.eat(':') {
-        second = s.digits(2)
-        if s.eat('.') { milli = s.fraction() }
-    }
-    (hour, minute, second, milli)
-}
-
-// Numeric US local date-times require a four-digit year and an explicit
-// clock. Keep ambiguous date-only forms and short years unsupported.
-priv fn parse_slash_date(text: str, line: u64) -> f64 fails { Issue } {
-    let s = DateScan { text }
-    let month = s.one_or_two()
-    s.need('/')
-    let day = s.one_or_two()
-    s.need('/')
-    let year = s.digits(4)
-    s.need(' ')
-    let (hour, minute, second, milli) = s.legacy_clock()
-    if !s.ok || s.at != text.len() || year < 100 { fail unsupported_date(line) }
-    if month < 1 || month > 12 || day < 1 || day > 31 || hour > 24 || minute > 59 || second > 59 ||
-        (hour == 24 && minute + second + milli > 0) { return std.f64.NAN }
-    if day > std.time.days_in_month(year.to_i32(), std.time.Month(month.to_u8())).to_u64() { fail past_month_end(line) }
-    let days = date_days(year.to_f64(), month.to_f64() - 1.0, day.to_f64())
-    date_time(days, hour.to_f64(), minute.to_f64(), second.to_f64(), milli.to_f64())
-}
-
-// The formats of toDateString, toString and toUTCString, HTTP, cookies and
-// RFC 2822. Like other engines, ignore a wrong day of the week.
-priv fn parse_named_date(text: str, line: u64) -> f64 fails { Issue } {
-    let s = DateScan { text }
-    let word = s.word()
-    if name_position("sunday monday tuesday wednesday thursday friday saturday", word).is_some() {
-        let _ = s.eat(',')
-        s.need(' ')
-        word = s.word()
-    }
-    let day = 0u64
-    if word.is_empty() {
-        day = s.one_or_two()
-        let separator = if s.eat('-') { '-' } else { s.need(' '); ' ' }
-        word = s.word()
-        s.need(separator)
-    } else {
-        s.need(' ')
-        day = s.one_or_two()
-        let _ = s.eat(',')
-        s.need(' ')
-    }
-    let .Some(month) = name_position("january february march april may june july august september october november december", word) else {
-        fail unsupported_date(line)
-    }
-    let year = 0u64
-    let start = s.at
-    while s.at - start < 6 {
-        let .Some(digit) = s.digit() else { break }
-        year = 10 * year + digit
-    }
-    // Engines map other short years to different centuries.
-    if s.at - start == 2 { year += if year < 50 { 2000u64 } else { 1900u64 } }
-    else if s.at - start < 4 || year < 100 { s.ok = false }
-    let date_only = s.at == text.len()
-    if !date_only { s.need(' ') }
-    let hour = 0u64
-    let minute = 0u64
-    let second = 0u64
-    let milli = 0u64
-    if s.at < text.len() && std.text.is_ascii_digit(text.byte(s.at)) {
-        let time = s.legacy_clock()
-        hour = time.0
-        minute = time.1
-        second = time.2
-        milli = time.3
-        s.need(' ')
-    }
-    let zone = s.word()
-    let offset = 0i64
-    if zone is "" | "gmt" | "utc" | "ut" | "z" {
-        let west = s.eat('-')
-        if west || s.eat('+') {
-            let hours = s.digits(2)
-            let _ = s.eat(':')
-            let minutes = s.digits(2)
-            if hours > 23 || minutes > 59 { s.ok = false }
-            offset = (60 * hours + minutes).to_i64()
-            if west { offset = -offset }
-        } else if !date_only && zone.is_empty() { s.ok = false }
-    } else {
-        // The only other names RFC 2822 gives a meaning.
-        offset = 60 * match zone {
-            "edt" => -4i64,
-            "est" | "cdt" => -5i64,
-            "cst" | "mdt" => -6i64,
-            "mst" | "pdt" => -7i64,
-            "pst" => -8i64,
-            _ => { s.ok = false; 0i64 },
-        }
-    }
-    if s.at < text.len() {
-        s.need(' ')
-        s.need('(')
-        while s.at < text.len() && !(text.byte(s.at) is '(' | ')') { s.at += 1 }
-        s.need(')')
-    }
-    if !s.ok || s.at != text.len() || second > 59 { fail unsupported_date(line) }
-    if day < 1 || day > 31 || hour > 24 || minute > 59 || (hour == 24 && minute + second + milli > 0) {
-        return std.f64.NAN
-    }
-    if day > std.time.days_in_month(year.to_i32(), std.time.Month(month.to_u8())).to_u64() { fail past_month_end(line) }
-    let days = date_days(year.to_f64(), month.to_f64() - 1.0, day.to_f64())
-    date_time(days, hour.to_f64(), minute.to_f64() - offset.to_f64(), second.to_f64(), milli.to_f64())
-}
-
-// Text without a digit is an invalid date in every engine.
-priv fn has_digit(text: str) -> bool {
-    for i in 0..text.len() {
-        if std.text.is_ascii_digit(text.byte(i)) { break true }
-    } else { false }
-}
-
-// V8 reads a bare unsigned number as a month in 2001 or a year, except
-// that exactly four digits always form an ISO year. Limit legacy input to
-// six digits, the largest year width needed by Date.
-priv fn parse_numeric_date(text: str) -> f64 {
-    let s = DateScan { text }
-    let n = s.digits(text.len())
-    if n >= 1 && n <= 12 { return date_days(2001.0, n.to_f64() - 1.0, 1.0) * DAY_MS.to_f64() }
-    if n >= 13 && n <= 31 { return std.f64.NAN }
-    let year = if n < 50 { 2000 + n } else if n < 100 { 1900 + n } else { n }
-    time_clip(date_days(year.to_f64(), 0.0, 1.0) * DAY_MS.to_f64())
-}
-
-priv fn parse_date(text: str, line: u64) -> f64 fails { Issue } {
-    if !has_digit(text) { return std.f64.NAN }
-    let digits = 0u64
-    while digits < text.len() && std.text.is_ascii_digit(text.byte(digits)) { digits += 1 }
-    if digits == text.len() && digits != 4 && digits <= 6 { return parse_numeric_date(text) }
-    if digits > 2 || (text.byte(0) is '+' | '-') { return parse_iso_date(text, line)? }
-    if digits > 0 && digits < text.len() && text.byte(digits) == '/' { return parse_slash_date(text, line)? }
-    parse_named_date(text, line)?
-}
-
-// Accept the ECMAScript date format only. An illegal element is an invalid
-// date.
-priv fn parse_iso_date(text: str, line: u64, hybrid_probe: bool = false) -> f64 fails { Issue } {
-    let s = DateScan { text }
-    let negative = s.eat('-')
-    let year = s.digits(if negative || s.eat('+') { 6u64 } else { 4u64 })
-    let month = 1u64
-    let day = 1u64
-    if s.eat('-') {
-        month = s.digits(2)
-        if s.eat('-') { day = s.digits(2) }
-    }
-    let hour = 0u64
-    let minute = 0u64
-    let second = 0u64
-    let milli = 0u64
-    let zone_hour = 0u64
-    let zone_minute = 0u64
-    let west = false
-    let local = false
-    if s.eat('T') {
-        hour = s.digits(2)
-        s.need(':')
-        minute = s.digits(2)
-        if s.eat(':') {
-            second = s.digits(2)
-            if s.eat('.') { milli = s.fraction() }
-        }
-        if !s.eat('Z') {
-            west = s.eat('-')
-            if west || s.eat('+') {
-                zone_hour = s.digits(2)
-                s.need(':')
-                zone_minute = s.digits(2)
-            } else { local = true }
-        }
-    }
-    if !s.ok || s.at != text.len() {
-        fail unsupported_date(line)
-    }
-    if (negative && year == 0) || month < 1 || month > 12 || day < 1 || day > 31 || hour > 24 || minute > 59 ||
-        second > 59 || (hour == 24 && minute + second + milli > 0) || zone_hour > 23 || zone_minute > 59 {
-        return std.f64.NAN
-    }
-    let signed = if negative { -year.to_i64() } else { year.to_i64() }
-    if day > std.time.days_in_month(signed.to_i32(), std.time.Month(month.to_u8())).to_u64() {
-        fail past_month_end(line)
-    }
-    // BloodJS local time is UTC. Hybrid selection must still defer host-local literals.
-    if local && hybrid_probe { fail Issue { line, message: "Unsupported local date string. Add Z or a UTC offset" } }
-    let offset = (60 * zone_hour + zone_minute).to_f64()
-    let days = date_days(signed.to_f64(), month.to_f64() - 1.0, day.to_f64())
-    date_time(days, hour.to_f64(), minute.to_f64() + (if west { offset } else { -offset }), second.to_f64(), milli.to_f64())
+fn date_time(days: f64, hour: f64, minute: f64, second: f64, milli: f64) -> f64 {
+    days * 86400000.0 + (hour * 3600000.0 + minute * 60000.0 + second * 1000.0 + milli)
 }
 
 fn Machine.now_ms(vm: Machine) -> f64 needs { std.sys.Clock } {
@@ -383,7 +88,7 @@ fn Machine.now_ms(vm: Machine) -> f64 needs { std.sys.Clock } {
 }
 
 priv fn Machine.date_components(mut vm: Machine, args: Vec<Value>, line: u64) -> f64 fails { Issue } {
-    let parts: Vec<f64> = [std.f64.NAN, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    let parts: [f64; 7] = [std.f64.NAN, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
     for i in 0..std.num.min(args.len(), 7) {
         if args[i].kind == Kind.BigInt { fail vm.node_error(line, "", "Cannot convert a BigInt value to a number")? }
         if args[i].kind == Kind.Symbol { fail vm.node_error(line, "", "Cannot convert a Symbol value to a number")? }
@@ -410,16 +115,23 @@ fn Machine.date_arguments(mut vm: Machine, p: Program, args: Vec<Value>, line: u
     converted
 }
 
+priv fn Machine.read_date(mut vm: Machine, text: str, line: u64) -> f64 fails { Issue } {
+    let (time, local) = parse_date(text)
+    if local { vm.local_to_utc(time, line)? } else { time_clip(time) }
+}
+
 fn Machine.new_date(mut vm: Machine, args: Vec<Value>, line: u64) -> Value needs { std.sys.Clock } fails { Issue } {
-    let time = if args.len() > 1 { vm.date_components(args, line)? }
+    let time = if args.len() > 1 { vm.local_to_utc(vm.date_components(args, line)?, line)? }
         else if args.is_empty() { vm.now_ms() }
         else if args[0].kind == Kind.String {
             vm.spend_steps(args[0].text.len(), line)?
-            parse_date(args[0].text, line)?
+            vm.read_date(args[0].text, line)?
         } else if args[0].kind == Kind.BigInt {
             fail vm.node_error(line, "", "Cannot convert a BigInt value to a number")?
         } else if args[0].kind == Kind.Symbol {
             fail vm.node_error(line, "", "Cannot convert a Symbol value to a number")?
+        } else if args[0].kind == Kind.Date {
+            time_clip(vm.date_now(args[0]))
         } else { time_clip(args[0].numeric(line)?) }
     vm.charge(64, line)?
     vm.identity += 1
@@ -429,26 +141,30 @@ fn Machine.new_date(mut vm: Machine, args: Vec<Value>, line: u64) -> Value needs
 fn Machine.date_call(mut vm: Machine, p: Program, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if name == "Date.now" { return number(vm.now_ms()) }
     if name == "Date.parse" {
+        if !args.is_empty() && args[0].kind == Kind.String {
+            vm.spend_steps(args[0].text.len(), line)?
+            return number(vm.read_date(args[0].text, line)?)
+        }
         let input = if args.is_empty() { Value {} } else { args[0].clone() }
         if input.kind == Kind.Symbol { fail vm.node_error(line, "", "Cannot convert a Symbol value to a string")? }
         let text = if input.primitive() {
             input.display()
-        } else if input.kind is .Object | .Array {
+        } else if input.kind is .Object | .Array | .Date {
             vm.string_value(p, input, line)?.text
         } else {
             fail Issue { line, message: "Unsupported ${input.kind.name()} input to Date.parse" }
         }
         vm.spend_steps(text.len(), line)?
-        return number(parse_date(text, line)?)
+        return number(vm.read_date(text, line)?)
     }
     // Called without new, Date ignores its arguments.
-    if name == "Date" { return string(date_string(vm.now_ms())) }
+    if name == "Date" { return string(vm.date_string(vm.now_ms(), line)?) }
     if name != "Date.UTC" { fail Issue { line, message: "Unsupported Date operation '$name'" } }
     let values: Vec<Value> = []
     for i in 0..std.num.min(args.len(), 7) {
         values.push(number(vm.date_argument(p, args, i, line)?))
     }
-    number(vm.date_components(values, line)?)
+    number(time_clip(vm.date_components(values, line)?))
 }
 
 fn push_padded(mut out: str, n: u64, width: u64) {
@@ -494,7 +210,7 @@ fn date_iso(time: f64) -> str {
 // How the console and assertion messages show a date.
 fn date_text(time: f64) -> str { if time.is_nan() { "Invalid Date" } else { date_iso(time) } }
 
-priv fn date_utc_text(time: f64) -> str {
+fn date_utc_text(time: f64) -> str {
     if time.is_nan() { return "Invalid Date" }
     let (days, rest) = split_time(time)
     let date = std.time.civil_from_days(days)
@@ -526,38 +242,48 @@ priv fn date_day_text(time: f64) -> str {
     out
 }
 
-priv fn date_clock_text(time: f64) -> str {
-    let (_, rest) = split_time(time)
+priv fn Machine.date_clock_text(mut vm: Machine, time: f64, shift: f64) -> str {
     let out = ""
-    push_clock(mut out, rest)
-    out.push(" GMT+0000 (Coordinated Universal Time)")
+    vm.push_date_clock(mut out, time, shift)
     out
 }
 
-// The text of toString, which is also the property key of a date.
-fn date_string(time: f64) -> str {
-    if time.is_nan() { "Invalid Date" } else { "${date_day_text(time)} ${date_clock_text(time)}" }
+priv fn Machine.push_date_clock(mut vm: Machine, mut out: str, time: f64, shift: f64) {
+    let (_, rest) = split_time(time + shift)
+    push_clock(mut out, rest)
+    if vm.zone.text == "UTC" && vm.host_locale is "" | "en-US" { out.push(" GMT+0000 (Coordinated Universal Time)"); return }
+    let minutes = (shift / 60000.0).to_i64()
+    out.push(if minutes < 0 { " GMT-" } else { " GMT+" })
+    push_padded(mut out, minutes.abs().to_u64() / 60 * 100 + minutes.abs().to_u64() % 60, 4)
+    out.push(" (${vm.local_zone_label(time)})")
 }
 
-priv fn date_field(time: f64, name: str) -> Option<f64> {
-    if !(name is "getUTCFullYear" | "getUTCMonth" | "getUTCDate" | "getUTCDay" | "getUTCHours" |
-        "getUTCMinutes" | "getUTCSeconds" | "getUTCMilliseconds" | "getFullYear" | "getMonth" | "getDate" |
-        "getDay" | "getHours" | "getMinutes" | "getSeconds" | "getMilliseconds" | "getTimezoneOffset" | "getYear") { return .None }
-    if time.is_nan() { return .Some(time) }
-    let (days, rest) = split_time(time)
-    let date = std.time.civil_from_days(days)
-    .Some(match name {
-        "getYear" => date.year.to_f64() - 1900.0,
-        "getUTCFullYear" | "getFullYear" => date.year.to_f64(),
-        "getUTCMonth" | "getMonth" => date.month.to_f64() - 1.0,
-        "getUTCDate" | "getDate" => date.day.to_f64(),
+// The text of toString, which is also the property key of a date.
+fn Machine.date_string(mut vm: Machine, time: f64, line: u64) -> str fails { Issue } {
+    if time.is_nan() { return "Invalid Date" }
+    let shift = vm.local_shift(time, line)?
+    let out = date_day_text(time + shift)
+    out.push(" ")
+    vm.push_date_clock(mut out, time, shift)
+    out
+}
+
+priv fn date_field(time: f64, shift: f64, name: str) -> Option<f64> {
+    let (days, rest) = split_time(if time.is_nan() { 0.0 } else { time + shift })
+    let field = match name {
+        "getYear" => std.time.civil_from_days(days).year.to_f64() - 1900.0,
+        "getUTCFullYear" | "getFullYear" => std.time.civil_from_days(days).year.to_f64(),
+        "getUTCMonth" | "getMonth" => std.time.civil_from_days(days).month.to_f64() - 1.0,
+        "getUTCDate" | "getDate" => std.time.civil_from_days(days).day.to_f64(),
         "getUTCDay" | "getDay" => std.i64.rem_floor(days + 4, 7).to_f64(),
         "getUTCHours" | "getHours" => (rest / 3600000).to_f64(),
         "getUTCMinutes" | "getMinutes" => (rest / 60000 % 60).to_f64(),
         "getUTCSeconds" | "getSeconds" => (rest / 1000 % 60).to_f64(),
-        "getTimezoneOffset" => 0.0,
-        _ => (rest % 1000).to_f64(),
-    })
+        "getUTCMilliseconds" | "getMilliseconds" => (rest % 1000).to_f64(),
+        "getTimezoneOffset" => 0.0 - (shift / 60000.0).trunc(),
+        _ => return .None,
+    }
+    .Some(if time.is_nan() { time } else { field })
 }
 
 // The first component a setter writes, counting from the year, and how many
@@ -592,9 +318,11 @@ priv fn Machine.set_date(mut vm: Machine, p: Program, base: Value, name: str, ar
         let .Some((first, limit)) = date_setter(name) else { return .None }
         // Only a new year makes an invalid date valid again.
         let valid = !time.is_nan() || first == 0
+        let local = name.byte(3) != 'U' && vm.local_zone(line)? != UTC_ZONE
+        if local { time += vm.local_shift(time, line)? }
         let (days, rest) = split_time(if time.is_nan() { 0.0 } else { time })
         let date = std.time.civil_from_days(days)
-        let parts: Vec<f64> = [date.year.to_f64(), date.month.to_f64() - 1.0, date.day.to_f64(), (rest / 3600000).to_f64(),
+        let parts: [f64; 7] = [date.year.to_f64(), date.month.to_f64() - 1.0, date.day.to_f64(), (rest / 3600000).to_f64(),
             (rest / 60000 % 60).to_f64(), (rest / 1000 % 60).to_f64(), (rest % 1000).to_f64()]
         for i in 0..std.num.clamp(args.len(), 1, limit) { parts[first + i] = vm.date_argument(p, args, i, line)?.trunc() }
         if name == "setYear" && parts[0] >= 0.0 && parts[0] <= 99.0 { parts[0] += 1900.0 }
@@ -602,13 +330,17 @@ priv fn Machine.set_date(mut vm: Machine, p: Program, base: Value, name: str, ar
         // an argument has just made it valid.
         if !valid { return .Some(number(std.f64.NAN)) }
         time = date_time(date_days(parts[0], parts[1], parts[2]), parts[3], parts[4], parts[5], parts[6])
+        time = if local { vm.local_to_utc(time, line)? } else { time_clip(time) }
+    }
+    let prev = vm.date_now(base)
+    if (time == prev || (time.is_nan() && prev.is_nan())) && !vm.date_times.contains(base.index) {
+        return .Some(number(time))
     }
     if !vm.date_times.contains(base.index) {
         vm.charge(48, line)?
         vm.retained += 48
     }
     vm.date_times.insert(base.index, time)
-    vm.dates_stale = true
     .Some(number(time))
 }
 
@@ -631,12 +363,15 @@ fn Machine.date_primitive(mut vm: Machine, p: Program, receiver: Value, args: Ve
 }
 
 fn Machine.date_method(mut vm: Machine, p: Program, base: Value, name: str, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let time = vm.date_now(base)
+    if name is "getTime" | "valueOf" { return number(time) }
+    if name.starts_with("get") && name.len() > 3 {
+        let shift = if name.byte(3) == 'U' { 0.0 } else { vm.local_shift(time, line)? }
+        if date_field(time, shift, name) is .Some(field) { return number(field) }
+    }
     if primitive_symbol_key(name, line)? { return vm.date_primitive(p, base, args, line)? }
     if name.starts_with("set") && vm.set_date(p, base, name, args, line)? is .Some(result) { return result }
-    let time = vm.date_now(base)
     if name == "toTemporalInstant" { return vm.temporal_call(p, "Temporal.Instant.fromEpochMilliseconds", Value {}, [number(time)], line)? }
-    if name is "getTime" | "valueOf" { return number(time) }
-    if date_field(time, name) is .Some(field) { return number(field) }
     if !(name is "toISOString" | "toJSON" | "toUTCString" | "toGMTString" | "toString" | "toDateString" | "toTimeString") {
         fail Issue { line, message: "Unsupported date method '$name'" }
     }
@@ -650,9 +385,9 @@ fn Machine.date_method(mut vm: Machine, p: Program, base: Value, name: str, args
     vm.charge(80, line)?
     string(match name {
         "toUTCString" | "toGMTString" => date_utc_text(time),
-        "toString" => date_string(time),
-        "toDateString" if !time.is_nan() => date_day_text(time),
-        "toTimeString" if !time.is_nan() => date_clock_text(time),
+        "toString" => vm.date_string(time, line)?,
+        "toDateString" if !time.is_nan() => date_day_text(time + vm.local_shift(time, line)?),
+        "toTimeString" if !time.is_nan() => { let shift = vm.local_shift(time, line)?; vm.date_clock_text(time, shift) },
         "toDateString" | "toTimeString" => "Invalid Date",
         _ => date_iso(time),
     })
@@ -700,9 +435,7 @@ fn date_unsupported(nodes: Vec<Node>) -> bool {
         let parsed = n.op == "call" && target.op == "get" && target.text == "parse" && n.children.len() > 1 &&
             nodes[target.children[0]].op == "id" && nodes[target.children[0]].text == "Date"
         if ((created && n.children.len() == 2) || parsed) && nodes[n.children[1]].op == "str" {
-            let text = nodes[n.children[1]].text
-            let readable = !has_digit(text) || try { let _ = parse_iso_date(text, 0, true)?; true } catch { Issue { .. } => false }
-            if !readable { return true }
+            if !portable_date(nodes[n.children[1]].text) { return true }
         }
     }
     intl_uses != intl_segmenters || names != known || (names > 0 && missing)

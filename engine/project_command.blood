@@ -1,0 +1,237 @@
+namespace bloodjs
+
+// The test runner that a package's test script starts. No script, shell or
+// package manager ever runs. A script with anything a shell would expand,
+// redirect or start in the background stays unrecognized.
+pub struct ProjectCommand {
+    runner: str = "",
+    args: Vec<str> = [],
+    env: Vec<(str, str)> = [],
+    // Jest keeps ECMAScript modules instead of turning them into CommonJS.
+    vm_modules: bool = false,
+    // Stages of the script that are left out.
+    notes: Vec<str> = [],
+}
+
+priv enum ScriptStage { Run(ProjectCommand), Other, Unknown }
+
+// Split a script at && into the words of each command. A lone $(find ...)
+// of literal paths becomes the files it lists.
+priv fn script_stages(script: str) -> Option<Vec<Vec<str>>> needs { std.sys.Fs } {
+    if script.len() > 4096 { return .None }
+    let stages: Vec<Vec<str>> = []
+    let words: Vec<str> = []
+    let word = ""
+    let started = false
+    let glob = false
+    let at = 0u64
+    while at <= script.len() {
+        let end = at == script.len() || script.matches_at(at, "&&")
+        if end || script.byte(at) == ' ' {
+            // A shell would replace a bare pattern by the files it matches.
+            if started {
+                if glob && !word.starts_with("-") { return .None }
+                words.push(word)
+            }
+            word = ""
+            started = false
+            glob = false
+            if end {
+                if words.is_empty() { return .None }
+                stages.push(std.mem.take(mut words))
+                at += 1
+            }
+            at += 1
+            continue
+        }
+        let c = script.byte(at)
+        if c == '$' {
+            if started || !script.matches_at(at, "$(find ") { return .None }
+            let size = script[at..script.len()].find(")") ?? return .None
+            let files = found_files(script[at + 2..at + size].clone()) ?? return .None
+            for file in files { words.push(file.clone()) }
+            at += size + 1
+            if at < script.len() && script.byte(at) != ' ' { return .None }
+            continue
+        }
+        started = true
+        if c == '\'' || c == '"' {
+            let quote = script[at..at + 1].clone()
+            let size = script[at + 1..script.len()].find(quote) ?? return .None
+            let text = script[at + 1..at + 1 + size]
+            if c == '"' && (text.contains("$") || text.contains("`") || text.contains("\\")) { return .None }
+            word.push(text)
+            at += size + 2
+            continue
+        }
+        if c < ' ' || c is '&' | '|' | ';' | '<' | '>' | '(' | ')' | '`' | '\\' | '#' | '~' | '!' { return .None }
+        if c is '*' | '?' | '[' | '{' { glob = true }
+        word.push(script[at..at + 1])
+        at += 1
+    }
+    .Some(stages)
+}
+
+// find ./src -path '*/__tests__/*.js' -type f
+priv fn found_files(command: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let stages = script_stages(command) ?? return .None
+    if stages.len() != 1 || stages[0].len() != 6 { return .None }
+    let words = stages[0]
+    let dir = words[1]
+    if words[2] != "-path" || words[4] != "-type" || words[5] != "f" || dir == ".." || dir.starts_with("-") ||
+        dir.starts_with("/") || dir.contains("../") { return .None }
+    for op in ["?", "[", "\\"] { if words[3].contains(op) { return .None } }
+    let files: Vec<str> = []
+    let pending: Vec<str> = [dir.clone()]
+    let visited = 0u64
+    while !pending.is_empty() {
+        let next = pending.pop() ?? return .None
+        for entry in std.sys.Fs.list(next) ?? return .None {
+            visited += 1
+            if visited > 100000 { return .None }
+            let path = "$next/${entry.name}"
+            if entry.kind == .Dir { pending.push(path) }
+            else if entry.kind == .File && component_matches(words[3].split("*"), path) {
+                if path.contains(" ") || path.contains("*") || path.contains("?") || path.contains("[") { return .None }
+                files.push(path)
+            }
+        }
+    }
+    files.sort()
+    if files.is_empty() { .None } else { .Some(files) }
+}
+
+priv fn environment_word(word: str) -> Option<(str, str)> {
+    let at = word.find("=") ?? return .None
+    if at == 0 || std.text.is_ascii_digit(word.byte(0)) { return .None }
+    for i in 0..at { if !std.text.is_ascii_alnum(word.byte(i)) && word.byte(i) != '_' { return .None } }
+    .Some((word[0..at].clone(), word[at + 1..word.len()].clone()))
+}
+
+priv fn test_runner(name: str) -> bool {
+    name is "jest" | "vitest" | "mocha" | "ava" | "tap" | "tape" | "uvu" | "karma" | "jasmine" | "playwright" | "cypress" | "wtr" | "rstest" | "nyc" | "c8"
+}
+
+priv fn mentions_runner(script: str) -> bool {
+    if script.contains("bun test") || script.contains("--test") { return true }
+    for part in script.split(" ") { for name in part.split("/") { if test_runner(name) { return true } } }
+    false
+}
+
+priv fn script_stage(words: Vec<str>, scripts: std.json.Value, depth: u64) -> ScriptStage needs { std.sys.Fs } {
+    let command = ProjectCommand {}
+    let at = 0u64
+    while at < words.len() {
+        if environment_word(words[at]) is .Some(item) {
+            if item.0 == "NODE_OPTIONS" && item.1.contains("--experimental-vm-modules") { command.vm_modules = true }
+            command.env.push(item)
+        }
+        else if words[at] != "cross-env" { break }
+        at += 1
+    }
+    if at == words.len() { return .Unknown }
+    let rest = words.slice(at, words.len())
+    let script = ""
+    let manager = rest[0] is "npm" | "pnpm" | "yarn" | "bun"
+    if rest.len() > 1 && manager {
+        if rest[1] == "run" && rest.len() > 2 { script = rest[2].clone(); rest = rest.slice(1, rest.len()) }
+        else if !(rest[0] == "bun" && rest[1] == "test") && scripts.get_view(rest[1]).is_some() { script = rest[1].clone() }
+    }
+    if !script.is_empty() {
+        let body = scripts.get_view(script) ?? return .Unknown
+        let text = body.as_str() ?? return .Unknown
+        let nested: Option<ProjectCommand> = if depth < 4 { script_command(text, scripts, depth + 1) } else { .None }
+        if nested is .Some(inner) {
+            // Extra arguments go to the last command of the script.
+            if rest.len() > 2 { return .Unknown }
+            for item in inner.env { command.env.push(item.clone()) }
+            return .Run(ProjectCommand { runner: inner.runner.clone(), args: inner.args.clone(), env: command.env, vm_modules: command.vm_modules || inner.vm_modules, notes: inner.notes.clone() })
+        }
+        return if mentions_runner(text) { .Unknown } else { .Other }
+    }
+    if rest[0] is "npx" | "bunx" || (manager && rest.len() > 1 && rest[1] is "exec" | "x" | "dlx") {
+        rest = rest.slice(if manager { 2u64 } else { 1u64 }, rest.len())
+        if !rest.is_empty() && rest[0] == "--" { rest = rest.slice(1, rest.len()) }
+    } else if rest[0] is "yarn" | "pnpm" { rest = rest.slice(1, rest.len()) }
+    else if rest[0] == "node" {
+        // node --experimental-vm-modules node_modules/jest/bin/jest.js
+        let first = 1u64
+        while first < rest.len() && rest[first].starts_with("--") && rest[first] != "--test" {
+            if rest[first] == "--experimental-vm-modules" { command.vm_modules = true }
+            first += 1
+        }
+        if first == rest.len() || !rest[first].contains("node_modules/") { return .Unknown }
+        rest = rest.slice(first, rest.len())
+    }
+    if rest.is_empty() { return .Unknown }
+    if rest[0] == "bun" && rest.len() > 1 && rest[1] == "test" {
+        command.runner = "bun"
+        command.args = rest.slice(2, rest.len())
+        return .Run(command)
+    }
+    let name = rest[0].clone()
+    for prefix in ["./node_modules/", "node_modules/"] {
+        if name.starts_with(prefix) { name = name[prefix.len()..name.len()].clone() }
+    }
+    let program = match name {
+        "jest" | ".bin/jest" | "jest/bin/jest.js" | "jest/bin/jest" => "jest",
+        "vitest" | ".bin/vitest" | "vitest/vitest.mjs" => "vitest",
+        "tsc" | "vue-tsc" | "tsd" | "eslint" | "prettier" | "biome" | "oxlint" | "flow" | "xo" | "standard" | "codecov" => return .Other,
+        _ => return .Unknown,
+    }
+    command.runner = program
+    command.args = rest.slice(1, rest.len())
+    .Run(command)
+}
+
+// Exactly one stage may start a runner. An unknown stage could do anything,
+// so it leaves the whole script unrecognized.
+priv fn script_command(script: str, scripts: std.json.Value, depth: u64 = 0) -> Option<ProjectCommand> needs { std.sys.Fs } {
+    let stages = script_stages(script) ?? return .None
+    let found: Option<ProjectCommand> = .None
+    let notes: Vec<str> = []
+    for words in stages {
+        match script_stage(words, scripts, depth) {
+            .Run(command) => {
+                if found.is_some() { return .None }
+                for note in command.notes { notes.push(note.clone()) }
+                found = .Some(command)
+            },
+            .Other => notes.push(std.text.join(words, " ")),
+            .Unknown => return .None,
+        }
+    }
+    let .Some(command) = found else { return .None }
+    command.notes = notes
+    .Some(command)
+}
+
+fn package_command(manifest: std.json.Value) -> Option<ProjectCommand> needs { std.sys.Fs } {
+    let scripts = manifest.get_view("scripts") ?? return .None
+    let script = scripts.get_view("test") ?? return .None
+    script_command(script.as_str() ?? return .None, scripts)
+}
+
+// Without a test script, the only framework that the package declares runs
+// with its own configuration.
+priv fn declared_runner(manifest: std.json.Value) -> Option<ProjectCommand> {
+    if manifest.get_view("scripts") is .Some(scripts) && scripts.get_view("test").is_some() { return .None }
+    let found = ""
+    for group in ["dependencies", "devDependencies"] {
+        let packages = manifest.get_view(group) ?? continue
+        for name in ["jest", "vitest"] {
+            if packages.get_view(name).is_none() || found == name { continue }
+            if !found.is_empty() { return .None }
+            found = name.clone()
+        }
+    }
+    if found.is_empty() { .None } else { .Some(ProjectCommand { runner: found }) }
+}
+
+// The command of the package in the working directory itself.
+pub fn project_command() -> ProjectCommand needs { std.sys.Fs } {
+    let path = std.sys.Fs.resolve(".") ?? return ProjectCommand {}
+    let scope = (package_scope(path, "package.json") ?? return ProjectCommand {}) ?? return ProjectCommand {}
+    if scope.dir != path { return ProjectCommand {} }
+    package_command(scope.manifest) ?? declared_runner(scope.manifest) ?? ProjectCommand {}
+}

@@ -329,6 +329,19 @@ class Namespaces(unittest.TestCase):
                    entry_mjs='import {a} from "./ns.mjs"; console.log(a.n);')
         self.output("8\n")
 
+    def test_bun_exposes_vi_in_its_test_namespace(self):
+        source = """
+            import * as v from "bun:test";
+            v.test("vi", () => {
+                const f = v.vi.fn(x => x + 1);
+                v.expect(f(2)).toBe(3);
+                v.expect(f).toHaveBeenCalledWith(2);
+            });
+        """
+        self.write(entry_mjs=source)
+        data = json.loads(self.cli("bloodjs", "--test", "--json", "entry.mjs").stdout)
+        self.assertEqual((data["engine"], data["passed"], data["failed"]), ("bloodjs", 1, 0), data)
+
     def test_host_namespaces_resolve_members_before_running(self):
         self.write(entry_mjs="""
             import * as path from "node:path";
@@ -344,7 +357,8 @@ class Namespaces(unittest.TestCase):
         for source, message in (
             ('import * as path from "node:path"; path.nonexistent;', "unsupported import 'nonexistent'"),
             ('import * as v from "vitest"; v.bench();', "unsupported test API 'bench'"),
-            ('import * as v from "bun:test"; v.vi.fn();', "unsupported test API 'vi'"),
+            ('import * as v from "@jest/globals"; v.vi.fn();', "unsupported test API 'vi'"),
+            ('import * as v from "bun:test"; v.unavailable();', "unsupported test API 'unavailable'"),
             ('import * as v from "vitest"; console.log(v);', "only supports direct member reads"),
             ('import * as v from "vitest"; Object.keys(v);', "only supports direct member reads"),
             ('import * as v from "vitest"; v["test"];', "only supports direct member reads"),
@@ -356,7 +370,7 @@ class Namespaces(unittest.TestCase):
             ('export * as v from "vitest";', "Exporting a host namespace"),
             ('export * from "vitest";', "star exports from 'vitest'"),
             ('export * from "node:path";', "star exports from 'node:path'"),
-            ('import * as os from "node:os"; os.cpus();', "unsupported import 'cpus'"),
+            ('import * as hooks from "node:async_hooks"; hooks.createHook();', "unsupported import 'createHook'"),
         ):
             with self.subTest(source=source):
                 self.reject(source, message)

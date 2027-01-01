@@ -1,0 +1,107 @@
+namespace bloodjs
+
+// The variable TZ names the zone of local Date methods, Intl and Temporal.Now,
+// as in Node. Without it the zone is UTC on every host. Reading the variable
+// at each use covers every way a script can change it.
+struct LocalZone {
+    // The object the process started with. Replacing it as a whole has no effect.
+    vars: Value = Value {},
+    // Jest tests write to a copy of the variables, so their zone never changes.
+    fixed: bool = false,
+    text: str = "UTC",
+    // The name for Intl. It is empty when TZ names no zone.
+    name: str = "UTC",
+    // Position in the transition tables, UTC, or a rule that is unsupported.
+    index: u64 = UTC_ZONE,
+}
+const UTC_ZONE: u64 = std.u64.MAX
+priv const RULE_ZONE: u64 = std.u64.MAX - 1
+
+@inline(always)
+fn Machine.local_zone(mut vm: Machine, line: u64) -> u64 fails { Issue } {
+    if vm.zone.vars.kind == Kind.Object {
+        let vars = vm.heap[vm.zone.vars.index]
+        if vars.property("TZ") is .Some(i) {
+            if vars.properties[i].value.text != vm.zone.text { vm.set_local_zone(vars.properties[i].value.text.clone(), line)? }
+        } else if vm.zone.text != "UTC" { vm.set_local_zone("UTC", line)? }
+    }
+    // Only code that needs the zone fails, not every program under such a TZ.
+    if vm.zone.index == RULE_ZONE { fail Issue { line, message: "Unsupported TZ value '${vm.zone.text}'. Use an IANA time zone name" } }
+    vm.zone.index
+}
+
+priv fn zone_rule(id: str) -> bool {
+    if id.starts_with("/") { return true }
+    for i in 0..id.len() {
+        if std.text.is_ascii_digit(id.byte(i)) { break true }
+    } else { false }
+}
+
+fn Machine.set_local_zone(mut vm: Machine, text: str, line: u64) fails { Issue } {
+    let id = if text.starts_with(":") { text[1..text.len()].clone() } else { text.clone() }
+    if id.starts_with("posix/") || id.starts_with("right/") { id = id[6..id.len()].clone() }
+    let name = ""
+    let index = UTC_ZONE
+    // Unlike the timeZone option, TZ is case-sensitive.
+    if tz_find(id) is .Some(i) && TZ_NAMES[i] == id {
+        name = vm.intl_zone(id, line)?
+        if name != "UTC" { index = i }
+        // ICU knows these four as cities when they come from the host.
+        if id == "GMT" { name = "+00:00" }
+        name = match name { "EST5EDT" => "America/New_York", "CST6CDT" => "America/Chicago", "MST7MDT" => "America/Denver", "PST8PDT" => "America/Los_Angeles", _ => name }
+    } else if text.is_empty() { name = "Etc/Unknown" }
+    // Node takes a POSIX rule or a file from the host's C library.
+    else if zone_rule(id) { index = RULE_ZONE }
+    vm.zone.text = text.clone()
+    vm.zone.name = name
+    vm.zone.index = index
+}
+
+fn Machine.local_zone_name(mut vm: Machine, line: u64) -> str fails { Issue } {
+    let _ = vm.local_zone(line)?
+    vm.zone.name.clone()
+}
+
+priv fn zone_shift(zone: u64, second: i64) -> f64 { (tz_offset(zone, second) / (TEMP_SEC / 1000)).to_f64() }
+
+// The local offset from UTC in milliseconds at a valid time, otherwise zero.
+fn Machine.local_shift(mut vm: Machine, time: f64, line: u64) -> f64 fails { Issue } {
+    let zone = vm.local_zone(line)?
+    if zone == UTC_ZONE || time.is_nan() { return 0.0 }
+    zone_shift(zone, std.i64.div_floor(time.to_i64(), 1000))
+}
+
+// A repeated local time means its first occurrence. A skipped one keeps the
+// offset from before the gap.
+fn Machine.local_to_utc(mut vm: Machine, time: f64, line: u64) -> f64 fails { Issue } {
+    let zone = vm.local_zone(line)?
+    if zone == UTC_ZONE || time.is_nan() || time.abs() > 8640002592000000.0 { return time_clip(time) }
+    let second = std.i64.div_floor(time.to_i64(), 1000)
+    let before = zone_shift(zone, second - 86400)
+    let after = zone_shift(zone, second + 86400)
+    let moved = before != after && zone_shift(zone, second - before.to_i64() / 1000) != before
+    let shift = if moved && zone_shift(zone, second - after.to_i64() / 1000) == after { after } else { before }
+    time_clip(time - shift)
+}
+
+// Outside 1970 to 2037 V8 names the zone as in a similar year from 2008 on.
+priv fn similar_time(time: i64) -> i64 {
+    if time >= 0 && time <= 2147483647000 { return time }
+    let (days, rest) = split_time(time.to_f64())
+    let date = std.time.civil_from_days(days)
+    let year = date.year.to_i64()
+    let first = temp_days(year, 1, 1)
+    let base: i64 = if temp_days(year + 1, 1, 1) - first == 366 { 1956 } else { 1967 }
+    let similar = 2008 + (base + std.i64.rem_floor(first + 4, 7) * 12 % 28 + 84 - 2008) % 28
+    temp_days(similar, date.month.to_i64(), date.day.to_i64()) * DAY_MS + rest.to_i64()
+}
+
+// The long zone name of toString, in the default locale.
+fn Machine.local_zone_label(mut vm: Machine, time: f64) -> str {
+    let locale = if vm.host_locale.is_empty() { "en-US" } else { vm.host_locale.clone() }
+    let greenwich = vm.zone.index == UTC_ZONE && (vm.zone.text.contains("GMT") || vm.zone.text.contains("Greenwich"))
+    let style = DateStyle { system: "latn", zone: if greenwich { "+00:00" } else { vm.zone.name.clone() } }
+    let similar = similar_time(time.to_i64())
+    let offset = if vm.zone.index == UTC_ZONE { 0i64 } else { tz_offset(vm.zone.index, std.i64.div_floor(similar, 1000)) / TEMP_SEC }
+    vm.cldr.zone_label(locale, style, "zzzz", DateFields { time: similar, offset }, true)
+}

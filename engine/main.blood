@@ -26,18 +26,31 @@ pub struct FileReport {
     candidates: Vec<str> = [],
     manifests: Vec<str> = [],
     packages: Vec<PackageProbe> = [],
+    written: Written = Written {},
 }
 
-pub fn package_probe_changed(probe: PackageProbe, config: ViteConfig) -> bool needs { std.sys.Fs } {
+pub fn package_probe_target(probe: PackageProbe, config: ViteConfig) -> str needs { std.sys.Fs } {
     let spec = if probe.commonjs && probe.spec.ends_with("/") && !probe.spec.ends_with("//") {
         probe.spec[0..probe.spec.len() - 1].clone()
     } else { probe.spec.clone() }
-    let next = resolve_package(probe.parent, spec, config, probe.commonjs) ?? ""
-    next != probe.resolved
+    resolve_package(probe.parent, spec, config, probe.commonjs) ?? ""
 }
 
 @derive(std.Json)
-struct CaseFile { file: str = "", tests: Vec<CaseResult> = [] }
+struct CaseFile { file: str = "", project: Option<str> = .None, tests: Vec<CaseResult> = [] }
+
+// Only a later run asks which files to watch. A file with jsdom looks for
+// about 26,000 of them, and all reports stay until the end of the run.
+priv fn FileReport.for_run(move r: FileReport, once: bool) -> FileReport {
+    if once {
+        r.modules = []
+        r.candidates = []
+        r.manifests = []
+        r.packages = []
+        r.written = Written {}
+    }
+    r
+}
 
 @derive(std.Json)
 struct VitestReport { summary: Results, reports: Vec<CaseFile> }
@@ -58,20 +71,46 @@ const LARGE_INIT_STEPS: u64 = 600000000
 // have a separate allowance once collection finishes.
 fn Machine.large_initialization(mut vm: Machine) {
     vm.bytes = LARGE_TEST_BYTES
-    vm.steps = LARGE_INIT_STEPS
+    vm.grant_steps(LARGE_INIT_STEPS)
     vm.large = true
+    vm.test_steps = LARGE_TEST_STEPS
 }
 
-priv fn Results.file(mut r: Results, mut report: CaseFile, program: Program, prefix: str, filter: str, cpu_count: u64 = 0, mocha: bool = false, bun: bool = false, large: bool = false, config: ViteConfig = ViteConfig {}) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let vm = Machine { cpu_count, testing: true, filter: filter.clone(), mocha: Mocha { explicit: mocha } }
+priv fn Results.file(mut r: Results, mut report: CaseFile, move program: Program, prefix: str, options: TestOptions, mut written: Written) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let root = std.sync.Shared.new(move program)
+    let pool = program_pool()
+    let result = root.with({ code => try {
+        r.shared_file(mut report, code, root, pool, options.stack_units, prefix, options.filter, options.cpu_count, options.mocha, options.bun, options.test_steps(), options.config, options.bun_test_env, mut written)?
+    } })
+    release_pool(move pool)
+    std.sync.Shared.release(move root)
+    result?
+}
+
+priv fn Results.shared_file(mut r: Results, mut report: CaseFile, program: Program, root: view std.sync.Shared<Program>, pool: view std.sync.Shared<std.sync.Mutex<ProgramPool>>, stack: u64, prefix: str, filter: str, cpu_count: u64, mocha: bool, bun: bool, test_steps: u64, config: ViteConfig, bun_test_env: bool, mut written: Written) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let vm = Machine { root: .Some(root), pool: .Some(pool), cpu_count, stack_units: stack, testing: true, filter: filter.clone(), mocha: Mocha { explicit: mocha } }
     vm.report_cases = !report.file.is_empty()
-    vm.bun.explicit = bun
+    vm.bun.explicit = bun || program.bun_package
+    vm.bun.test_environment = bun_test_env && vm.bun.explicit
     if !config.root.is_empty() {
         vm.vite_env = vm.record(Kind.Object, config.environment(), 0)?
         vm.vite_globals = config.globals
+        vm.allow_only = config.allow_only
         vm.vite_defines = config.defines.clone()
     }
-    if large { vm.large_initialization() }
+    vm.zone.fixed = config.jest
+    if config.jest { vm.vite_globals = config.globals }
+    if program.window {
+        vm.vite_window = true
+        vm.window_url = config.window_url.clone()
+    }
+    vm.process_env = config.process_env.clone()
+    vm.removed_env = config.removed_env.clone()
+    vm.temp_fs.project = config.root.clone()
+    if test_steps > vm.test_steps {
+        vm.large_initialization()
+        vm.test_steps = test_steps
+    }
     if mocha || mocha_source(program) {
         if bun { fail Issue { line: 0, message: "Cannot mix --framework bun with Mocha" } }
         vm.mocha.enabled = true
@@ -85,33 +124,49 @@ priv fn Results.file(mut r: Results, mut report: CaseFile, program: Program, pre
         if run.vm.report_cases {
             let kept: Vec<CaseResult> = []
             let recorded = std.mem.take(mut run.vm.case_results)
+            let legacy = !run.vm.rstest && !run.vm.mocha.enabled && !run.vm.bun.explicit &&
+                !program.jest_globals && legacy_vitest_report(report.file, run.vm.vitest)
             for item in move recorded {
-                if !item.status.is_empty() { kept.push(item) }
+                if item.status.is_empty() { continue }
+                if legacy {
+                    let titles: Vec<str> = [""]
+                    for i in 0..item.titles.len() { titles.push(item.titles[i].clone()) }
+                    kept.push(CaseResult { titles, status: item.status.clone() })
+                } else { kept.push(item) }
             }
             report.tests = move kept
         }
+        run.vm.close_sockets()
+        run.vm.close_host()
+        run.vm.report_written(mut written)
     }
     run.vm.run(program)?
     if run.vm.vitest || !run.vm.suite.pending.is_empty() { run.vm.vitest_collect(program, 0)? }
     run.vm.finish_host_jobs(program)?
+    let previous_skips = r.skipped
     r.skipped += run.vm.skipped
     if !run.vm.mocha.enabled && run.vm.cases.is_empty() && run.vm.ava.tests.is_empty() && run.vm.deno.file.cases.is_empty() && run.vm.skipped == 0 { r.failure("${prefix}No tests registered") }
     let pending = (mocha && !run.vm.mocha.group.focus) ||
         (run.vm.vitest && run.vm.skipped > 0 && run.vm.cases.is_empty())
-    if large {
+    if run.vm.large {
         let used = LARGE_INIT_STEPS - run.vm.steps
         run.remaining = if used < LARGE_FILE_STEPS { LARGE_FILE_STEPS - used } else { 0u64 }
     }
     run.execute(mut r)
     if !run.vm.ava.tests.is_empty() { run.execute_ava(mut r)? }
+    let ignored = for item in run.vm.deno.file.cases { if !item.ignore { break false } } else { !run.vm.deno.file.cases.is_empty() }
     run.deno_cases(mut r)
+    run.vm.finish_output()
     for line in run.vm.logs { r.logs.push("$prefix$line") }
-    pending
+    // A real Node skip or TODO is a valid result, but a filter miss or
+    // an unrelated framework's skipped case must not disable the guard.
+    let node_pending = run.vm.subtests.pending
+    pending || ((run.vm.vitest || run.vm.rstest) && r.skipped > previous_skips) || (ignored && run.vm.skipped == 0) || (node_pending > 0 && r.skipped - previous_skips == node_pending + run.vm.subtests.summary.skipped)
 }
 
 priv fn record_disk_path(key: str, mut seen: Set<str>, mut out: Vec<str>) {
     let path = module_file(key)
-    let clean = if path.ends_with("?raw") || path.ends_with("?url") { path[0..path.len() - 4].clone() } else { path.clone() }
+    let clean = if path.ends_with("?raw") || path.ends_with("?url") { path[0..path.len() - 4].clone() } else { path[0..path.find("?vue&") ?? path.len()].clone() }
     if clean.is_empty() || clean.starts_with("<") || clean.starts_with("bloodjs:") { return }
     if seen.insert(clean.clone()) { out.push(clean) }
 }
@@ -133,6 +188,14 @@ pub struct BloodConfig {
     files: Vec<str> = [],
     inputs: Vec<str> = [],
     error: str = "",
+    // Part of the configuration does not apply. The tests still run, but the
+    // run fails.
+    problems: Vec<str> = [],
+    notes: Vec<str> = [],
+    // No configuration could be read, so files is empty for another reason.
+    ordinary: bool = false,
+    // The package accepts a run without tests.
+    empty: bool = false,
 }
 
 priv fn absolutize_files(root: str, move files: Vec<str>) -> Vec<str> {
@@ -144,7 +207,42 @@ priv fn absolutize_files(root: str, move files: Vec<str>) -> Vec<str> {
     out
 }
 
-pub fn load_blood_config(path: str, implicit: bool) -> BloodConfig needs { std.sys.Fs } {
+// Explicit paths narrow configured discovery. Each path must select at least
+// one file across all projects, even if another argument already matched.
+priv fn narrow_projects(mut groups: Vec<Vec<str>>, roots: Vec<str>) needs { std.sys.Fs } fails { Issue } {
+    let paths: Vec<str> = []
+    for root in roots {
+        let path = std.sys.Fs.resolve(root) ?? fail vite_error("Cannot read $root")
+        paths.push(path)
+    }
+    let matched = Set.new<u64>()
+    let any = false
+    for group in 0..groups.len() {
+        if groups[group].is_empty() { continue }
+        any = true
+        if roots.is_empty() { continue }
+        let keep: Vec<str> = []
+        let files = std.mem.take(mut groups[group])
+        for file in move files {
+            let include = false
+            for i in 0..paths.len() {
+                let path = paths[i]
+                if file == path || file.starts_with(if path == "/" { "/" } else { "$path/" }) {
+                    let _ = matched.insert(i)
+                    include = true
+                }
+            }
+            if include { keep.push(file) }
+        }
+        groups[group] = keep
+    }
+    if !any { fail vite_error("no test files match the selected Vitest projects") }
+    for i in 0..roots.len() {
+        if !matched.contains(i) { fail vite_error("no tests in ${roots[i]} are selected by test.include and test.exclude") }
+    }
+}
+
+pub fn load_blood_config(path: str, implicit: bool, patterns: Vec<str> = [], roots: Vec<str> = []) -> BloodConfig needs { std.sys.Fs } {
     let target = path.clone()
     let root_dir = "."
     if implicit || try { std.sys.Fs.stat(path)?.kind == .Dir } catch { std.sys.IoError { .. } => false } {
@@ -152,37 +250,37 @@ pub fn load_blood_config(path: str, implicit: bool) -> BloodConfig needs { std.s
         root_dir = dir.clone()
         target = ""
         for prefix in ["vitest.config.", "vite.config."] {
-            for ext in ["ts", "mts", "js", "mjs"] {
+            for ext in ["ts", "mts", "cts", "js", "mjs", "cjs"] {
                 let candidate = if dir == "." { "$prefix$ext" } else { std.path.join(dir, "$prefix$ext") }
-                if try { std.sys.Fs.stat(candidate)?.kind == .File } catch { std.sys.IoError { .. } => false } {
+                if try { let _ = std.sys.Fs.stat(candidate)?; true } catch { std.sys.IoError { .. } => false } {
                     target = candidate
                     break
                 }
             }
             if !target.is_empty() { break }
         }
-        if target.is_empty() {
-            if !implicit { return BloodConfig { error: "Vitest configuration: No configuration file in $path" } }
-            let root = try { std.sys.Fs.resolve(".")? } catch {
-                std.sys.IoError { .. } => return BloodConfig { error: "Vitest configuration: Cannot resolve working directory" },
-            }
-            let cfg = implicit_config(root)
-            let files = try { cfg.discover()? } catch { e => return BloodConfig { error: e.description() } }
-            return BloodConfig { files: absolutize_files(cfg.root, move files), config: cfg }
-        }
+        if target.is_empty() && !implicit { return BloodConfig { error: "Vitest configuration: No configuration file in $path" } }
     }
-    let cfg = try { vite_config(target, root_dir)? } catch { e => return BloodConfig { error: e.description() } }
-    let resolved = try { std.sys.Fs.resolve(target)? } catch { std.sys.IoError { .. } => target }
-    if !cfg.projects.is_empty() {
+    let inputs: Vec<str> = []
+    if !target.is_empty() { inputs.push(std.sys.Fs.resolve(target) ?? target.clone()) }
+    try {
+        let cfg = if target.is_empty() {
+            if !selected_project("", patterns)? { fail no_project(patterns) }
+            implicit_config(std.sys.Fs.resolve(".") ?? fail vite_error("Cannot resolve working directory"))
+        } else { vite_config(target, root_dir, patterns)? }
         let projects: Vec<Vec<str>> = []
+        if cfg.projects.is_empty() {
+            projects.push(absolutize_files(cfg.root, cfg.discover()?))
+            if !patterns.is_empty() { narrow_projects(mut projects, roots)? }
+            return BloodConfig { files: std.mem.take(mut projects[0]), config: cfg, inputs }
+        }
         for project in cfg.projects {
-            let files = try { project.discover()? } catch { e => return BloodConfig { error: "[${project.name}] ${e.description()}" } }
+            let files = try { project.discover()? } catch { e => return BloodConfig { error: "[${project.name}] ${e.description()}", inputs } }
             projects.push(absolutize_files(cfg.root, move files))
         }
-        return BloodConfig { projects, config: cfg, inputs: [resolved] }
-    }
-    let files = try { cfg.discover()? } catch { e => return BloodConfig { error: e.description() } }
-    BloodConfig { files: absolutize_files(cfg.root, move files), config: cfg, inputs: [resolved] }
+        narrow_projects(mut projects, roots)?
+        BloodConfig { projects, config: cfg, inputs }
+    } catch { e => BloodConfig { error: e.description(), inputs } }
 }
 
 pub fn try_vite_config(path: str) -> Option<ViteConfig> needs { std.sys.Fs } {
@@ -217,11 +315,17 @@ priv fn FileGraph.join(mut graph: FileGraph, from: u64, to: u64) {
 }
 
 // Link a file exactly like run_file, but never run it.
-pub fn file_graph(path: str, options: TestOptions) -> FileGraph needs { std.sys.Fs } {
-    let loader = LoadOptions { test_entry: true, config: options.config.clone(), mocha_entry: options.mocha, jest: options.jest,
-        pngjs: options.pngjs, large: options.large }
+pub fn file_graph(path: str, options: TestOptions) -> FileGraph needs { std.sys.Fs, std.sys.Threads } {
+    let compiler = start_plugins(!options.config.components.is_empty())
+    let plugins = plugin_sink(compiler)
+    let api = options.registration_api(path)
+    let loader = LoadOptions { plugins, environment: false, test_entry: true, config: options.config.clone(), mocha_entry: options.mocha, jest: api == "jest", bun: api == "bun",
+        pngjs: options.pngjs, large: options.large || !options.hybrid, deep: options.stack_units > stack_units(POOL_STACK_BYTES) }
     let inputs = LoadInputs {}
-    let program = try { load_entry_tracked(path, loader, mut inputs)? } catch { e => return FileGraph { error: e.description() } }
+    let loaded = try { load_entry_tracked(path, loader, mut inputs)? }
+    let problem = stop_plugins(move compiler)
+    let program = try { loaded? } catch { e => return FileGraph { error: e.description() } }
+    if !problem.is_empty() { return FileGraph { error: problem } }
     let graph = FileGraph {
         manifests: program.watch_manifests.clone(), candidates: program.watch_candidates.clone(),
         packages: program.watch_packages.clone(), globs: program.globs.clone(),
@@ -286,9 +390,106 @@ pub fn file_graph(path: str, options: TestOptions) -> FileGraph needs { std.sys.
     graph
 }
 
-pub fn run_file(path: str, options: TestOptions, parsed: Option<view std.sync.Mutex<ParsedModules>> = .None) -> FileReport needs { std.sys.Fs, std.sys.Clock } {
-    let loader = LoadOptions { test_entry: true, config: options.config.clone(), mocha_entry: options.mocha, jest: options.jest,
-        pngjs: options.pngjs, large: options.large, parsed }
+// Test files waiting for a worker, and the results so far.
+struct FileQueue<T> { files: Vec<(str, TestOptions)>, next: u64 = 0, reports: Vec<Option<T>> }
+
+// What one worker takes along. Its stack is reserved and only touched as far
+// as the tests nest, so neither `ulimit -s` nor the 8 MiB of a pool thread
+// decides how deep they can recurse. The thread serves many files, because
+// starting one costs as much as a small test file.
+linear struct FileWorker<T> { plugins: Option<std.sync.Sink<ComponentRequest>>, queue: std.sync.Shared<std.sync.Mutex<FileQueue<T>>>, parsed: Option<std.sync.Shared<std.sync.Mutex<ParsedModules>>> }
+
+priv fn FileWorker.take<T: std.Portable>(worker: FileWorker<T>, stack: u64) -> Option<(u64, str, TestOptions)> {
+    worker.queue.with_mutex { mut queue =>
+        let at = queue.next
+        if at == queue.files.len() { return .None }
+        queue.next += 1
+        let (path, options) = std.mem.replace(mut queue.files[at], ("", TestOptions {}))
+        options.stack_units = stack
+        .Some((at, path, options))
+    }
+}
+
+priv fn FileWorker.put<T: std.Portable + std.Storable>(worker: FileWorker<T>, at: u64, move report: T) {
+    let slot: Option<T> = .Some(move report)
+    worker.queue.with_mutex { mut queue => std.mem.swap(mut queue.reports[at], mut slot) }
+}
+
+priv fn FileWorker.modules<T: std.Portable>(worker: FileWorker<T>) -> Option<view std.sync.Shared<std.sync.Mutex<ParsedModules>>> {
+    if worker.parsed is .Some(shared) { .Some(shared) } else { .None }
+}
+
+priv fn FileWorker.compiler<T: std.Portable>(worker: FileWorker<T>) -> Option<view std.sync.Sink<ComponentRequest>> {
+    if worker.plugins is .Some(sink) { .Some(sink) } else { .None }
+}
+
+priv fn FileWorker.release<T: std.Portable>(move worker: FileWorker<T>) {
+    let FileWorker { queue, parsed, plugins } = move worker
+    if move plugins is .Some(requests) { std.sync.Sink.release(move requests) }
+    std.sync.Shared.release_mutex(move queue)
+    match move parsed { .Some(shared) => release_modules(move shared), .None => {} }
+}
+
+// The entry gets the stack units it may use next to its argument. Without
+// the address space for a thread it runs here, because the usual stack is
+// still enough for most files.
+priv fn on_deep_stack<A: ?Discard + std.Portable, T: std.Portable>(move arg: A, entry: (move (A, u64)) -> T) -> Result<std.sys.Thread<T>, T> needs { std.sys.Threads } {
+    let input = (move arg, stack_units(DEEP_STACK_BYTES))
+    match std.sys.Thread.spawn(move input, std.sys.Thread.Options { stack_bytes: .Some(DEEP_STACK_BYTES) }, entry) {
+        .Ok(thread) => .Ok(move thread),
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg: input, .. } = move refused
+            let (given, _) = move input
+            .Err(entry((move given, stack_units(POOL_STACK_BYTES))))
+        },
+    }
+}
+
+priv fn on_workers<T: std.Portable + std.Storable>(move files: Vec<(str, TestOptions)>, serial: bool, parsed: Option<view std.sync.Shared<std.sync.Mutex<ParsedModules>>>, work: (move (FileWorker<T>, u64)) -> bool) -> (Vec<T>, str) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Threads } {
+    let plugins = start_plugins(for file in files { if !file.1.config.components.is_empty() { break true } } else { false })
+    let width = if serial { 1u64 } else { std.num.min(files.len(), std.tasks.Tasks.width()) }
+    let reports: Vec<Option<T>> = []
+    for _ in files { reports.push(.None) }
+    let queue = std.sync.Shared.new_mutex(FileQueue { files: move files, reports })
+    let threads = Vec.new_linear<std.sys.Thread<bool>>()
+    for _ in 0..width {
+        let worker = FileWorker { plugins: if plugins is .Some(running) { .Some(running.requests.share()) } else { .None }, queue: queue.share(), parsed: if parsed is .Some(shared) { .Some(shared.share()) } else { .None } }
+        match on_deep_stack(move worker, work) { .Ok(thread) => threads.push_linear(move thread), .Err(_) => {} }
+    }
+    Vec.drain_with(move threads) { move thread => let _ = std.sys.Thread.join(move thread) }
+    let done = queue.with_mutex { mut queue => std.mem.take(mut queue.reports) }
+    std.sync.Shared.release_mutex(move queue)
+    let result: Vec<T> = []
+    for report in move done { if move report is .Some(value) { result.push(value) } }
+    (result, stop_plugins(move plugins))
+}
+
+// The hybrid mode declines a file it cannot run before any initializer. Its
+// smaller limits leave heavy files to JavaScriptCore.
+pub fn interpret_files(move files: Vec<(str, TestOptions)>, parsed: Option<view std.sync.Shared<std.sync.Mutex<ParsedModules>>> = .None, serial: bool = false) -> Vec<Option<FileReport>> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Threads } {
+    let (reports, problem) = on_workers(move files, serial, parsed, { move input =>
+        let (worker, stack): (FileWorker<Option<FileReport>>, u64) = move input
+        while worker.take(stack) is .Some(file) {
+            let (at, path, options) = file
+            let report: Option<FileReport> = if options.hybrid { try_file(path, options, worker.modules(), worker.compiler()) } else { .Some(run_file(path, options, worker.modules(), worker.compiler())) }
+            worker.put(at, if move report is .Some(kept) { .Some((move kept).for_run(options.once)) } else { .None })
+        }
+        worker.release()
+        true
+    })
+    if !problem.is_empty() && !reports.is_empty() {
+        let report = std.mem.replace(mut reports[0], .None) ?? FileReport {}
+        report.failed += 1
+        report.errors.push(problem)
+        reports[0] = .Some(report)
+    }
+    reports
+}
+
+priv fn run_file(path: str, options: TestOptions, parsed: Option<view std.sync.Shared<std.sync.Mutex<ParsedModules>>>, plugins: Option<view std.sync.Sink<ComponentRequest>>) -> FileReport needs { std.sys.Fs, std.sys.Clock } {
+    let api = options.registration_api(path)
+    let loader = LoadOptions { plugins, test_entry: true, config: options.config.clone(), mocha_entry: options.mocha, jest: api == "jest", bun: api == "bun",
+        pngjs: options.pngjs, large: options.large || !options.hybrid, deep: options.stack_units > stack_units(POOL_STACK_BYTES), parsed }
     let report = CaseFile {}
     if options.report_cases { report.file = path.clone() }
     let result = Results { files: 1 }
@@ -305,11 +506,12 @@ pub fn run_file(path: str, options: TestOptions, parsed: Option<view std.sync.Mu
         },
     }
     let modules = program_files(program)
-    let candidates = program.watch_candidates.clone()
-    let manifests = program.watch_manifests.clone()
-    let packages = program.watch_packages.clone()
+    let candidates = std.mem.take(mut program.watch_candidates)
+    let manifests = std.mem.take(mut program.watch_manifests)
+    let packages = std.mem.take(mut program.watch_packages)
+    let written = Written {}
     let pending = try {
-        result.file(mut report, program, "", options.filter, options.cpu_count, options.mocha, options.bun, options.large, options.config)?
+        result.file(mut report, move program, "", options, mut written)?
     } catch {
         e => { result.failure(e.description()); false },
     }
@@ -325,6 +527,7 @@ pub fn run_file(path: str, options: TestOptions, parsed: Option<view std.sync.Mu
         candidates,
         manifests,
         packages,
+        written,
     }
 }
 
@@ -335,7 +538,8 @@ priv fn safe_process_access(nodes: Vec<Node>) -> bool {
         if n.op == "get" && n.text == "process" { return false }
         if n.op == "id" && n.text == "process" { uses += 1 }
         if n.op == "get" && nodes[n.children[0]].op == "id" && nodes[n.children[0]].text == "process" {
-            if n.text is "env" | "version" | "versions" | "argv" | "execArgv" | "pid" | "ppid" | "cwd" | "platform" | "arch" | "hrtime" | "nextTick" | "exitCode" {
+            // process.version differs: the native runtime reports its own release there.
+            if n.text is "env" | "versions" | "argv" | "execArgv" | "pid" | "ppid" | "cwd" | "platform" | "arch" | "hrtime" | "nextTick" | "exitCode" {
                 safe += 1
             } else { return false }
         }
@@ -345,11 +549,12 @@ priv fn safe_process_access(nodes: Vec<Node>) -> bool {
 
 // Only decline before running module initializers. Once evaluation starts,
 // every error is final, even an unsupported operation in a callback.
-pub fn try_file(path: str, filter: str, options: TestOptions = TestOptions {}, parsed: Option<view std.sync.Mutex<ParsedModules>> = .None) -> Option<FileReport> needs { std.sys.Fs, std.sys.Clock } {
-    let loader = LoadOptions { test_entry: true, config: options.config.clone(), mocha_entry: options.mocha, jest: options.jest,
-        pngjs: options.pngjs, large: options.large, parsed }
+priv fn try_file(path: str, options: TestOptions, parsed: Option<view std.sync.Shared<std.sync.Mutex<ParsedModules>>>, plugins: Option<view std.sync.Sink<ComponentRequest>>) -> Option<FileReport> needs { std.sys.Fs, std.sys.Clock } {
+    let api = options.registration_api(path)
+    let loader = LoadOptions { plugins, environment: false, test_entry: true, config: options.config.clone(), mocha_entry: options.mocha, jest: api == "jest", bun: api == "bun",
+        pngjs: options.pngjs, large: options.large || !options.hybrid, deep: options.stack_units > stack_units(POOL_STACK_BYTES), parsed }
     let program = try { load_entry(path, loader)? } catch { Issue { .. } => return .None }
-    if !ava_supported(program) || !mocks_supported(program) { return .None }
+    if program.dom || !ava_supported(program) || !mocks_supported(program) { return .None }
     // Bun and Jest mocks opt into the interpreter with --blood. The
     // hybrid preflight cannot yet determine their full dynamic method set.
     for module in program.modules {
@@ -358,6 +563,8 @@ pub fn try_file(path: str, filter: str, options: TestOptions = TestOptions {}, p
         if module.jsx_unbound { return .None }
         for imp in module.imports {
             if imp.source is "bloodjs:png" | "node:vm" | "vm" | "node:process" | "process" { return .None }
+            if node_module(imp.source) && !imp.name.is_empty() && supported_node_binding(imp.source, imp.name).is_none() { return .None }
+            if imp.source is "node:readline" | "readline" | "node:v8" | "v8" { return .None }
             if imp.source == "bun:test" && bun_api(imp.name) { return .None }
             if imp.source == "@jest/globals" && imp.name == "jest" { return .None }
         }
@@ -379,14 +586,15 @@ pub fn try_file(path: str, filter: str, options: TestOptions = TestOptions {}, p
     if date_unsupported(program.nodes) { return .None }
     if !json_static(program) { return .None }
     let modules = program_files(program)
-    let candidates = program.watch_candidates.clone()
-    let manifests = program.watch_manifests.clone()
-    let packages = program.watch_packages.clone()
+    let candidates = std.mem.take(mut program.watch_candidates)
+    let manifests = std.mem.take(mut program.watch_manifests)
+    let packages = std.mem.take(mut program.watch_packages)
     let result = Results { files: 1 }
     let report = CaseFile {}
     if options.report_cases { report.file = path.clone() }
+    let written = Written {}
     let pending = try {
-        result.file(mut report, program, "", filter, options.cpu_count, options.mocha, options.bun, options.large, options.config)?
+        result.file(mut report, move program, "", options, mut written)?
     } catch {
         e => { result.failure(e.description()); false },
     }
@@ -402,64 +610,130 @@ pub fn try_file(path: str, filter: str, options: TestOptions = TestOptions {}, p
         candidates,
         manifests,
         packages,
+        written,
     })
 }
 
-priv fn Results.run_path(mut r: Results, mut report: CaseFile, path: str, options: TestOptions, parsed: Option<view std.sync.Mutex<ParsedModules>>) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let loader = LoadOptions { test_entry: true, config: options.config.clone(), mocha_entry: options.mocha, jest: options.jest,
-        pngjs: options.pngjs, large: options.large, parsed }
-    if options.report_cases { report.file = path.clone() }
-    try { r.file(mut report, load_entry(path, loader)?, "$path > ", options.filter, options.cpu_count, options.mocha, options.bun, options.large, options.config)? } catch {
-        e => { r.failure("$path > ${e.description()}"); false },
+priv fn Results.run_path(mut r: Results, mut report: CaseFile, path: str, options: TestOptions, parsed: Option<view std.sync.Shared<std.sync.Mutex<ParsedModules>>>, plugins: Option<view std.sync.Sink<ComponentRequest>>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let api = options.registration_api(path)
+    let loader = LoadOptions { plugins, test_entry: true, config: options.config.clone(), mocha_entry: options.mocha, jest: api == "jest", bun: api == "bun",
+        pngjs: options.pngjs, large: options.large || !options.hybrid, deep: options.stack_units > stack_units(POOL_STACK_BYTES), parsed }
+    let name = options.config.name
+    let prefix = if name.is_empty() { "$path > " } else { "[$name] $path > " }
+    if options.report_cases {
+        report.file = path.clone()
+        if !name.is_empty() { report.project = .Some(name.clone()) }
+    }
+    try { r.file(mut report, load_entry(path, loader)?, prefix, options, mut Written {})? } catch {
+        e => { r.failure("$prefix${e.description()}"); false },
     }
 }
 
-pub struct TestOptions { cpu_count: u64 = 0, report_cases: bool = false, config: ViteConfig = ViteConfig {}, pngjs: bool = false, large: bool = false, filter: str = "", json: bool = false, serial: bool = false, mocha: bool = false, bun: bool = false, jest: bool = false }
+pub struct TestOptions { hybrid: bool = false, once: bool = false, stack_units: u64 = stack_units(POOL_STACK_BYTES), infer: bool = false, bun_test_env: bool = false, cpu_count: u64 = 0, report_cases: bool = false, config: ViteConfig = ViteConfig {}, pngjs: bool = false, large: bool = false, filter: str = "", json: bool = false, serial: bool = false, mocha: bool = false, bun: bool = false, jest: bool = false }
 
-pub fn run_tests(files: Vec<str>, options: TestOptions) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    let r = Results { files: files.len() }
+fn TestOptions.test_steps(options: TestOptions) -> u64 {
+    if options.large { LARGE_TEST_STEPS } else if options.hybrid { 2000000 } else { TEST_STEPS }
+}
+
+fn TestOptions.registration_api(options: TestOptions, path: str) -> str needs { std.sys.Fs } {
+    if options.jest { return "jest" }
+    if options.bun || options.bun_test_env { return "bun" }
+    if options.infer && options.config.root.is_empty() && !options.mocha { return project_test_api(path) }
+    ""
+}
+
+struct PathReport { result: Results, pending: bool, report: CaseFile }
+
+priv fn Results.run_group(mut r: Results, mut details: Vec<CaseFile>, files: Vec<str>, options: TestOptions) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Threads } {
+    r.files += files.len()
+    let pending_only = true
+    let shared = shared_modules()
+    defer release_modules(move shared)
+    let parsed: Option<view std.sync.Shared<std.sync.Mutex<ParsedModules>>> = if files.len() > 1 || !options.config.babel.is_empty() { .Some(shared) } else { .None }
+    // Every file has its own module graph, VM and budget. Keep callbacks
+    // in order within a file and aggregate reports in discovery order.
+    let queued: Vec<(str, TestOptions)> = []
+    for path in files { queued.push((path.clone(), options.clone())) }
+    let (reports, problem) = on_workers(move queued, options.serial, parsed, { move input =>
+        let (worker, stack): (FileWorker<PathReport>, u64) = move input
+        while worker.take(stack) is .Some(file) {
+            let (at, path, chosen) = file
+            let result = Results {}
+            let report = CaseFile {}
+            let pending = result.run_path(mut report, path, chosen, worker.modules(), worker.compiler())
+            worker.put(at, PathReport { result, pending, report })
+        }
+        worker.release()
+        true
+    })
+    if !problem.is_empty() { r.failure(problem) }
+    for row in move reports {
+        let PathReport { result: item, pending, report } = row
+        if options.report_cases { details.push(report) }
+        pending_only = pending_only && pending
+        r.passed += item.passed
+        r.failed += item.failed
+        r.skipped += item.skipped
+        for error in move item.errors { r.errors.push(error) }
+        for log in move item.logs { r.logs.push(log) }
+    }
+    pending_only
+}
+
+pub fn run_tests(files: Vec<str>, options: TestOptions, projects: Vec<Vec<str>> = []) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Threads } fails { std.sys.IoError } {
+    let r = Results {}
     let details: Vec<CaseFile> = []
     // A pending-only run must be confirmed by every file. A name filter
     // matching no runnable case still fails, even for Vitest.
     let pending_only = options.filter.is_empty()
-    let shared = std.sync.Mutex.new(ParsedModules.new())
-    defer { ParsedModules.release(std.sync.Mutex.into_inner(move shared)) }
-    let parsed: Option<view std.sync.Mutex<ParsedModules>> = if files.len() > 1 { .Some(shared) } else { .None }
-    if options.serial || files.len() <= 1 {
-        for path in files {
-            let report = CaseFile {}
-            let pending = r.run_path(mut report, path, options, parsed)
-            if options.report_cases { details.push(report) }
-            pending_only = pending_only && pending
-        }
+    let hooked: Vec<ViteConfig> = []
+    for i in 0..projects.len() { if !projects[i].is_empty() { hooked.push(options.config.projects[i].clone()) } }
+    if !hooked.is_empty() || !files.is_empty() { hooked.push(options.config.clone()) }
+    let hooks = jest_global_setup(hooked)
+    let group = options.clone()
+    if !hooks.result.errors.is_empty() {
+        // Without its setup no test runs.
+    } else if projects.is_empty() {
+        hooks.result.apply(mut group.config)
+        let pending = r.run_group(mut details, files, group)
+        pending_only = pending_only && pending
     } else {
-        // Every file has its own module graph, VM and budget. Keep callbacks
-        // in order within a file and aggregate reports in discovery order.
-        let reports = std.tasks.par_map_dynamic(files, 1) { path =>
-            let result = Results {}
-            let report = CaseFile {}
-            let pending = result.run_path(mut report, path, options, parsed)
-            (result, pending, report)
-        }
-        for row in move reports {
-            let (item, pending, report) = row
-            if options.report_cases { details.push(report) }
+        for i in 0..projects.len() {
+            group.config = options.config.projects[i].clone()
+            hooks.result.apply(mut group.config)
+            let pending = r.run_group(mut details, projects[i], group)
             pending_only = pending_only && pending
-            r.passed += item.passed
-            r.failed += item.failed
-            r.skipped += item.skipped
-            for error in move item.errors { r.errors.push(error) }
-            for log in move item.logs { r.logs.push(log) }
         }
     }
+    let globals = jest_global_teardown(move hooks)
+    for line in globals.logs { r.logs.push(line.clone()) }
+    for line in globals.errors { r.failure(line) }
     if r.passed == 0 && r.failed == 0 && !(pending_only && r.skipped > 0) { r.failure("No runnable tests matched") }
+    r.print_tests(move details, options)?
+}
+
+pub fn config_failure(message: str, options: TestOptions) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let result = Results {}
+    result.failure(message)
+    result.print_tests([], options)?
+}
+
+priv fn Results.print_tests(move r: Results, move details: Vec<CaseFile>, options: TestOptions) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let code = test_exit(r.failed, options.mocha)
     if options.report_cases {
-        let code = if r.failed == 0 { 0u8 } else { 1u8 }
         let output = VitestReport { summary: move r, reports: move details }
         std.sys.Stdio.write_out("${std.json.encode(output)}\n")?
         return code
     }
-    r.print(options.json)?
+    let _ = r.print(options.json)?
+    code
+}
+
+// Selecting the Mocha CLI contract explicitly opts into its failure count.
+// Automatic detection and mixed suites retain Bloodtest's usual 0/1 exit.
+pub fn test_exit(failed: u64, mocha: bool) -> u8 {
+    if mocha { std.num.min(failed, 255u64).to_u8() }
+    else if failed == 0 { 0 } else { 1 }
 }
 
 pub fn discovery_failure(path: str, json: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -478,13 +752,14 @@ priv fn Results.print(r: Results, json: bool) -> u8 needs { std.sys.Stdio } fail
     if r.failed == 0 { 0 } else { 1 }
 }
 
-priv fn evaluate(args: Vec<str>, tool: str, cpu_count: u64, experimental: bool = false) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Issue, std.sys.IoError } {
+priv fn evaluate(args: Vec<str>, tool: str, cpu_count: u64, stack: u64, experimental: bool = false) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Threads } fails { Issue, std.sys.IoError } {
     if tool == "bloodjs" && !args.is_empty() && args[0] == "--experimental" {
         if experimental || args.len() == 1 || args[1] == "--test" {
             fail Issue { line: 0, message: "Expected --experimental followed by a standalone script or expression" }
         }
-        return evaluate(args.slice(1, args.len()), tool, cpu_count, true)?
+        return evaluate(args.slice(1, args.len()), tool, cpu_count, stack, true)?
     }
+    if !args.is_empty() && args[0] == FORK_FLAG { return run_fork(args.slice(1, args.len()), cpu_count, stack)? }
     if args.len() == 1 && (args[0] == "--version" || args[0] == "-V") {
         std.sys.Stdio.write_out("$tool $RUNTIME_VERSION\n")?
         return 0
@@ -492,7 +767,7 @@ priv fn evaluate(args: Vec<str>, tool: str, cpu_count: u64, experimental: bool =
     if args.is_empty() || (args.len() == 1 && (args[0] == "--help" || args[0] == "-h")) {
         if tool == "bloodrun" { std.sys.Stdio.write_out("bloodrun FILE [ARGS...]\nbloodrun -e CODE\n")? }
         else { std.sys.Stdio.write_out("bloodjs FILE\nbloodjs --large FILE\nbloodjs --experimental [--large] FILE\nbloodjs -e CODE\nbloodjs -p EXPRESSION\nbloodjs --check FILE\nbloodjs --check-script FILE\n")? }
-        std.sys.Stdio.write_out("$tool --test [--json | --vitest-cases] [--serial] [--large] [--pngjs] [--framework bun] [--] FILE...\n$tool --test [--json | --vitest-cases] [--serial] --config vitest.config.ts\n")?
+        std.sys.Stdio.write_out("$tool --test [--json | --vitest-cases] [--serial] [--large] [--pngjs] [--framework bun|jest|mocha] [--] FILE...\n$tool --test [--json | --vitest-cases] [--serial] --config vitest.config.ts\n$tool --test [--json | --vitest-cases] [--config PATH] --vitest-project NAME ... [FILE...]\n")?
         return 0
     }
     if tool == "bloodjs" && args.len() == 4 && args[0] == "--test262-module" {
@@ -506,54 +781,59 @@ priv fn evaluate(args: Vec<str>, tool: str, cpu_count: u64, experimental: bool =
         let serial = false
         let large = false
         let pngjs = false
-        let bun = false
+        let framework = ""
         let config_path = ""
+        let patterns: Vec<str> = []
         let start = 1u64
         while start < args.len() {
             if args[start] == "--json" { json = true }
             else if args[start] == "--vitest-cases" { report_cases = true; json = true }
-            else if args[start] == "--config" {
-                start += 1
-                if start >= args.len() || !config_path.is_empty() { fail vite_error("Expected one configuration path") }
-                config_path = args[start].clone()
+            else if args[start] == "--config" || args[start].starts_with("--config=") {
+                if !config_path.is_empty() { fail vite_error("Expected one configuration path") }
+                if args[start] == "--config" {
+                    start += 1
+                    if start >= args.len() || args[start].starts_with("-") { fail vite_error("Expected one configuration path") }
+                    config_path = args[start].clone()
+                } else { config_path = args[start]["--config=".len()..args[start].len()].clone() }
                 if config_path.is_empty() { fail vite_error("Empty configuration path") }
+            }
+            else if args[start] == "--vitest-project" || args[start].starts_with("--vitest-project=") {
+                let missing = vite_error("Missing argument for --vitest-project")
+                let name = if args[start] == "--vitest-project" {
+                    start += 1
+                    if start >= args.len() || args[start].starts_with("-") { fail missing }
+                    args[start].clone()
+                } else { args[start]["--vitest-project=".len()..args[start].len()].clone() }
+                if name.is_empty() || name == "!" { fail missing }
+                patterns.push(name)
             }
             else if args[start] == "--pngjs" { pngjs = true }
             else if args[start] == "--large" { large = true }
             else if args[start] == "--serial" { serial = true }
-            else if args[start] == "--framework=bun" { bun = true }
-            else if args[start] == "--framework" && start + 1 < args.len() && args[start + 1] == "bun" {
-                bun = true
-                start += 1
+            else if args[start] == "--framework" || args[start].starts_with("--framework=") {
+                if !framework.is_empty() { fail vite_error("Repeated --framework") }
+                framework = if args[start] == "--framework" {
+                    start += 1
+                    if start >= args.len() { fail vite_error("Missing --framework argument") }
+                    args[start].clone()
+                } else { args[start]["--framework=".len()..].clone() }
+                if !(framework is "bun" | "jest" | "mocha") { fail vite_error("Unknown --framework $framework") }
             }
             else if args[start] == "--" { start += 1; break }
             else { break }
             start += 1
         }
-        if !config_path.is_empty() {
-            if bun || start != args.len() { fail vite_error("Use --config without a framework preset or explicit files") }
-            let config = try {
-                let config = vite_config(config_path)?
-                // This report cannot tell two runs of one file apart.
-                if !config.projects.is_empty() { fail vite_error("test.projects requires bloodtest --blood") }
-                config
-            } catch {
-                e => {
-                    let result = Results {}
-                    result.failure(e.description())
-                    return result.print(json)?
-                },
-            }
-            let files = try { config.discover()? } catch {
-                e => {
-                    let result = Results {}
-                    result.failure(e.description())
-                    return result.print(json)?
-                },
-            }
-            return run_tests(files, TestOptions { cpu_count, report_cases, config, json, serial, large, pngjs })?
+        if !config_path.is_empty() || !patterns.is_empty() {
+            if !framework.is_empty() { fail vite_error("Cannot combine --framework $framework with --config or --vitest-project") }
+            if patterns.is_empty() && start != args.len() { fail vite_error("Use --vitest-project to narrow --config with explicit files") }
+            let bc = load_blood_config(config_path, config_path.is_empty(), patterns, args.slice(start, args.len()))
+            if patterns.is_empty() && !bc.projects.is_empty() { bc.error = "test.projects requires bloodtest --blood or --vitest-project" }
+            let options = TestOptions { cpu_count, report_cases, config: bc.config, json, serial, large, pngjs }
+            if !bc.error.is_empty() { return config_failure(bc.error, options)? }
+            return run_tests(bc.files, options, bc.projects)?
         }
-        return run_tests(args.slice(start, args.len()), TestOptions { cpu_count, report_cases, json, serial, bun, large, pngjs })?
+        return run_tests(args.slice(start, args.len()), TestOptions { cpu_count, report_cases, json, serial, large, pngjs,
+            infer: framework.is_empty(), bun: framework == "bun", jest: framework == "jest", mocha: framework == "mocha" })?
     }
     if tool == "bloodjs" && args.len() == 2 && args[0] == "--check-script" {
         // A Script cannot contain module declarations. Parse without
@@ -595,7 +875,17 @@ priv fn evaluate(args: Vec<str>, tool: str, cpu_count: u64, experimental: bool =
     } else if (tool == "bloodrun" || args.len() == 1) && !args[0].starts_with("-") {
         load_script(args[0])?
     } else { fail Issue { line: 0, message: "Expected a file or -e CODE" } }
-    let vm = Machine { cpu_count, experimental }
+    let root = std.sync.Shared.new(move file)
+    let pool = program_pool()
+    let result = root.with({ code => try { run_standalone(args, tool, code, root, pool, cpu_count, stack, experimental, large_script)? } })
+    release_pool(move pool)
+    std.sync.Shared.release(move root)
+    let written = result?
+    written?
+}
+
+priv fn run_standalone(args: Vec<str>, tool: str, file: Program, root: view std.sync.Shared<Program>, pool: view std.sync.Shared<std.sync.Mutex<ProgramPool>>, cpu_count: u64, stack: u64, experimental: bool, large_script: bool) -> Result<u8, std.sys.IoError> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Issue } {
+    let vm = Machine { root: .Some(root), pool: .Some(pool), cpu_count, stack_units: stack, experimental }
     if large_script { vm.large_initialization() }
     if args[0] != "-p" && !(tool == "bloodrun" && args[0] == "-e") { vm.implicit_globals = script_globals(file)? }
     if tool == "bloodrun" {
@@ -611,14 +901,31 @@ priv fn evaluate(args: Vec<str>, tool: str, cpu_count: u64, experimental: bool =
     }
     // Deprecations must survive a later throw and never contaminate stdout.
     defer vm.print_deprecations()
-    vm.run(file)?
-    vm.finish_host_jobs(file)?
-    for log in vm.logs { std.sys.Stdio.write_out("$log\n")? }
-    0
+    defer vm.close_host()
+    let failure: Option<Issue> = try { vm.run(file)?; vm.finish_host_jobs(file)?; .None } catch { e => .Some(e) }
+    // What a script printed before it failed still counts.
+    vm.finish_output()
+    let written = try {
+        for i in 0..vm.logs.len() {
+            // Raw output need not end with a line break.
+            let end = if i == vm.children.open_log && i + 1 == vm.logs.len() { "" } else { "\n" }
+            std.sys.Stdio.write_out("${vm.logs[i]}$end")?
+        }
+        0
+    }
+    if move failure is .Some(issue) { fail issue }
+    written
 }
 
-fn start(tool: str, cpu_count: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    try { evaluate(std.os.args(), tool, cpu_count)? } catch {
+pub fn start(tool: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Threads } {
+    match on_deep_stack((tool.clone(), std.os.args()), { move input => serve(input.0.0, input.0.1, input.1) }) {
+        .Ok(thread) => std.sys.Thread.join(move thread),
+        .Err(status) => status,
+    }
+}
+
+priv fn serve(tool: str, args: Vec<str>, stack: u64) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Threads } {
+    try { evaluate(args, tool, std.tasks.Tasks.width(), stack)? } catch {
         Issue { line, message, thrown, value, missing_call, .. } => {
             // Keep the original CLI diagnostic for unresolved calls.
             let class = if thrown && !missing_call && value is .Some(error) && error.error_type == ErrorKind.Reference &&
@@ -632,11 +939,11 @@ fn start(tool: str, cpu_count: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.s
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } { start("bloodjs", std.tasks.Tasks.width()) }
+    provide { std.sys.Host, std.Unsafe } { provide { HostSys, HostSql, HostFs, HostSqlFs, std.tasks.PoolTasks, std.sys.Threads.Live } { start("bloodjs") } }
 }
 
 namespace bloodjs.run
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } { bloodjs.start("bloodrun", std.tasks.Tasks.width()) }
+    provide { std.sys.Host, bloodjs.HostSys, bloodjs.HostFs, std.tasks.PoolTasks, std.sys.Threads.Live } { bloodjs.start("bloodrun") }
 }

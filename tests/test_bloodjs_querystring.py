@@ -226,8 +226,8 @@ true
             ('import {missing} from "querystring"; console.log("ran")', "unsupported import"),
             ('import q from "querystring"; try { q.parse("v=1", null, null, '
              '{decodeURIComponent(){return new Intl.Collator();}}); } catch(e) {}', "Collator"),
-            ('import q from "querystring"; function f(){return q.parse("x",null,null,{decodeURIComponent:f});} '
-             'try { f(); } catch (e) {}', "recursion limit"),
+            ('import q from "querystring"; function f(){return q.stringify({x:"1"},null,null,{encodeURIComponent:f});} '
+             'try { f(); } catch (e) { if (e instanceof RangeError) throw e; }', "Maximum call stack size exceeded"),
             ('import q from "node:querystring"; const data = {x:new Array(5000).fill("a")}; '
              'try { q.stringify(data, "-".repeat(5000)); } catch(e) {}', "allocation limit"),
         ]:

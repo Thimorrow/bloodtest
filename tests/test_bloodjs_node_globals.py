@@ -32,6 +32,36 @@ class NodeGlobals(unittest.TestCase):
         self.assertEqual(proc.returncode, status, proc)
         return proc.stdout
 
+    def test_intrinsics_are_fresh_in_every_file(self):
+        source = """
+            test("private intrinsics", () => {
+                const proto = Temporal.PlainDate.prototype;
+                const d = new Temporal.PlainDate(2024, 2, 29);
+                expect(d.year).toBe(2024);
+                expect(typeof Temporal.Now.instant).toBe("function");
+                expect(proto.extra).toBe(undefined);
+                expect(typeof Array).toBe("function");
+                expect(typeof console.warn).toBe("function");
+                expect(typeof ({}).toLocaleString).toBe("function");
+                console.warn = 1;
+                delete Object.prototype.toLocaleString;
+                expect(({}).toLocaleString).toBe(undefined);
+                expect(({}).hasOwnProperty("x")).toBe(false);
+                proto.extra = "local";
+                expect(d.extra).toBe("local");
+                delete proto.year;
+                expect(d.year).toBe(undefined);
+                Temporal.Now.instant = 5;
+                expect(Temporal.Now.instant).toBe(5);
+                globalThis.Array = 12;
+                expect(Array).toBe(12);
+            });
+        """
+        files = [self.write(f"case{i}.test.js", source) for i in range(8)]
+        for flags in (["--serial"], []):
+            result = json.loads(self.cli(CLI, "--test", "--json", *flags, *files))
+            self.assertEqual((result["files"], result["passed"], result["skipped"]), (8, 8, 0), result)
+
     def test_binary_strings_and_generic_array_search(self):
         source = r"""
             import {test, expect} from "vitest";
@@ -112,8 +142,8 @@ class NodeGlobals(unittest.TestCase):
             ("tls.connect()", "TLS is offline"),
             ("tls.checkServerIdentity()", "TLS is offline"),
             ("new tls.TLSSocket()", "TLS is offline"),
-            ("spawnSync('unused')", "Child processes are unsupported"),
-            ("new child.ChildProcess()", "Child processes are unsupported"),
+            ("spawnSync('sh', [], {uid: 0})", "The uid option of child processes is unsupported"),
+            ("child.fork('unused', {serialization: 'advanced'})", "The advanced serialization of child processes is unsupported"),
         ]:
             with self.subTest(expr=expr):
                 self.write(case.name, imports + 'test("blocked", () => { try { ' + expr + '; } catch {} });')
@@ -161,6 +191,7 @@ class NodeGlobals(unittest.TestCase):
             import dep from "./wrapper.cjs";
             import proc, {env, versions} from "node:process";
             import bare from "process";
+            import {homedir, tmpdir} from "node:os";
             const initial: string = dep.initial;
             test("shared within the file", () => {
                 expect(initial).toBe("test");
@@ -174,7 +205,9 @@ class NodeGlobals(unittest.TestCase):
                 expect(versions).toBe(process.versions);
                 expect(Object.getPrototypeOf(env)).toBe(null);
                 expect(env.INIT).toBe("from CJS");
-                expect(env.HOME).toBeUndefined();
+                // Child processes need these. The home directory is private.
+                expect(env.HOME).toBe(homedir());
+                expect(env.TMPDIR).toBe(tmpdir());
                 expect(env.PATH).toBeUndefined();
                 expect(env.BLOODJS_CANARY).toBeUndefined();
                 env.NODE_ENV = "changed";
@@ -187,7 +220,7 @@ class NodeGlobals(unittest.TestCase):
         second = self.write("second.test.ts", """
             import test from "node:test";
             import assert from "node:assert/strict";
-            test("fresh", () => assert.deepEqual(Object.keys(process.env), ["NODE_ENV"]));
+            test("fresh", () => assert.deepEqual(Object.keys(process.env), ["HOME", "TMPDIR", "NODE_ENV"]));
             test("clean", () => assert.equal(process.env.NODE_ENV, "test"));
         """)
         for serial in (True, False):
@@ -210,9 +243,10 @@ class NodeGlobals(unittest.TestCase):
                 assert.equal(Object.hasOwn(globalThis, "process"), true);
                 assert.equal(globalThis.Buffer, ModuleBuffer);
                 assert.equal(shadow("local"), "local");
-                assert.equal(process.versions.node, undefined);
+                assert.match(process.versions.node, /^\\d+\\.\\d+\\.\\d+$/);
                 assert.equal(process.browser, undefined);
-                assert.equal(process.version, "v" + process.versions.bloodtest);
+                assert.equal(process.version, "v" + process.versions.node);
+                assert.notEqual(process.versions.bloodtest, undefined);
                 assert.equal(typeof window, "undefined");
                 assert.equal(typeof document, "undefined");
                 assert.equal(typeof self, "undefined");
@@ -254,13 +288,13 @@ class NodeGlobals(unittest.TestCase):
 
     def test_scripts_and_bloodrun_argv(self):
         script = self.write("script.ts", """
-            console.log(process === globalThis.process, Object.keys(process.env).length);
+            console.log(process === globalThis.process, Object.keys(process.env).join());
         """)
-        self.assertEqual(self.cli(CLI, script), "true 0\n")
+        self.assertEqual(self.cli(CLI, script), "true HOME,TMPDIR\n")
         args = self.write("args.ts", """
-            console.log(process.argv[2], process === globalThis.process, process.env.HOME);
-        """)
-        self.assertEqual(self.cli(ROOT / "bloodrun", args, "input"), "input true undefined\n")
+            console.log(process.argv[2], process === globalThis.process, process.env.HOME === HOME);
+        """.replace("=== HOME", "=== " + json.dumps(str(self.root))))
+        self.assertEqual(self.cli(ROOT / "bloodrun", args, "input"), "input true false\n")
 
     def test_bun_next_tick_keeps_process_identity(self):
         entry = self.write("bun.test.ts", """
@@ -282,7 +316,7 @@ class NodeGlobals(unittest.TestCase):
             test("control", () => assert.equal(process.env.NODE_ENV, "test"));
             test("wrong", () => assert.equal(process.env.NODE_ENV, "host", "wrong mode"));
             test("exit unavailable", () => assert.throws(() => process.exit(0), TypeError));
-            test("binding unavailable", () => assert.throws(() => process.binding("fs"), TypeError));
+            test("binding", () => assert.equal(typeof process.binding("fs").open, "function"));
             test("network unavailable", () => assert.throws(() => fetch("invalid:")));
         """)
         self.check(entry, passed=3, errors=("wrong mode", "fetch"))
@@ -387,7 +421,7 @@ class NodeGlobals(unittest.TestCase):
         """)
         self.check(entry, passed=4)
 
-    def test_clone_limits_are_not_catchable_as_javascript_errors(self):
+    def test_clone_transfers_and_depth_limit(self):
         entry = self.write("limits.test.ts", """
             import test from "node:test";
             import assert from "node:assert/strict";
@@ -406,8 +440,9 @@ class NodeGlobals(unittest.TestCase):
             });
             test("depth", () => {
                 let x = {};
-                for (let i = 0; i < 250; i++) x = {x};
-                assert.throws(() => structuredClone(x));
+                for (let i = 0; i < 100000; i++) x = {x};
+                assert.throws(() => structuredClone(x), {name: "RangeError", message: "Maximum call stack size exceeded"});
+                structuredClone(x);
             });
         """)
         self.check(entry, passed=1, errors=("recursion limit",))

@@ -63,26 +63,51 @@ struct Property {
 // Only wide scopes, wide objects and keyed collections need a hash
 // table. Keep the table itself out of every small arena entry.
 struct NameTable { slots: Map<str, u64>, shift: u64 = 0 }
-struct NameIndex { tables: Vec<NameTable> = [] }
+struct NameIndex { table: Option<std.Box<NameTable>> = .None }
 
 fn indexed_names(move slots: Map<str, u64>) -> NameIndex {
-    NameIndex { tables: [NameTable { slots }] }
+    NameIndex { table: .Some(std.Box.new(NameTable { slots })) }
 }
-fn NameIndex.is_empty(index: NameIndex) -> bool { index.tables.is_empty() }
+fn NameIndex.is_empty(index: NameIndex) -> bool { index.table.is_none() }
 fn NameIndex.lookup(index: NameIndex, name: str) -> Option<u64> {
-    if index.tables.is_empty() { return .None }
-    let position = index.tables[0].slots.lookup(name) ?? return .None
-    .Some(position - index.tables[0].shift)
+    let .Some(box) = index.table else { return .None }
+    let table = box.view()
+    let position = table.slots.lookup(name) ?? return .None
+    .Some(position - table.shift)
 }
 fn NameIndex.contains(index: NameIndex, name: str) -> bool { index.lookup(name).is_some() }
 fn NameIndex.insert(mut index: NameIndex, move name: str, offset: u64) {
-    if index.tables.is_empty() { index.tables = [NameTable { slots: Map.new<str, u64>() }] }
-    let position = offset + index.tables[0].shift
-    index.tables[0].slots.insert(name, position)
+    let box = index.table.take() ?? std.Box.new(NameTable { slots: Map.new<str, u64>() })
+    let table = box.view_of_mut()
+    let position = offset + table[0].shift
+    table[0].slots.insert(name, position)
+    index.table = .Some(box)
 }
-fn NameIndex.remove(mut index: NameIndex, name: str) {
-    if !index.tables.is_empty() { let _ = index.tables[0].slots.remove(name) }
+fn NameIndex.remove(mut index: NameIndex, name: str, shift: bool = false) {
+    let .Some(box) = index.table.take() else { return }
+    let table = box.view_of_mut()
+    let _ = table[0].slots.remove(name)
+    if shift { table[0].shift += 1 }
+    index.table = .Some(box)
 }
+
+// Only records with deleted lazy properties need a set. Keep one nullable
+// pointer in every other record, including arrays and plain objects.
+struct RemovedNames { names: Option<std.Box<Set<str>>> = .None }
+
+fn RemovedNames.contains(removed: RemovedNames, name: str) -> bool {
+    if removed.names is .Some(names) { names.view().contains(name) } else { false }
+}
+
+fn RemovedNames.insert(mut removed: RemovedNames, move name: str) {
+    let names = removed.names.take() ?? std.Box.new(Set.new<str>())
+    let set = names.view_of_mut()
+    let _ = set[0].insert(name)
+    removed.names = .Some(names)
+}
+
+@derive(Copy, std.Eq)
+enum ExpectAPI { Shared, Jest, Bun }
 
 struct Record {
     // Zero for dense arrays. Otherwise items is the dense prefix.
@@ -99,14 +124,17 @@ struct Record {
     ordinary: bool = false,
     // The collector may drop entries whose key is otherwise unreachable.
     weak: bool = false,
+    // Preserve the originating expect across .not, .resolves and .rejects.
+    expect_api: ExpectAPI = ExpectAPI.Shared,
     deferred_namespace: bool = false,
     // Error subclasses have [[ErrorData]] independently of their current prototype.
     error_data: bool = false,
     raw_json: bool = false,
     // A deleted lazy property must not be reconstructed from its intrinsic
     // table. A later definition lives in properties at its new insertion point.
-    removed: NameIndex = NameIndex {},
+    removed: RemovedNames = RemovedNames {},
     fields: NameIndex = NameIndex {},
+    trees: Option<std.Box<PackedTrees>> = .None,
     properties: Vec<Property> = [],
     items: Vec<Value> = [],
     keys: Vec<Value> = [],
@@ -132,6 +160,9 @@ fn Record.set_field(mut r: Record, name: str, move value: Value) {
 @inline(always)
 fn Record.append_field(mut r: Record, name: str, move value: Value) {
     let i = r.properties.len()
+    // An initially empty dictionary often only gets one entry. A bare
+    // push would allocate several full descriptors on the first write.
+    if i == 0 && r.ordinary { r.properties.reserve(1) }
     r.properties.push(Property { name: name.clone(), value })
     // Some builtins start with a prebuilt property vector. When the
     // first named write creates an index, include all preexisting fields.
@@ -139,7 +170,7 @@ fn Record.append_field(mut r: Record, name: str, move value: Value) {
         for j in 0..r.properties.len() { r.fields.insert(r.properties[j].name.clone(), j) }
     } else if i > 11 { r.fields.insert(name.clone(), i) }
 }
-struct Slot { value: Value, writable: bool = false, mapped: bool = false, function_name: bool = false, deletable: bool = false }
+struct Slot { value: Value, writable: bool = false, mapped: bool = false, function_name: bool = false, deletable: bool = false, args_len: bool = false, tree_candidate: bool = false, packed: bool = false }
 struct Local { name: str, slot: Slot, previous: u64 }
 struct Scope {
     tail_returns: bool = false,
@@ -169,14 +200,42 @@ struct ProgCache {
     commonjs: Map<u64, Value> = Map.new(),
     template_sites: Map<u64, u64> = Map.new(),
 }
-struct Case { report_index: u64 = std.u64.MAX, name: str, callback: Value, args: Vec<Value> = [] }
+@derive(Copy, std.Eq)
+enum ExpectedFailure { None, Fails, Failing }
+
 @derive(Copy)
-struct Address { hops: u32 = 0, offset: u32 = std.u32.MAX }
+struct TestPolicy {
+    condition: Option<u64> = .None,
+    retry: u64 = 0,
+    delay: u64 = 0,
+    repeats: u64 = 0,
+    timeout: Option<u64> = .None,
+}
+
+struct Case {
+    policy: TestPolicy = TestPolicy {},
+    only: bool = false,
+    with_context: bool = false,
+    fixtures: Value = Value {},
+    expected_failure: ExpectedFailure = ExpectedFailure.None,
+    jest: bool = false,
+    report_index: u64 = std.u64.MAX,
+    task_id: u64 = 0,
+    name: str,
+    callback: Value,
+    args: Vec<Value> = [],
+    node: Option<NodeOptions> = .None,
+}
+@derive(Copy)
+// leaf counts how often a small function ran without a frame.
+struct Address { hops: u32 = 0, offset: u32 = std.u32.MAX, leaf: u32 = std.u32.MAX }
 struct Utf16Cache {
     valid: bool = false,
     // Distinct for every string that has been cached.
     mark: u32 = 0,
     text: str = "",
+    // The text was taken out by cached_text_method and is the one being read.
+    lent: bool = false,
     ascii: bool = false,
     has_unit_prefix: bool = false,
     prefix_known: bool = false,
@@ -218,8 +277,15 @@ struct Machine {
     fs_promise_namespace: Value = Value {},
     descriptors: FileDescriptors = FileDescriptors {},
     offline: OfflineState = OfflineState {},
+    wasm: Wasm = Wasm {},
     temp_fs: TempFs = TempFs {},
+    // What process.chdir chose. Every file runs in one process, so the real
+    // working directory never changes.
+    cwd: str = "",
+    children: Children = Children {},
+    sql: SqlState = SqlState {},
     commonjs: Map<u64, Value> = Map.new(),
+    require_state: RequireState = RequireState {},
     required_namespaces: Map<u64, Value> = Map.new(),
     required_errors: Map<u64, Value> = Map.new(),
     http2_module: u64 = std.u64.MAX,
@@ -233,6 +299,11 @@ struct Machine {
     error_stacks: StackTraces = StackTraces {},
     // One entry for each running module body, function or initializer.
     // Frames below the base belong to a turn the event loop interrupted.
+    // The column of the newest call and the line it belongs to.
+    call_column: u64 = 0,
+    call_line: u64 = 0,
+    // Jest names the frames of modules and tests after its context object.
+    jest_frames: bool = false,
     frames: Vec<CallFrame> = [],
     frame_base: u64 = 0,
     suspended_frames: Map<u64, CallFrame> = Map.new(),
@@ -255,6 +326,9 @@ struct Machine {
     shared_buffer_proto: Value = Value {},
     symbol_values: Map<str, Value> = Map.new(),
     addresses: Vec<Address> = [],
+    // Translated numeric functions, and the closure scope of the running one.
+    kernels: Vec<Kernel> = [],
+    kernel_scope: u64 = 0,
     process: Value = Value {},
     event_emitter: Value = Value {},
     http_messages: Value = Value {},
@@ -267,23 +341,49 @@ struct Machine {
     // End of the arena prefix that can be referenced by a closure.
     captured: u64 = 0,
     argument_pool: Vec<Vec<Value>> = [],
+    leaf: LeafCalls = LeafCalls {},
     code_runs: CodeRuns = CodeRuns {},
     empty_properties: Vec<Vec<Property>> = [],
     empty_items: Vec<Vec<Value>> = [],
     heap: Vec<Record> = [],
     gc: Gc = Gc {},
     cases: Vec<Case> = [],
+    retry_conditions: Vec<Value> = [],
+    file_fixtures: Vec<Value> = [],
     vitest: bool = false,
+    rstest: bool = false,
+    test_timeout: Option<u64> = .None,
+    hook_timeout: Option<u64> = .None,
+    jest_timeout: Option<u64> = .None,
+    allow_only: bool = true,
     vitest_scopes: Vec<u64> = [],
     vitest_orig_scopes: Vec<u64> = [],
     vitest_reset_gen: u64 = 0,
     vitest_reset_modules: Map<u64, ResetModule> = Map.new(),
+    // Set between the first vi.doMock() and vi.resetModules().
+    vitest_adopting: bool = false,
+    // This VM runs Jest's globalSetup and globalTeardown.
+    jest_hooks: bool = false,
+    // Copies that an assertion compares again after a custom matcher answered.
+    samples: Vec<Map<u64, Value>> = [],
+    // What each copy stands for, per running assertion. Custom matchers get the value itself.
+    origins: Vec<Map<u64, Value>> = [],
+    sampling: bool = false,
+    // A module path or host module, and the record of its factory and result.
+    do_mocks: Map<str, u64> = Map.new(),
+    // The registry outside a running jest.isolateModules().
+    jest_outer: Vec<ModuleRegistry> = [],
     vitest_awaiting: bool = false,
     vitest_evaluating: u64 = 0,
     computed_targets: Map<str, (u64, u64)> = Map.new(),
     dyn_active: u64 = 0,
     dyn_programs: Vec<Program> = [],
     dyn_caches: Vec<ProgCache> = [],
+    // The program this VM started with. Code of another program borrows it from
+    // here instead of copying it. dyn_root holds a copy when nobody shares it.
+    root: Option<view std.sync.Shared<Program>> = .None,
+    // The programs loaded later, borrowed in the same way.
+    pool: Option<view std.sync.Shared<std.sync.Mutex<ProgramPool>>> = .None,
     dyn_root: Vec<Program> = [],
     dyn_root_caches: Vec<ProgCache> = [],
     dyn_modules: Map<str, (u64, u64)> = Map.new(),
@@ -298,6 +398,15 @@ struct Machine {
     stubbed_env: Record = Record {},
     vite_env: Value = Value {},
     vite_globals: bool = true,
+    vite_window: bool = false,
+    // The scope of the modules of a DOM environment.
+    environment: u64 = 0,
+    // Bodies before this one belong to the test environment.
+    environment_end: u64 = 0,
+    window_url: str = "http://localhost:3000/",
+    process_env: Vec<(str, str)> = [],
+    // Variables that a global setup deleted, defaults included.
+    removed_env: Vec<str> = [],
     vite_defines: Vec<(str, Value)> = [],
     snapshots: SnapshotState = SnapshotState {},
     clock: VirtualClock = VirtualClock {},
@@ -308,7 +417,12 @@ struct Machine {
     object_urls: Map<str, Value> = Map.new(),
     ava: AvaState = AvaState {},
     deno: DenoState = DenoState {},
+    node_frame: NodeFrame = NodeFrame {},
+    subtests: NodeChildren = NodeChildren {},
     bun: BunState = BunState {},
+    // The test runs as in Bun, whose web classes and file types differ from
+    // Node's. Unlike BunState this holds while a module is evaluated.
+    bun_host: bool = false,
     invocations: u64 = 0,
     plan: AssertionPlan = AssertionPlan {},
     logs: Vec<str> = [],
@@ -318,7 +432,9 @@ struct Machine {
     can_block: bool = true,
     experimental: bool = false,
     agents: Option<AgentHost> = .None,
+    sockets: NetSockets = NetSockets {},
     agent_blocks: Map<u64, u64> = Map.new(),
+    shared: SharedState = SharedState {},
     agent_cursor: u64 = 0,
     agent_turns: u64 = 0,
     large: bool = false,
@@ -326,6 +442,9 @@ struct Machine {
     prior_scopes: u64 = 0,
     prior_locals: u64 = 0,
     prior_heap: u64 = 0,
+    // Mock identities are indices in their own arena. The collector can
+    // recycle heap slots without appending any new heap records.
+    prior_mocks: u64 = 0,
     escaped: bool = false,
     retained: u64 = 0,
     suite: Suite = Suite {},
@@ -333,11 +452,13 @@ struct Machine {
     filter: str = "",
     skipped: u64 = 0,
     report_cases: bool = false,
-    quote_attributes: Option<bool> = .None,
+    vitest_version: Option<u64> = .None,
     report_titles: Vec<str> = [],
     case_results: Vec<CaseResult> = [],
     steps: u64 = 2000000,
+    test_steps: u64 = 2000000,
     bytes: u64 = 16777216,
+    stack_units: u64 = stack_units(POOL_STACK_BYTES),
     depth: u64 = 0,
     expr_depth: u64 = 0,
     identity: u64 = 0,
@@ -354,13 +475,23 @@ struct Machine {
     buffer_states: Vec<u8> = [],
     buffer_prototypes: Map<u64, Value> = Map.new<u64, Value>(),
     number_formats: Vec<IntlNumber> = [],
-    decoders: Vec<Utf8Decoder> = [],
+    cldr: Cldr = Cldr {},
+    // The default locale of all Intl APIs. See Machine.default_locale.
+    host_locale: str = "",
+    decoders: Vec<ByteDecoder> = [],
     map_cursors: Vec<u64> = [],
+    // Compiled patterns by flags and source, and their size together.
+    regex_codes: Map<str, RegexCode> = Map.new<str, RegexCode>(),
+    regex_steps: u64 = 0,
+    recent_patterns: Vec<RecentPattern> = [],
+    // length, callee and the iterator of strict arguments objects.
+    arguments_head: Vec<Property> = [],
     // Times of the dates a setter has changed, by identity, and whether a
     // stored copy may predate the last change.
     date_fields: Map<u64, u64> = Map.new(),
     date_times: Map<u64, f64> = Map.new(),
     dates_stale: bool = false,
+    zone: LocalZone = LocalZone {},
 }
 
 @inline(always)
@@ -449,10 +580,16 @@ fn Value.same(a: Value, b: Value, object_is: bool) -> bool {
     a.text == b.text && a.number == b.number && a.index == b.index && a.scope == b.scope
 }
 
+// Stack units: two for each nested call or native control frame, one for each
+// nested expression. STACK_UNIT bytes cover the most expensive shape.
+priv const STACK_UNIT: u64 = 24576
+const POOL_STACK_BYTES: u64 = 8388608
+const DEEP_STACK_BYTES: u64 = 1073741824
+fn stack_units(bytes: u64) -> u64 { bytes / STACK_UNIT }
+
+// A native helper passes a base below 160 when it needs more room.
 @inline(always)
-fn Machine.depth_limit(vm: Machine, base: u64) -> u64 {
-    if vm.large { base + 140 } else { base }
-}
+fn Machine.depth_limit(vm: Machine, base: u64) -> u64 { vm.stack_units / 2 + base - 160 }
 @inline(always)
 fn Machine.charge(mut vm: Machine, n: u64, line: u64) fails { Issue } {
     charge_bytes(mut vm.bytes, n, line)?
@@ -552,7 +689,7 @@ priv fn Machine.format_value(vm: Machine, val: Value, depth: u64, mut remaining:
     if val.kind == Kind.Namespace { "[Module] $body" } else { body }
 }
 @derive(Copy, std.Eq)
-enum Equality { Loose, Strict, Bun, BunStrict, Node, Ava }
+enum Equality { Loose, Strict, JestBun, JestBunStrict, Node, Ava, Chai }
 
 // Structural comparisons run without an evaluator. A missing sparse
 // descriptor denotes a hole, even when the other array has a dense slot.
@@ -565,18 +702,25 @@ fn Record.comparison_item(r: Record, heap: Vec<Record>, i: u64) -> Value fails {
     rules.properties[at].value.clone()
 }
 
-fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: Equality, mut budget: u64, mut stack: Vec<(u64, u64)>, node: Option<NodeComparison> = .None) -> bool fails { Issue } {
-    let strict = mode != Equality.Loose && mode != Equality.Bun
+fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, date_times: Map<u64, f64>, a: Value, b: Value, mode: Equality, mut budget: u64, mut stack: Vec<(u64, u64)>, node: Option<NodeComparison> = .None) -> bool fails { Issue } {
+    let strict = mode != Equality.Loose && mode != Equality.JestBun
+    // Chai tells a missing key from undefined, but not classes or holes.
+    let exact = strict && mode != Equality.Chai
     if budget == 0 || stack.len() > 96 { fail Issue { line: 0, message: "Comparison limit exceeded" } }
     budget -= 1
+    // Both sides must be primitive: the other operand could be a matcher.
+    // Node's legacy comparison can coerce values and charges its own steps.
+    if mode != Equality.Node && a.primitive() && b.primitive() && a.null_prototype == b.null_prototype {
+        return a.same(b, true)
+    }
     if a.kind == Kind.Import || b.kind == Kind.Import {
-        return deep_equal(heap, locals, settled(locals, a), settled(locals, b), mode, mut budget, mut stack, node)?
+        return deep_equal(heap, locals, date_times, settled(locals, a), settled(locals, b), mode, mut budget, mut stack, node)?
     }
     if mode != Equality.Node && b.kind == Kind.Object && b.text.starts_with("jest.") {
-        return jest_asymmetric(heap, locals, a, b, mut budget, mut stack)?
+        return jest_asymmetric(heap, locals, date_times, a, b, mut budget, mut stack, node)?
     }
     if mode != Equality.Node && a.kind == Kind.Object && a.text.starts_with("jest.") {
-        return jest_asymmetric(heap, locals, b, a, mut budget, mut stack)?
+        return jest_asymmetric(heap, locals, date_times, b, a, mut budget, mut stack, node)?
     }
     if mode != Equality.Node && b.kind == Kind.Object && b.text.starts_with("bun.any") { return bun_asymmetric(a, b) }
     if a.kind == Kind.Proxy || b.kind == Kind.Proxy {
@@ -593,14 +737,15 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
         if a.same(b, true) { return true }
         fail Issue { line: 0, message: "Unsupported comparison of mock state. Compare its calls or results" }
     }
-    if node is .Some(options) {
+    if node is .Some(options) && options.mode != NodeMode.Matcher {
         if options.special(heap, a, b, mut budget)? is .Some(equal) { return equal }
     } else {
         if a.kind != b.kind || (a.kind == Kind.Builtin && a.realm != b.realm) { return false }
-        if strict && a.kind == Kind.Object && (a.instance() || b.instance()) && (a.scope != b.scope || a.instance() != b.instance()) { return false }
-        if strict && mode != Equality.Ava && a.has_null_parent(heap) != b.has_null_parent(heap) { return false }
+        if exact && a.kind == Kind.Object && (a.instance() || b.instance()) && (a.scope != b.scope || a.instance() != b.instance()) { return false }
+        if exact && mode != Equality.Ava && a.has_null_parent(heap) != b.has_null_parent(heap) { return false }
     }
-    if a.kind == Kind.Object && b.kind == Kind.Object {
+    if (a.kind == Kind.Buffer || a.byte_view()) && node is .Some(options) { return options.same_elements(a, b, mut budget)? }
+    if a.kind == Kind.Object && b.kind == Kind.Object && (!a.text.is_empty() || !b.text.is_empty()) {
         let x = boxed_primitive(heap, a)
         let y = boxed_primitive(heap, b)
         if x.is_some() != y.is_some() { return false }
@@ -615,11 +760,13 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
         return a.text == b.text && a.flags == b.flags && (mode != Equality.Node || heap[a.index].properties[0].value.same(heap[b.index].properties[0].value, true))
     }
     if a.kind == Kind.Error {
-        return a.text == b.text && (mode != Equality.Ava || a.error_type == b.error_type)
+        return a.text == b.text && (!(mode is .Ava | .Chai) || a.error_type == b.error_type)
     }
     if a.kind == Kind.Date {
-        if mode is .Bun | .BunStrict { return a.index == b.index || a.number == b.number }
-        return a.number == b.number || (a.number.is_nan() && b.number.is_nan())
+        let an = if date_times.len() == 0 { a.number } else { date_times.lookup(a.index) ?? a.number }
+        let bn = if date_times.len() == 0 { b.number } else { date_times.lookup(b.index) ?? b.number }
+        if mode is .JestBun | .JestBunStrict { return a.index == b.index || an == bn }
+        return an == bn || (an.is_nan() && bn.is_nan())
     }
     if a.kind == Kind.Url { return heap[a.index].href() == heap[b.index].href() }
     if a.kind is .Params | .Headers {
@@ -646,18 +793,18 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
     let y = heap[b.index]
     let common = x.items.len()
     if a.kind == Kind.Array && (x.sparse_length != 0 || y.sparse_length != 0) {
-        if x.array_length() != y.array_length() && mode != Equality.Bun { return false }
+        if x.array_length() != y.array_length() && mode != Equality.JestBun { return false }
         let end = std.num.max(x.array_length(), y.array_length())
         if end > budget { fail Issue { line: 0, message: "Comparison limit exceeded" } }
         for i in 0..end {
             let left = x.comparison_item(heap, i)?
             let right = y.comparison_item(heap, i)?
-            if strict && left.hole() != right.hole() { return false }
-            if !deep_equal(heap, locals, left, right, mode, mut budget, mut stack, node)? { return false }
+            if exact && left.hole() != right.hole() { return false }
+            if !deep_equal(heap, locals, date_times, left, right, mode, mut budget, mut stack, node)? { return false }
         }
         common = 0
     } else if common != y.items.len() {
-        if mode != Equality.Bun || a.kind != Kind.Array { return false }
+        if mode != Equality.JestBun || a.kind != Kind.Array { return false }
         // Only trailing holes and undefined may be absent on the other side.
         common = std.num.min(x.items.len(), y.items.len())
         let end = std.num.max(x.items.len(), y.items.len())
@@ -674,8 +821,8 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
         if mode == Equality.Ava {
             // AVA compares Map entries and Set values in iteration order.
             for i in 0..x.items.len() {
-                if a.kind == Kind.Map && !deep_equal(heap, locals, x.keys[i], y.keys[i], mode, mut budget, mut stack, node)? { return false }
-                if !deep_equal(heap, locals, x.items[i], y.items[i], mode, mut budget, mut stack, node)? { return false }
+                if a.kind == Kind.Map && !deep_equal(heap, locals, date_times, x.keys[i], y.keys[i], mode, mut budget, mut stack, node)? { return false }
+                if !deep_equal(heap, locals, date_times, x.items[i], y.items[i], mode, mut budget, mut stack, node)? { return false }
             }
             return true
         }
@@ -697,7 +844,7 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
                     if budget == 0 { fail Issue { line: 0, message: "Comparison limit exceeded" } }
                     budget -= 1
                     if used[i] || !same_zero(key, if a.kind == Kind.Set { y.items[i] } else { y.keys[i] }) { continue }
-                    if a.kind == Kind.Map && !deep_equal(heap, locals, x.items[j], y.items[i], mode, mut budget, mut stack, node)? { continue }
+                    if a.kind == Kind.Map && !deep_equal(heap, locals, date_times, x.items[j], y.items[i], mode, mut budget, mut stack, node)? { continue }
                     paired[j] = true
                     used[i] = true
                     while start < common && used[start] { start += 1 }
@@ -711,8 +858,8 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
                 if budget == 0 { fail Issue { line: 0, message: "Comparison limit exceeded" } }
                 budget -= 1
                 if used[i] { continue }
-                if a.kind == Kind.Map && !deep_equal(heap, locals, x.keys[j], y.keys[i], mode, mut budget, mut stack, node)? { continue }
-                if deep_equal(heap, locals, x.items[j], y.items[i], mode, mut budget, mut stack, node)? {
+                if a.kind == Kind.Map && !deep_equal(heap, locals, date_times, x.keys[j], y.keys[i], mode, mut budget, mut stack, node)? { continue }
+                if deep_equal(heap, locals, date_times, x.items[j], y.items[i], mode, mut budget, mut stack, node)? {
                     used[i] = true
                     while start < used.len() && used[start] { start += 1 }
                     break true
@@ -729,7 +876,7 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
             if x.properties[i].name != y.properties[i].name { return false }
             let left = settled(locals, x.properties[i].value)
             let right = settled(locals, y.properties[i].value)
-            if !deep_equal(heap, locals, left, right, mode, mut budget, mut stack, node)? { return false }
+            if !deep_equal(heap, locals, date_times, left, right, mode, mut budget, mut stack, node)? { return false }
         }
         return true
     }
@@ -739,20 +886,29 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
         // opposite an expected null. A hole switches to own-key comparison.
         if dense && y.items[i].hole() { dense = false }
         if dense && y.items[i].kind == Kind.Null { continue }
-        if strict && x.items[i].hole() != y.items[i].hole() { return false }
-        if !deep_equal(heap, locals, x.items[i], y.items[i], mode, mut budget, mut stack, node)? { return false }
+        if exact && x.items[i].hole() != y.items[i].hole() { return false }
+        if !deep_equal(heap, locals, date_times, x.items[i], y.items[i], mode, mut budget, mut stack, node)? { return false }
     }
     // Only enumerable own keys participate in structural equality. A
     // hidden property on the other side is equivalent to an absent one.
-    for prop in x.properties {
+    // For matching insertion order, each slot proves membership in both
+    // directions. Keep visiting the left side in order even after a mismatch.
+    let prefix = 0u64
+    for j in 0..x.properties.len() {
+        let prop = x.properties[j]
         if !prop.enumerable || (legacy && symbol_key(prop.name)) { continue }
         if prop.accessor { fail Issue { line: 0, message: "Unsupported getter during deep comparison" } }
-        if y.property(prop.name) is .Some(i) && y.properties[i].enumerable {
+        let at: Option<u64> = if j < y.properties.len() && prop.name == y.properties[j].name {
+            if j == prefix { prefix += 1 }
+            .Some(j)
+        } else { y.property(prop.name) }
+        if at is .Some(i) && y.properties[i].enumerable {
             if y.properties[i].accessor { fail Issue { line: 0, message: "Unsupported getter during deep comparison" } }
-            if !deep_equal(heap, locals, prop.value, y.properties[i].value, mode, mut budget, mut stack, node)? { return false }
+            if !deep_equal(heap, locals, date_times, prop.value, y.properties[i].value, mode, mut budget, mut stack, node)? { return false }
         } else if strict || prop.value.kind != Kind.Undefined { return false }
     }
-    for prop in y.properties {
+    for j in prefix..y.properties.len() {
+        let prop = y.properties[j]
         if !prop.enumerable || (legacy && symbol_key(prop.name)) || (!strict && prop.value.kind == Kind.Undefined) { continue }
         let .Some(i) = x.property(prop.name) else { return false }
         if !x.properties[i].enumerable { return false }
@@ -760,9 +916,34 @@ fn deep_equal(heap: Vec<Record>, locals: Vec<Local>, a: Value, b: Value, mode: E
     true
 }
 
+test "deep equality charges aligned leaves and checks the remaining keys" {
+    let vm = Machine {}
+    let a = vm.record(Kind.Object, Record {}, 1)?
+    let b = vm.record(Kind.Object, Record {}, 1)?
+    for i in [a.index, b.index] {
+        vm.heap[i].set_field("id", number(1.0))
+        vm.heap[i].set_field("value", string("two"))
+    }
+    let stack: Vec<(u64, u64)> = []
+    let budget = 2u64
+    let exhausted = try {
+        let _ = deep_equal(vm.heap, vm.locals, vm.date_times, a, b, Equality.Loose, mut budget, mut stack)?
+        false
+    } catch { Issue { message, .. } => message == "Comparison limit exceeded" }
+    assert exhausted && budget == 0 && stack.is_empty()
+    vm.heap[b.index].set_field("extra", Value {})
+    budget = 3
+    assert deep_equal(vm.heap, vm.locals, vm.date_times, a, b, Equality.Loose, mut budget, mut stack)?
+    assert budget == 0
+    budget = 3
+    assert !deep_equal(vm.heap, vm.locals, vm.date_times, a, b, Equality.Strict, mut budget, mut stack)?
+}
+
 // ToUint32 truncates toward zero and wraps modulo 2^32 before a shift.
 // Keep the intermediate in u64 so left shifts cannot overflow.
 fn js_bits(x: f64) -> u64 {
+    // Most operands are 32-bit integers already.
+    if x >= 0.0 && x <= 4294967295.0 { return x.to_u64() }
     if !x.is_finite() { return 0 }
     let low = x.trunc() % 4294967296.0
     (if low < 0.0 { low + 4294967296.0 } else { low }).to_u64()
@@ -771,6 +952,18 @@ fn js_bits(x: f64) -> u64 {
 fn signed_bits(bits: u64) -> Value {
     let low = bits & 0xffffffff
     number(if low >= 0x80000000 { low.to_f64() - 4294967296.0 } else { low.to_f64() })
+}
+
+// The remainder of two positive integers needs no library call. Everything
+// else keeps the exact IEEE operation, including the sign of zero.
+@inline(always)
+fn js_remainder(x: f64, y: f64) -> f64 {
+    if x > 0.0 && y > 0.0 && x < 9007199254740992.0 && y < 9007199254740992.0 {
+        let a = x.to_u64()
+        let b = y.to_u64()
+        if a.to_f64() == x && b.to_f64() == y { return (a % b).to_f64() }
+    }
+    x % y
 }
 
 fn js_power(x: f64, y: f64) -> Value {
@@ -913,7 +1106,7 @@ fn Machine.to_primitive_default(mut vm: Machine, p: Program, value: Value, line:
     let step = if vm.large { 1u64 } else { 2u64 }
     vm.depth += step
     defer { vm.depth -= step }
-    if value.kind is .Url | .Params { return string(vm.url_string(value, line)?) }
+    if (value.kind is .Url | .Params) && vm.web_own(value).is_none() && vm.url_native(value, "toString", line)? { return string(vm.url_string(value, line)?) }
     if value.kind == Kind.Array {
         if vm.lookup_property(value.index, "valueOf", line)?.is_some() {
             let val_of = vm.read_member(p, value, "valueOf", line)?
@@ -967,8 +1160,8 @@ fn Machine.to_primitive_default(mut vm: Machine, p: Program, value: Value, line:
         if host_object(value.text) { return vm.object_to_string(p, value, line)? }
         return vm.function_text(p, value, line)?
     }
-    if value.kind == Kind.Mock { return string("function () { [native code] }") }
-    if (value.kind is .BunPromise | .Readable | .Stream) || value.web_host() { return vm.object_to_string(p, value, line)? }
+    if value.kind == Kind.Mock { return vm.function_text(p, value, line)? }
+    if (value.kind is .BunPromise | .Readable | .Stream | .Iterator) || value.web_host() { return vm.object_to_string(p, value, line)? }
     if value.kind == Kind.Pattern {
         if vm.lookup_property(value.index, "valueOf", line)?.is_some() {
             let method = vm.read_member(p, value, "valueOf", line)?
@@ -1029,4 +1222,26 @@ fn Machine.add_values(mut vm: Machine, p: Program, left: Value, right: Value, li
     let x = if a.kind == Kind.Number { a.number } else { a.numeric(line)? }
     let y = if b.kind == Kind.Number { b.number } else { b.numeric(line)? }
     number(x + y)
+}
+
+test "small records grow from a single property into an indexed object" {
+    let r = Record { ordinary: true }
+    assert std.mem.size_of<Record>() <= 144
+    r.set_field("child", number(1.0))
+    assert r.properties.cap() == 1
+    r.set_field("child", number(2.0))
+    for i in 1..13 { r.set_field("field$i", number(i.to_f64())) }
+    assert r.properties.len() == 13 && !r.fields.is_empty()
+    assert r.property("child") == .Some(0) && r.properties[0].value.number == 2.0
+    for i in 1..13 { assert r.property("field$i") == .Some(i) }
+}
+
+test "cloned records keep deleted lazy names independently" {
+    let r = Record {}
+    assert !r.removed.contains("message")
+    r.removed.insert("message")
+    let copy = r.clone()
+    copy.removed.insert("stack")
+    assert copy.removed.contains("message") && copy.removed.contains("stack")
+    assert r.removed.contains("message") && !r.removed.contains("stack")
 }

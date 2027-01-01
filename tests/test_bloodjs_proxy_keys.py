@@ -287,12 +287,12 @@ class ProxyKeys(unittest.TestCase):
 
     def test_recursive_descriptor_traps_cannot_pass(self):
         for source, message in (
-            ("const p=new Proxy({x:1},{});function visit(){for(const k in p)return visit();}visit()", "recursion limit"),
-            ("const p=new Proxy({x:1},{getOwnPropertyDescriptor(){return Object.getOwnPropertyDescriptor(p,'x');}});Object.keys(p)", "recursion limit"),
-            ("const p=new Proxy({x:1},{getOwnPropertyDescriptor(){return {get enumerable(){return Object.hasOwn(p,'x');}};}});Object.keys(p)", "recursion limit"),
+            ("const p=new Proxy({x:1},{});function visit(){for(const k in p)return visit();}visit()", "Maximum call stack size exceeded"),
+            ("const p=new Proxy({x:1},{getOwnPropertyDescriptor(){return Object.getOwnPropertyDescriptor(p,'x');}});Object.keys(p)", "Maximum call stack size exceeded"),
+            ("const p=new Proxy({x:1},{getOwnPropertyDescriptor(){return {get enumerable(){return Object.hasOwn(p,'x');}};}});Object.keys(p)", "Maximum call stack size exceeded"),
         ):
             with self.subTest(source=source):
-                result = self.cli(ROOT / "bloodjs", "-e", "try{" + source + "}catch{console.log('hidden');}", status=1)
+                result = self.cli(ROOT / "bloodjs", "-e", "try{" + source + "}catch(e){if (e instanceof RangeError) throw e; console.log('hidden');}", status=1)
                 self.assertIn(message, result.stderr)
                 self.assertNotIn("hidden", result.stdout)
 

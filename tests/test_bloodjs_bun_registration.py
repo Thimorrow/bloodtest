@@ -22,12 +22,12 @@ class BloodBunRegistration(unittest.TestCase):
         self.env = {**os.environ, "PATH": "", "HOME": str(self.root),
                     "XDG_CACHE_HOME": str(self.root / ".cache"), "BLOODTEST_NO_CACHE": "1"}
 
-    def check(self, code, passed, failed=0, skipped=0, match=None):
+    def check(self, code, passed, failed=0, skipped=0, match=None, ids=False):
         self.case.write_text(HEADER + code)
         for binary, mode in (("bloodtest", "--blood"), ("bloodjs", "--test")):
-            if match and binary == "bloodjs":
+            if (match or ids) and binary == "bloodjs":
                 continue
-            args = ["-t", match] if match else []
+            args = (["-t", match] if match else []) + ["--test-ids"] * ids
             proc = subprocess.run(
                 [ROOT / binary, mode, "--serial", "--json", *args, self.case], cwd=self.root,
                 env=self.env, text=True, capture_output=True, timeout=12, check=False,
@@ -69,6 +69,20 @@ class BloodBunRegistration(unittest.TestCase):
         self.assertEqual(self.check(code, 1, skipped=5, match="green > row 1 / 2 -> 4")["logs"],
                          [f"{self.case} > green 2"])
         self.check(code, 1, skipped=5, match="user 42")
+
+    def test_table_titles_follow_the_target_version(self):
+        # Compared with the JUnit reports of Bun 1.4.5 and 1.5.0.
+        code = 'for (const s of ["%s", "%i", "%d", "%f", "%j", "%o"]) it.each([[false], [undefined], [1.5], ["x"], [{a: 1}]])(s, () => {});'
+        expected = {
+            "bun@1.4.5": ["%s", "%s", "%s", "x", "%s", "%i", "%i", "%i", "%i", "%i", "%d", "%d", "1.5", "%d", "%d",
+                          "%f", "%f", "1.5", "%f", "%f", "false", "", "1.5", '"x"', '{"a":1}', "false", "", "1.5", '"x"', '{"a":1}'],
+            "bun@1.5.0": ["false", "undefined", "1.5", "x", "{ a: 1 }", "NaN", "NaN", "1", "NaN", "NaN", "0", "NaN", "1.5", "NaN", "NaN",
+                          "NaN", "NaN", "1.5", "NaN", "NaN", "false", "undefined", "1.5", '"x"', '{"a":1}', "false", "undefined", "1.5", '"x"', "{ a: 1 }"],
+        }
+        for manager, titles in expected.items():
+            with self.subTest(manager=manager):
+                (self.root / "package.json").write_text(json.dumps({"packageManager": manager}))
+                self.assertEqual([t["titles"][-1] for t in self.check(code, 30, ids=True)["tests"]], titles)
 
     def test_retry_repeats_cleanup_ownership_order_and_assertion_plans(self):
         self.check("""

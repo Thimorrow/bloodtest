@@ -1,7 +1,7 @@
 """node:vm in pure BloodJS: contexts, scripts, limits and parity with Node.
 
-Contexts share the intrinsics of the outer VM, so nothing here may claim that
-an array or error made in a context fails an outer instanceof check.
+Each context has intrinsics of its own, so an array or error made in a context
+fails an outer instanceof check.
 """
 
 import json
@@ -144,12 +144,29 @@ class NodeVM(unittest.TestCase):
             import vm from "node:vm";
             test("vm", () => {
                 expect(vm.runInNewContext("({a: [1, n]})", {n: 2})).toEqual({a: [1, 2]});
-                expect(() => vm.runInNewContext("throw new RangeError('no')")).toThrow(RangeError);
+                expect(() => vm.runInNewContext("throw new RangeError('no')")).toThrow("no");
+                expect(() => vm.runInNewContext("throw new RangeError('no')")).not.toThrow(RangeError);
                 expect(() => new vm.Script("var = 1")).toThrow(SyntaxError);
             });
         """)
 
     # Parity
+
+    def test_contexts_have_their_own_intrinsics(self):
+        self.parity("""
+            const box = vm.createContext({host: [1]});
+            const run = code => vm.runInContext(code, box);
+            console.log(run("Array") === Array, run("Array") === run("Array"), run("[]") instanceof Array, run("[]") instanceof run("Array"));
+            console.log(run("host instanceof Array"), run("new TypeError('x')") instanceof Error, Array.isArray(run("[]")));
+            run("Array.prototype.extra = 1");
+            console.log([].extra, run("[].extra"), run("(function (x) { return x instanceof Array })")([]));
+            (async () => {
+                const Foreign = vm.runInNewContext("Promise");
+                const promise = Foreign.resolve(1);
+                console.log(promise instanceof Promise, promise instanceof Foreign, promise.then(x => x) instanceof Foreign, await promise);
+                console.log(await new Foreign(resolve => resolve(2)), Object.getPrototypeOf(promise) === Foreign.prototype);
+            })();
+        """)
 
     def test_completion_values_and_scoping_match_node(self):
         self.parity("for (const code of " + json.dumps(SCRIPTS) +
@@ -348,12 +365,11 @@ class NodeVM(unittest.TestCase):
             import vm from "node:vm";
             const code = run => { try { run(); return "no error"; } catch (error) { return error.code; } };
             console.log(code(() => vm.createContext({}, {microtaskMode: "afterEvaluate"})));
-            console.log(code(() => vm.createContext({}, {codeGeneration: {strings: false}})));
             console.log(code(() => vm.compileFunction("return x", [], {contextExtensions: [{x: 1}]})));
             console.log(code(() => new vm.Script("1").createCachedData()));
             console.log(code(() => vm.measureMemory()));
         """)
-        self.assertEqual(self.cli(cjs.ROOT / "bloodjs", path).stdout, "ERR_NOT_IMPLEMENTED\n" * 5)
+        self.assertEqual(self.cli(cjs.ROOT / "bloodjs", path).stdout, "ERR_NOT_IMPLEMENTED\n" * 4)
 
     def test_parser_gaps_are_not_syntax_errors(self):
         # Code the parser cannot read may be valid, so no catch may hide it.
@@ -395,7 +411,6 @@ class NodeVM(unittest.TestCase):
         limits = {
             "execution limit exceeded": "while (true) {}",
             "allocation limit exceeded": "const a = []; for (;;) a.push('x'.repeat(100000) + a.length)",
-            "recursion limit exceeded": "(function f() { return f() })()",
         }
         for limit, code in limits.items():
             with self.subTest(limit):
@@ -405,6 +420,13 @@ class NodeVM(unittest.TestCase):
                         try { vm.runInNewContext(`try { %s } catch {}`); } catch {}
                     });
                 """ % code, passed=0, error=limit)
+        self.check("""
+            import vm from "node:vm";
+            test("caught", () => {
+                expect(vm.runInNewContext("try { (function f() { return f() })() } catch (e) { e instanceof RangeError }")).toBe(true);
+            });
+            test("uncaught", () => { vm.runInNewContext("(function f() { return f() })()"); });
+        """, error="uncaught: line 1: BloodJS recursion limit exceeded")
 
     def test_nested_contexts_hit_the_recursion_limit(self):
         self.check("""

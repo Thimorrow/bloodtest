@@ -45,6 +45,12 @@ class CatalogWatch(unittest.TestCase):
         verify(json.dumps(report), False, 2)
         with self.assertRaises(RuntimeError):
             verify(json.dumps(report), False, 3)
+        with self.assertRaises(RuntimeError):
+            verify(json.dumps(report), False, 2, engine="bloodjs")
+        report.update(engine="bloodjs")
+        verify(json.dumps(report), False, 2, engine="bloodjs")
+        with self.assertRaises(RuntimeError):
+            verify(json.dumps(report), False, 2)
         report.update(engine="bun")
         with self.assertRaises(RuntimeError):
             verify(json.dumps(report), False, 2)

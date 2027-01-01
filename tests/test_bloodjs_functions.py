@@ -26,6 +26,40 @@ class BloodJSFunctions(unittest.TestCase):
         self.assertEqual(proc.returncode, status, proc)
         return proc.stdout
 
+    def test_bind_reads_live_descriptors_in_order(self):
+        (self.root / "case.mjs").write_text("""
+            function f(a, b, c) { return this.n + a + b + c; }
+            const one = f.bind({ n: 1 }, 2);
+            const two = one.bind(null, 3);
+            console.log(one.name, one.length, two.name, two.length, two(4));
+            const log = [];
+            Object.defineProperty(f, "length", {get() {
+                log.push("length");
+                Object.setPrototypeOf(f, null);
+                Object.defineProperty(f, "name", {get() {
+                    log.push("name");
+                    return "changed";
+                }});
+                return 4.5;
+            }});
+            const b = f.bind(null, 42);
+            console.log(log.join(","), b.name, b.length, Object.getPrototypeOf(b) === Function.prototype);
+            console.log(Reflect.ownKeys(b).join(","));
+            for (const key of ["name", "length"]) {
+                const d = Object.getOwnPropertyDescriptor(b, key);
+                console.log(d.writable, d.enumerable, d.configurable);
+            }
+            function g(x) {}
+            delete g.length;
+            Object.defineProperty(g, "name", {value: "custom"});
+            console.log(g.bind().name, g.bind().length);
+        """)
+        expected = ("bound f 2 bound bound f 1 10\nlength,name bound changed 3 true\n"
+                    "length,name\nfalse false true\nfalse false true\nbound custom 0\n")
+        self.assertEqual(self.cli(ROOT / "bloodjs", "case.mjs"), expected)
+        if node := shutil.which("node"):
+            self.assertEqual(self.cli(node, "case.mjs"), expected)
+
     def test_receivers_defaults_recursion_and_captured_arrows(self):
         (self.root / "source.mjs").write_text("""
             export const recurse = 17;

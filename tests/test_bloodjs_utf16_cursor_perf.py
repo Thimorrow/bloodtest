@@ -113,6 +113,22 @@ class Utf16CursorPerfParity(unittest.TestCase):
             console.log(JSON.stringify(out));
         """)
 
+    def test_search_offsets_near_either_end(self):
+        self.compare(r"""
+            const rows = [];
+            for (const part of ["abc", "Grüße", "日本語😀", "😀a", "\uFDD0", "\ud800x"]) {
+                for (const size of [2, 128]) {
+                    const s = "😀-" + part.repeat(size) + "!😀é-end";
+                    for (const needle of ["-", "😀", "!😀", "é-end", "end", "missing", ""]) {
+                        for (const pos of [undefined, 0, 1, 2, s.length - 6, s.length - 5, s.length]) {
+                            rows.push([s.indexOf(needle, pos), s.lastIndexOf(needle, pos)]);
+                        }
+                    }
+                }
+            }
+            console.log(JSON.stringify(rows));
+        """)
+
     def test_random_seeks_and_search_methods(self):
         self.compare("""
             const base = "hello—world😀日本語\\uFDD0ok😃test\\uFDD0\\uFDD0end".repeat(25);

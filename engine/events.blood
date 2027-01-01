@@ -75,7 +75,11 @@ fn Machine.event_target_handle(vm: Machine, value: Value) -> Option<Value> {
     .Some(vm.heap[slot.0].properties[slot.1].value.clone())
 }
 
-priv fn Machine.set_event_prop(mut vm: Machine, index: u64, key: str, value: Value, writable: bool, line: u64) fails { Issue } {
+// The attributes of an event whose class a script derived are own properties
+// here. An accessor of the derived class must still win.
+priv fn Machine.set_event_prop(mut vm: Machine, owner: Value, key: str, value: Value, writable: bool, line: u64) fails { Issue } {
+    if owner.instance() && vm.lookup_property(vm.heap[owner.scope].items[3].index, key, line)?.is_some() { return }
+    let index = owner.index
     if index < vm.prior_heap { vm.escaped = true }
     if vm.heap[index].property(key).is_none() { vm.charge(96 + key.len(), line)? }
     vm.heap[index].set_field(key, value.clone())
@@ -102,14 +106,13 @@ priv fn Machine.sync_event_wrapper(mut vm: Machine, wrapper: Value, ev: Value, l
     let prevented = data.event_field("defaultPrevented").truth()
     let phase = number(if current.nullish() { 0.0 } else { 2.0 })
     let cancel_bubble = data.event_field("cancelBubble")
-    let index = wrapper.index
-    vm.set_event_prop(index, "target", target, false, line)?
-    vm.set_event_prop(index, "currentTarget", current, false, line)?
-    vm.set_event_prop(index, "srcElement", vm.heap[ev.index].event_field("target"), false, line)?
-    vm.set_event_prop(index, "eventPhase", phase, false, line)?
-    vm.set_event_prop(index, "defaultPrevented", boolean(prevented), false, line)?
-    vm.set_event_prop(index, "returnValue", boolean(!prevented), true, line)?
-    vm.set_event_prop(index, "cancelBubble", cancel_bubble, true, line)?
+    vm.set_event_prop(wrapper, "target", target, false, line)?
+    vm.set_event_prop(wrapper, "currentTarget", current, false, line)?
+    vm.set_event_prop(wrapper, "srcElement", vm.heap[ev.index].event_field("target"), false, line)?
+    vm.set_event_prop(wrapper, "eventPhase", phase, false, line)?
+    vm.set_event_prop(wrapper, "defaultPrevented", boolean(prevented), false, line)?
+    vm.set_event_prop(wrapper, "returnValue", boolean(!prevented), true, line)?
+    vm.set_event_prop(wrapper, "cancelBubble", cancel_bubble, true, line)?
 }
 
 priv fn Machine.update_existing_event_prop(mut vm: Machine, index: u64, key: str, value: Value) {
@@ -135,12 +138,22 @@ priv fn Machine.reset_event_wrapper(mut vm: Machine, wrapper: Value, ev: Value) 
     vm.update_existing_event_prop(index, "cancelBubble", cancel_bubble)
 }
 
-fn Machine.init_event_subclass(mut vm: Machine, p: Program, receiver: Value, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let ev = vm.make_event(p, args, false, line)?
+fn Machine.init_event_subclass(mut vm: Machine, p: Program, name: str, receiver: Value, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let more: Vec<str> = match name {
+        "CustomEvent" => ["detail"],
+        "MessageEvent" => ["data", "origin", "lastEventId", "source", "ports"],
+        _ => [],
+    }
+    let ev = match name {
+        "CustomEvent" => vm.new_custom_event(p, args, line)?,
+        "MessageEvent" => vm.new_message_event(p, args, line)?,
+        _ => vm.make_event(p, args, false, line)?,
+    }
     vm.add_private(receiver, "web.event", ev, line)?
-    for key in ["type", "bubbles", "cancelable", "composed", "isTrusted", "timeStamp"] {
+    for key in ["type", "bubbles", "cancelable", "composed", "isTrusted", "timeStamp"] { more.push(key.clone()) }
+    for key in more {
         let field = vm.heap[ev.index].event_field(key)
-        vm.set_event_prop(receiver.index, key, field, false, line)?
+        vm.set_event_prop(receiver, key, field, false, line)?
     }
     vm.sync_event_wrapper(receiver, ev, line)?
 }
@@ -168,6 +181,10 @@ priv fn Record.event_field(data: Record, key: str) -> Value {
 }
 
 fn Machine.event_member(vm: Machine, base: Value, key: str, line: u64) -> Value fails { Issue } {
+    if base.kind == Kind.Event && !vm.heap[base.index].keys.is_empty() && vm.heap[base.index].keys[0].text == "MouseEvent.prototype" {
+        if key == "constructor" { return builtin("MouseEvent") }
+        if symbol_key(key) && key == tag_symbol().property_key(line)? { return string("MouseEvent") }
+    }
     if key == "constructor" { return builtin(base.kind.name()) }
     if symbol_key(key) && key == tag_symbol().property_key(line)? { return string(base.kind.name()) }
     if base.kind == Kind.Event {
@@ -183,7 +200,7 @@ fn Machine.event_member(vm: Machine, base: Value, key: str, line: u64) -> Value 
     if base.kind == Kind.AbortController {
         if key == "abort" { return builtin("AbortController.prototype.abort") }
         if key == "signal" { return vm.heap[base.index].items[0].clone() }
-        return Value {}
+        return vm.heap[base.index].event_field(key)
     }
     if key is "addEventListener" | "removeEventListener" | "dispatchEvent" { return builtin("EventTarget.prototype.$key") }
     if base.kind == Kind.AbortSignal {
@@ -192,7 +209,7 @@ fn Machine.event_member(vm: Machine, base: Value, key: str, line: u64) -> Value 
         if key == "onabort" { return vm.targets[base.scope].onabort.clone() }
         if key == "throwIfAborted" { return builtin("AbortSignal.prototype.throwIfAborted") }
     }
-    Value {}
+    vm.heap[base.index].event_field(key)
 }
 
 priv fn Machine.prevent_event(mut vm: Machine, index: u64) {
@@ -201,29 +218,34 @@ priv fn Machine.prevent_event(mut vm: Machine, index: u64) {
     }
 }
 
-fn Machine.event_write(mut vm: Machine, base: Value, key: str, value: Value, line: u64) fails { Issue } {
+// The attributes with a setter. Everything else is a property of the object.
+fn Machine.event_write(mut vm: Machine, base: Value, key: str, value: Value, line: u64) -> bool fails { Issue } {
     if base.kind == Kind.Event && key == "cancelBubble" {
         if value.truth() { vm.heap[base.index].set_field(key, boolean(true)) }
-        return
+        return true
     }
     if base.kind == Kind.Event && key == "returnValue" {
         if !value.truth() { vm.prevent_event(base.index) }
-        return
+        return true
     }
     if base.kind == Kind.AbortSignal && key == "onabort" {
         let slot = base.scope
         vm.spend_steps(vm.targets[slot].listeners.len(), line)?
-        let exists = for item in vm.targets[slot].listeners { if item.handler { break true } } else { false }
-        if !exists { vm.append_listener(slot, EventListener { name: "abort", handler: true }, line)? }
+        let exists = false
+        // Node keeps the place of a cleared handler, Bun gives it up.
+        let clear = vm.bun_host && !value.object_like()
+        for i in 0..vm.targets[slot].listeners.len() {
+            if !vm.targets[slot].listeners[i].handler || vm.targets[slot].listeners[i].removed { continue }
+            exists = true
+            if clear { vm.targets[slot].listeners[i].removed = true }
+        }
+        if !exists && !clear { vm.append_listener(slot, EventListener { name: "abort", handler: true }, line)? }
         vm.charge(value.text.len(), line)?
         if base.index < vm.prior_heap { vm.escaped = true }
         vm.targets[slot].onabort = if value.kind == Kind.Undefined { Value { kind: Kind.Null } } else { value.clone() }
-        return
+        return true
     }
-    if vm.event_member(base, key, line)?.kind != Kind.Undefined || (base.kind == Kind.AbortSignal && key == "reason") {
-        fail vm.node_error(line, "", "Cannot write to a read-only event property")?
-    }
-    fail Issue { line, message: "Unsupported event property '$key'" }
+    false
 }
 
 priv fn Machine.active_listener(vm: Machine, slot: u64, i: u64) -> bool {
@@ -370,6 +392,24 @@ priv fn Machine.dispatch_event(mut vm: Machine, p: Program, base: Value, event: 
     // dispatchEvent caller. Still run subsequent listeners first.
     if failure is .Some(error) { fail error }
     boolean(!vm.heap[id].event_field("defaultPrevented").truth())
+}
+
+// Node accepts signals of whatever class is the global AbortSignal, so a DOM
+// environment can replace it. Fetch then follows a native signal.
+fn Machine.adopt_signal(mut vm: Machine, p: Program, source: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let class = vm.global_value("AbortSignal") ?? return source.clone()
+    if source.nullish() || source.kind == Kind.AbortSignal || class.kind != Kind.Class || !vm.instance_of(source, class, line)?.truth() { return source.clone() }
+    let signal = vm.make_target(Kind.AbortSignal, line)?
+    if vm.read_member(p, source, "aborted", line)?.truth() {
+        let reason = vm.read_member(p, source, "reason", line)?
+        vm.abort_signal(p, signal, [reason], line)?
+        return signal
+    }
+    let link = vm.record(Kind.Object, Record { items: [source.clone(), signal.clone()] }, line)?
+    let follow = Value { kind: Kind.Builtin, text: "abort.follow", index: link.index }
+    let listen = vm.read_member(p, source, "addEventListener", line)?
+    let _ = vm.call(p, listen, [string("abort"), follow], line, false, source)?
+    signal
 }
 
 fn Machine.request_signal(mut vm: Machine, source: Value, line: u64) -> Value fails { Issue } {

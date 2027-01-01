@@ -790,14 +790,16 @@ class ProxyArrays(unittest.TestCase):
             # Defining a sparse element or length is cheap. Copying every slot is not.
             ("Object.defineProperty([], 4294967294, {value: 1}).toReversed()", "allocation limit"),
             ("Object.defineProperty([], 'length', {value: 4294967295}).toSorted()", "allocation limit"),
-            ("const p = new Proxy([], {defineProperty(t, k, d) { return Reflect.defineProperty(p, k, d); }}); p[0] = 1", "Proxy recursion limit"),
-            ("const p = new Proxy([], {isExtensible() { return Object.isExtensible(p); }}); Object.isExtensible(p)", "Proxy recursion limit"),
-            ("const p = new Proxy([], {preventExtensions() { return Reflect.preventExtensions(p); }}); Object.preventExtensions(p)", "Proxy recursion limit"),
-            ("const a = []; Object.defineProperty(a, 0, {get() { return a[0]; }}); a[0]", "recursion limit"),
-            ("const r = Proxy.revocable(function() {}, {construct() { return new r.proxy(); }}); new r.proxy()", "recursion limit"),
+            ("const p = new Proxy([], {defineProperty(t, k, d) { return Reflect.defineProperty(p, k, d); }}); p[0] = 1", "Maximum call stack size exceeded"),
+            ("const p = new Proxy([], {isExtensible() { return Object.isExtensible(p); }}); Object.isExtensible(p)", "Maximum call stack size exceeded"),
+            ("const p = new Proxy([], {preventExtensions() { return Reflect.preventExtensions(p); }}); Object.preventExtensions(p)", "Maximum call stack size exceeded"),
+            ("const a = []; Object.defineProperty(a, 0, {get() { return a[0]; }}); a[0]", "Maximum call stack size exceeded"),
+            ("const r = Proxy.revocable(function() {}, {construct() { return new r.proxy(); }}); new r.proxy()", "Maximum call stack size exceeded"),
         ):
             with self.subTest(source=source):
-                result = self.cli(ROOT / "bloodjs", "-e", "try {" + source + "} catch { console.log('hidden'); }", status=1)
+                # Only a recursion error may be caught, so any other limit must not print the marker.
+                handler = "if (e instanceof RangeError) throw e;" if "call stack" in message else "console.log('hidden');"
+                result = self.cli(ROOT / "bloodjs", "-e", "try {" + source + "} catch(e) {" + handler + "}", status=1)
                 self.assertIn(message, result.stderr)
                 self.assertNotIn("hidden", result.stdout)
 

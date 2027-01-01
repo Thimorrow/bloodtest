@@ -166,7 +166,7 @@ class CommonJSConstructors(unittest.TestCase):
             test("returned rejection", () => api.open().run(-1));
             test("wrong value", () => api.open().run(20).then(n => expect(n).toBe(42)));
             test("recovered", async () => expect(await api.open().run(21)).toBe(43));
-        """, passed=3, errors=("negative input", "wrong value: Rejected: expected 41 toBe 42"))
+        """, passed=3, errors=("negative input", "wrong value: Rejected: Error: expected 41 toBe 42"))
 
     def test_promise_alias_and_relative_static_helpers(self):
         self.check("""

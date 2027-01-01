@@ -487,7 +487,7 @@ class ObjectProtoCallTests(unittest.TestCase):
             proc = self.cli(BLOODJS, "--test", str(path), cwd=tmp)
             self.assertEqual(proc.returncode, 0, proc.stderr)
         # stream on a real Blob remains explicitly unsupported.
-        self.assert_rejected("Blob.prototype.stream.call(new Blob())", "Unsupported Blob method 'stream'")
+        self.assert_matches_node('console.log(Blob.prototype.stream.call(new Blob(["x"])) instanceof ReadableStream)')
 
 
 if __name__ == "__main__":

@@ -8,14 +8,28 @@ struct Loader {
     test262: bool = false,
     standalone_await: bool = false,
     dynamic_root: str = "",
+    dynamic_temp: str = "",
     entry_parsed: bool = false,
     module_limit: u64 = 512,
     node_limit: u64 = 500000,
     test_entry: str = "",
     large: bool = false,
+    deep: bool = false,
     factories: Map<str, Factory> = Map.new(),
+    jest_overrides: Map<str, str> = Map.new(),
+    host_mocks: Map<str, str> = Map.new(),
+    // Packages that jest.unmock() takes back from __mocks__.
+    unmocked: Set<str> = Set.new(),
+    // Originals of modules whose path now leads to a mock.
+    actuals: Map<str, u64> = Map.new(),
+    // The module with the test's hoisted factories and the names they use.
+    prelude: u64 = std.u64.MAX,
+    prelude_refs: Set<str> = Set.new(),
     pngjs: bool = false,
     jest: bool = false,
+    bun: bool = false,
+    // A Vitest entry or a file that it loads, which can name JSON fields.
+    vitest: bool = false,
     config: ViteConfig = ViteConfig {},
     program: Program = Program {},
     linked: Vec<Linked> = [],
@@ -32,9 +46,30 @@ struct Loader {
     dyn_helpers: Map<u64, u64> = Map.new(),
     dyn_back_edges: Vec<(str, u64)> = [],
     required_modules: Map<str, u64> = Map.new(),
+    // Scripts that an earlier program of the VM holds, which then runs them.
+    owned: Set<str> = Set.new(),
     require_depth: u64 = 0,
-    parsed: Option<view std.sync.Mutex<ParsedModules>> = .None,
+    parsed: Option<view std.sync.Shared<std.sync.Mutex<ParsedModules>>> = .None,
     directories: Map<str, str> = Map.new(),
+    // Only transformed parents dispatch their imports to Vite.
+    plugin_parents: Set<str> = Set.new(),
+    plugin_resolver: bool = false,
+    plugin_remaining: u64 = LARGE_INIT_STEPS,
+    plugins: Option<view std.sync.Sink<ComponentRequest>> = .None,
+    // The decoded config.babel.
+    babel_input: Option<BabelInput> = .None,
+    // The configuration loads with its plugins.
+    real_plugins: bool = false,
+    // The runner's major version while its configuration loads.
+    config_major: u64 = 0,
+}
+
+// Setup files load before the test entry is known.
+fn Loader.testing(loader: Loader) -> bool { !loader.test_entry.is_empty() || !loader.config.setup.is_empty() }
+
+// 'export {T} from "x"', or in tests also 'import {T} from "x"; export {T}'.
+fn Loader.type_reexport(loader: Loader, imp: Binding) -> bool {
+    imp.local.starts_with("*") || (imp.reexported && loader.testing())
 }
 
 // Include in-progress ancestors so the cap does not depend on graph shape.
@@ -86,10 +121,18 @@ priv fn sparse_source(source: str, limit: u64 = SOURCE_UNITS) -> bool {
     true
 }
 
+// A computed import may only reach the project and this test's own tmpdir().
+fn Loader.outside(loader: Loader, file: str) -> bool {
+    !loader.dynamic_root.is_empty() && !within_project_root(loader.dynamic_root, file) &&
+        (loader.dynamic_temp.is_empty() || !(within_project_root("${loader.dynamic_temp}/tmp", file) || within_project_root("${loader.dynamic_temp}/home", file)))
+}
+
 fn Loader.read_source(loader: Loader, path: str) -> str needs { std.sys.Fs } fails { Issue } {
     let raw = path.ends_with("?raw")
     let file = if raw { path[0..path.len() - 4].clone() } else { path.clone() }
-    if !loader.dynamic_root.is_empty() && !within_project_root(loader.dynamic_root, file) {
+    // This hook only teaches Node to read TypeScript, which works here without it.
+    if path.ends_with("/node_modules/tsx/dist/cjs/index.cjs") { return "" }
+    if loader.outside(file) {
         fail Issue { line: 0, message: "Computed import path outside project root" }
     }
     let limit = if loader.large && !raw { LARGE_SOURCE_BYTES } else { SOURCE_BYTES }
@@ -121,8 +164,33 @@ fn Loader.read_source(loader: Loader, path: str) -> str needs { std.sys.Fs } fai
 }
 
 fn framework(name: str) -> bool {
-    name == "bun:test" || name == "vitest" || name == "bloodtest" || name == "@jest/globals" || name == "@rstest/core" || name == "mocha"
+    name is "bun:test" | "bun:jsc" | "bun:sqlite" || name == "bun" || name == "vitest" || name == "bloodtest" || name == "@jest/globals" || name == "@rstest/core" || name == "mocha"
 }
+// Keep the same bindings in static, dynamically loaded and re-evaluated modules.
+fn Machine.runner_binding(mut vm: Machine, p: Program, source: str, name: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if source == "bun:sqlite" {
+        let module = vm.sqlite_module(p, line)?
+        return if name == "*" { module } else { vm.member(module, name, line)? }
+    }
+    if source == "bun" && (name is "redis" | "RedisClient") { return vm.redis_module(p, name, line)? }
+    vm.test_binding(source, name)
+}
+
+fn Machine.test_binding(vm: Machine, source: str, name: str) -> Value {
+    if source == "bun:test" { return bun_binding(name) }
+    if source == "bun:jsc" { return builtin("bun.jsc.$name") }
+    if source == "bun" { return vm.offline.modules.get_cloned("bun.$name") ?? bun_host_binding(name) }
+    if source == "vitest" && name == "vitest" { return builtin("vi") }
+    if source == "vitest" && name == "suite" { return builtin("describe") }
+    if source == "@rstest/core" && (name is "rs" | "rstest") { return builtin("vi") }
+    if source == "@jest/globals" {
+        if hook_name(name) { return builtin("jest.hook.$name") }
+        if name == "expect" { return builtin("jest.expect") }
+        if name is "test" | "it" { return builtin("jest.test") }
+    }
+    builtin(name)
+}
+
 fn test_api(name: str) -> bool {
     name == "test" || name == "it" || name == "expect" || name == "describe" || hook_name(name)
 }
@@ -138,17 +206,22 @@ fn Loader.note_manifest(mut loader: Loader, start: str) needs { std.sys.Fs } {
     }
 }
 
-priv fn Loader.find_module(mut loader: Loader, parent: str, spec: str) -> str needs { std.sys.Fs } fails { Issue } {
-    let dir = try { std.path.parent(parent)? } catch { std.NotFound { .. } => "." }
-    if (!(spec is "." | "..") && !spec.starts_with("./") && !spec.starts_with("../")) || spec.contains("\0") {
-        let target = try { resolve_package(parent, spec, loader.config)? } catch {
+fn Loader.find_module(mut loader: Loader, parent: str, spec: str) -> str needs { std.sys.Fs } fails { Issue } {
+    if spec.starts_with("file:/") && import_path("/entry", spec) is .Some(path) { return loader.find_module("/entry", ".$path")? }
+    // The generated setup module belongs to the project root.
+    let from = if parent == config_module("setup") && !loader.config.root.is_empty() { std.path.join(loader.config.root, "package.json") } else { parent.clone() }
+    let dir = try { std.path.parent(from)? } catch { std.NotFound { .. } => "." }
+    if (!(spec is "." | "..") && !spec.starts_with("./") && !spec.starts_with("../") && !spec.starts_with("/")) || spec.contains("\0") {
+        // Jest turns every import into a require, except in native modules.
+        let commonjs = loader.config.jest && !loader.config.vm_modules
+        let target = try { resolve_package(from, spec, loader.config, commonjs)? } catch {
             e => {
                 // Installing the package may repair this.
-                loader.program.watch_packages.push(PackageProbe { parent: parent.clone(), spec: spec.clone(), resolved: "" })
+                loader.program.watch_packages.push(PackageProbe { parent: parent.clone(), spec: spec.clone(), resolved: "", commonjs })
                 fail e
             },
         }
-        loader.program.watch_packages.push(PackageProbe { parent: parent.clone(), spec: spec.clone(), resolved: target.clone() })
+        loader.program.watch_packages.push(PackageProbe { parent: parent.clone(), spec: spec.clone(), resolved: target.clone(), commonjs })
         loader.note_manifest(dir)
         let tdir = std.path.parent(target) ?? ""
         if !tdir.is_empty() { loader.note_manifest(tdir) }
@@ -169,7 +242,12 @@ priv fn Loader.find_module(mut loader: Loader, parent: str, spec: str) -> str ne
         fail Issue { line: 0, message: "$parent: cannot resolve JSON module '$spec'" }
     }
     let folded = foldable(dir, spec)
-    for ext in ["", ".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", "/index.ts", "/index.tsx", "/index.js", "/index.jsx", "/index.mts", "/index.mjs"] {
+    let known: Vec<str> = [".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs"]
+    if !loader.config.extensions.is_empty() { known = loader.config.extensions.clone() }
+    let endings: Vec<str> = [""]
+    for ext in known { endings.push(ext.clone()) }
+    for ext in known { endings.push("/index$ext") }
+    for ext in endings {
         let path = "$base$ext"
         let normal = std.path.normalize(path)
         loader.program.watch_candidates.push(normal.clone())
@@ -221,12 +299,18 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
         }
     }
     if loader.test262 && path == loader.program.entry_path { loader.entry_parsed = true }
-    if data_type(path).is_empty() && !loader.test262 && loader.active.len() > 1 && !loader.program.commonjs.bodies.contains(path) && commonjs_dependency(path, file, empty_export)? {
+    if data_type(path).is_empty() && !loader.test262 && (loader.active.len() > 1 || loader.in_dynamic > 0) && !loader.program.commonjs.bodies.contains(path) &&
+        !(path == loader.test_entry && file.mocks_modules()) && loader.commonjs_dependency(path, file, empty_export)? {
         let body = loader.link_commonjs(path, move file, loader.active.len())?
         file = loader.commonjs_import(path, body)?
     }
     let m = try { file.modules.pop()? } catch { std.NotFound { .. } => fail Issue { line: 0, message: "Missing module" } }
     m.path = path.clone()
+    if path == loader.test_entry && (for b in m.imports { if b.source == "bun:test" { break true } } else { false }) {
+        loader.bun = true
+        loader.program.bun_globals = true
+    }
+    if path == loader.test_entry && !loader.vitest { loader.vitest = for b in m.imports { if b.source == "vitest" { break true } } else { false } }
     if !loader.config.root.is_empty() {
         for node in file.nodes {
             if node.op == "vite_glob" { loader.program.globs.push((std.path.parent(path) ?? "", node.text.clone())) }
@@ -242,13 +326,14 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
         else { loader.program.commonjs.json_sources.insert(path.clone(), offset) }
     }
     let standalone = loader.test_entry.is_empty() || loader.standalone_await
-    let span_offset = loader.program.sources.append(move file.sources)
+    let span_offset = loader.program.sources.append(move file.sources, path)
     for node in move file.nodes {
         if node.source_span != 0 { node.source_span += span_offset }
         if node.decorators != 0 { node.decorators += offset }
-        if node.op == "computed_import" || (standalone && node.op == "dynamic_import") { loader.program.computed_imports = true }
+        if node.op == "computed_import" || ((standalone || loader.jest) && node.op == "dynamic_import") { loader.program.computed_imports = true }
         if node.form == Form.Name && node.text == "Deno" { loader.program.uses_deno = true }
-        if node.form == Form.Name && (node.text is "__dirname" | "__filename") { m.path_globals = true }
+        if node.text == "WebAssembly" { loader.program.uses_wasm = true }
+        if node.form == Form.Name && (node.text is "__dirname" | "__filename" | "require") { m.path_globals = true }
         for child in mut node.children { child += offset }
         loader.program.nodes.push(node)
     }
@@ -273,6 +358,12 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
         let at = next
         next += 1
         if imp.index != std.u64.MAX { continue }
+        if loader.host_mock(path, imp.source) is .Some(mock) {
+            let target = loader.load(mock)?
+            let _ = loader.late_name(target, imp.name)
+            imp.index = target
+            continue
+        }
         if loader.test262 && !(imp.source.starts_with("./") || imp.source.starts_with("../")) {
             fail Issue { line: 0, message: "Unsupported module specifier '${imp.source}'" }
         }
@@ -308,45 +399,68 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
             if imp.name != "PNG" { fail Issue { line: 0, message: "The PNG adapter only supports the named PNG import" } }
             imp.source = "bloodjs:png"
         }
-        if host_module(imp.source) && imp.name == "*" &&
-            (imp.local.is_empty() || (!host_namespace(imp.source) && offline_module(imp.source).is_empty())) {
+        // A plugin can resolve even a built-in import to a virtual module.
+        let replacement: Option<str> = if loader.plugin_resolver && (host_module(imp.source) || imp.source == "mocha") {
+            loader.component_import(path, imp.source)?
+        } else { .None }
+        if replacement.is_none() && host_module(imp.source) && imp.name == "*" &&
+            (imp.local.is_empty() || (!host_namespace(imp.source) && imp.source != "bun:sqlite" && offline_module(imp.source).is_empty() && supported_node_binding(imp.source, "*").is_none())) {
             fail Issue { line: 0, message: "$path: star exports from '${imp.source}' are unsupported" }
         }
-        if node_module(imp.source) {
+        if replacement.is_none() && node_module(imp.source) {
             if !imp.name.is_empty() && node_binding(imp.source, imp.name).is_none() {
                 fail Issue { line: 0, message: "$path: unsupported import '${imp.name}' from '${imp.source}'" }
             }
             continue
         }
-        if imp.source == "ava" {
+        if replacement.is_none() && imp.source == "ava" {
             if !imp.name.is_empty() && imp.name != "default" && imp.name != "registerCompletionHandler" {
                 fail Issue { line: 0, message: "$path: unsupported AVA import '${imp.name}'" }
             }
             continue
         }
-        if imp.source == "mocha" {
+        if replacement.is_none() && imp.source == "mocha" {
             if !imp.name.is_empty() && mocha_binding(imp.name).is_empty() {
                 fail Issue { line: 0, message: "$path: unsupported Mocha import '${imp.name}'" }
             }
             continue
         }
-        if framework(imp.source) {
-            let extra = (imp.source == "vitest" && (imp.name is "assert" | "expectTypeOf" | "assertType")) || (imp.source == "@jest/globals" && imp.name == "jest") ||
+        if replacement.is_none() && (imp.source is "bun" | "bun:jsc" | "bun:sqlite") {
+            let known = match imp.source {
+                "bun" => bun_export(imp.name), "bun:jsc" => imp.name == "heapStats",
+                _ => sqlite_export(imp.name),
+            }
+            if !loader.bun || (!imp.name.is_empty() && !known) {
+                fail Issue { line: 0, message: "$path: unsupported import '${imp.name}' from '${imp.source}'" }
+            }
+            continue
+        }
+        if replacement.is_none() && framework(imp.source) {
+            let extra = (imp.source == "@rstest/core" && (imp.name is "rs" | "rstest" | "assert")) ||
+                (imp.source == "vitest" && (imp.name is "vitest" | "suite" | "assert" | "expectTypeOf" | "assertType")) || (imp.source == "@jest/globals" && imp.name == "jest") ||
                 (imp.name == "vi" && vi_source(imp.source)) || (imp.source == "bun:test" && bun_api(imp.name))
             if !imp.name.is_empty() && !test_api(imp.name) && !extra {
                 fail Issue { line: 0, message: "$path: unsupported test API '${imp.name}'" }
             }
             continue
         }
-        if index == std.u64.MAX || imp.source != previous || imp.import_type != previous_type {
-            let target = if data { loader.resolve_data(path, imp.source)? } else { loader.resolve_import(path, imp.source)? }
+        let config_target = replacement ?? loader.config_import(path, imp)
+        if index == std.u64.MAX || imp.source != previous || imp.import_type != previous_type || !config_target.is_empty() {
+            let target = if !config_target.is_empty() { config_target } else if data { loader.resolve_data(path, imp.source)? } else { loader.resolve_import(path, imp.source)? }
             if imp.source.ends_with(".json") && !target.ends_with(".json") {
                 fail Issue { line: 0, message: "$path: expected a JSON file for '${imp.source}'" }
             }
             target = module_key(target, imp.import_type)
             previous_type = imp.import_type.clone()
             ancestor = if loader.active.contains(target) { target.clone() } else { "" }
-            if ancestor.is_empty() { index = loader.load(target)? }
+            if ancestor.is_empty() {
+                let known = loader.program.modules.len()
+                index = loader.load(target)?
+                if index >= known && loader.program.modules[index].importer.is_empty() {
+                    loader.program.modules[index].importer = path.clone()
+                    loader.program.modules[index].importer_line = imp.line
+                }
+            }
             previous = imp.source.clone()
         }
         if !ancestor.is_empty() {
@@ -358,22 +472,26 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
             pending.push((ancestor.clone(), at))
             continue
         }
+        if imp.name == "default" && loader.node_default(path, loader.program.modules[index].path) { imp.name = "module.exports" }
         if index < loader.deferred {
-            let allow_unused = imp.unused && !loader.test_entry.is_empty()
-            if ts_extension(path) && (imp.local.starts_with("*") || allow_unused) && !imp.name.is_empty() && imp.name != "*" &&
+            let allow_unused = imp.unused && loader.testing()
+            let type_reexport = loader.type_reexport(imp)
+            if ts_extension(path) && (type_reexport || allow_unused) && !imp.name.is_empty() && imp.name != "*" &&
                 loader.linked[index].names.get_view(imp.name).is_none() &&
                 loader.program.modules[index].type_exports.contains(imp.name) {
-                if imp.local.starts_with("*") { elided_reexports.push(imp.local.clone()) }
+                if type_reexport { elided_reexports.push(imp.local.clone()) }
                 imp.name = ""
                 imp.local = ""
                 imp.index = index
                 continue
             }
-            loader.check_binding(path, index, imp.name)?
+            if !loader.late_name(index, imp.name) { loader.check_binding(path, index, imp.name)? }
         }
         imp.index = index
     }
     for local in elided_reexports { elide_type_reexport(mut m, local) }
+    if path == loader.test_entry { loader.share_imports(m) }
+    if loader.jest { loader.jest_calls(mut m, offset, end)? }
     if path == loader.test_entry { loader.plan_entry(mut m, offset, end)? }
     let index = loader.program.modules.len()
     // Ordinary cycles only need index fixups. A re-export back edge can
@@ -387,34 +505,39 @@ fn Loader.add(mut loader: Loader, path: str, source: str, typed: bool) -> u64 ne
     }
     let _ = loader.active.remove(path.clone())
     loader.done.insert(path.clone(), index)
+    loader.link_actuals(index, path, offset, end)?
     loader.link_dynamic_imports(index, path, offset, end)?
-    if loader.active.is_empty() && !loader.back_edges.is_empty() {
-        for at in 0..loader.back_edges.len() {
-            let edge = loader.back_edges[at].clone()
-            let target = loader.done.lookup(edge.path) ?? fail Issue { line: 0, message: "Unresolved cyclic import" }
-            loader.program.modules[edge.module].imports[edge.binding].index = target
-        }
-        if loader.deferred != std.u64.MAX { loader.link_cycles()? }
-        for at in 0..loader.back_edges.len() {
-            let edge = loader.back_edges[at].clone()
-            if edge.module >= loader.deferred { continue }
-            let mod_path = loader.program.modules[edge.module].path.clone()
-            let imp = loader.program.modules[edge.module].imports[edge.binding].clone()
-            let allow_unused = imp.unused && !loader.test_entry.is_empty()
-            if ts_extension(mod_path) && (imp.local.starts_with("*") || allow_unused) && !imp.name.is_empty() && imp.name != "*" &&
-                loader.linked[imp.index].names.get_view(imp.name).is_none() &&
-                loader.program.modules[imp.index].type_exports.contains(imp.name) {
-                if imp.local.starts_with("*") { elide_type_reexport(mut loader.program.modules[edge.module], imp.local) }
-                loader.program.modules[edge.module].imports[edge.binding].name = ""
-                loader.program.modules[edge.module].imports[edge.binding].local = ""
-                continue
-            }
-            loader.check_binding(mod_path, imp.index, imp.name)?
-        }
-        loader.deferred = std.u64.MAX
-        loader.back_edges.clear()
-    }
+    if loader.active.is_empty() { loader.close_cycles()? }
     index
+}
+
+priv fn Loader.close_cycles(mut loader: Loader) fails { Issue } {
+    if loader.back_edges.is_empty() { return }
+    for at in 0..loader.back_edges.len() {
+        let edge = loader.back_edges[at].clone()
+        let target = loader.done.lookup(edge.path) ?? fail Issue { line: 0, message: "Unresolved cyclic import" }
+        loader.program.modules[edge.module].imports[edge.binding].index = target
+    }
+    if loader.deferred != std.u64.MAX { loader.link_cycles()? }
+    for at in 0..loader.back_edges.len() {
+        let edge = loader.back_edges[at].clone()
+        if edge.module >= loader.deferred { continue }
+        let mod_path = loader.program.modules[edge.module].path.clone()
+        let imp = loader.program.modules[edge.module].imports[edge.binding].clone()
+        let allow_unused = imp.unused && loader.testing()
+        let type_reexport = loader.type_reexport(imp)
+        if ts_extension(mod_path) && (type_reexport || allow_unused) && !imp.name.is_empty() && imp.name != "*" &&
+            loader.linked[imp.index].names.get_view(imp.name).is_none() &&
+            loader.program.modules[imp.index].type_exports.contains(imp.name) {
+            if type_reexport { elide_type_reexport(mut loader.program.modules[edge.module], imp.local) }
+            loader.program.modules[edge.module].imports[edge.binding].name = ""
+            loader.program.modules[edge.module].imports[edge.binding].local = ""
+            continue
+        }
+        if !loader.late_name(imp.index, imp.name) { loader.check_binding(mod_path, imp.index, imp.name)? }
+    }
+    loader.deferred = std.u64.MAX
+    loader.back_edges.clear()
 }
 
 // Mark a module and all of its static dependencies as eager so a module
@@ -497,7 +620,7 @@ priv fn Loader.lower_missing_import(mut loader: Loader, mod_index: u64, parent: 
     fn_name
 }
 
-priv fn push_node(mut nodes: Vec<Node>, move n: Node) -> u64 {
+fn push_node(mut nodes: Vec<Node>, move n: Node) -> u64 {
     let id = nodes.len()
     nodes.push(n)
     id
@@ -543,6 +666,45 @@ priv fn Loader.dyn_helper(mut loader: Loader, target_idx: u64, ancestor_path: st
     helper_idx
 }
 
+priv fn Loader.lower_late_import(mut loader: Loader, id: u64) {
+    let line = loader.program.nodes[id].line
+    let spec = push_node(mut loader.program.nodes, Node { op: "str", form: Form.String, text: loader.program.nodes[id].text.clone(), line })
+    loader.program.nodes[id] = Node { op: "computed_import", children: [spec], line }
+    loader.program.computed_imports = true
+}
+
+// What a load adds to the graph. Nodes stay behind without a user.
+priv struct LinkMark { modules: u64, nodes: u64, required: u64, edges: u64, deferred: u64, require_only: u64, active: Set<str> }
+
+priv fn Loader.mark(loader: Loader) -> LinkMark {
+    LinkMark { modules: loader.program.modules.len(), nodes: loader.program.nodes.len(), required: loader.program.commonjs.es_modules.len(),
+        edges: loader.back_edges.len(), deferred: loader.deferred, require_only: loader.require_only, active: loader.active.clone() }
+}
+
+priv fn drop_since(mut map: Map<str, u64>, first: u64) {
+    let paths: Vec<str> = []
+    for path in map.keys_view() { if (map.lookup(path) ?? 0) >= first { paths.push(path.clone()) } }
+    for path in paths { let _ = map.remove(path) }
+}
+
+priv fn Loader.rewind(mut loader: Loader, mark: LinkMark) {
+    drop_since(mut loader.done, mark.modules)
+    drop_since(mut loader.required_modules, mark.required)
+    drop_since(mut loader.program.commonjs.bodies, mark.nodes)
+    drop_since(mut loader.program.commonjs.json_sources, mark.nodes)
+    for index in loader.lazy_modules.items_view().to_vec() { if index >= mark.modules { let _ = loader.lazy_modules.remove(index) } }
+    let helpers = Map.new<u64, u64>()
+    loader.dyn_helpers.for_each { target, helper => if target < mark.modules && helper < mark.modules { helpers.insert(target, helper) } }
+    loader.dyn_helpers = helpers
+    loader.program.modules.truncate(mark.modules)
+    loader.linked.truncate(mark.modules)
+    loader.program.commonjs.es_modules.truncate(mark.required)
+    loader.back_edges.truncate(mark.edges)
+    loader.deferred = mark.deferred
+    loader.require_only = mark.require_only
+    loader.active = mark.active.clone()
+}
+
 // Resolve literal `import("...")` expressions that were neither statically
 // imported nor hoisted as unconditional top-level awaits in a test entry.
 // - Absent bare npm packages become catchable `ERR_MODULE_NOT_FOUND` rejections.
@@ -550,18 +712,50 @@ priv fn Loader.dyn_helper(mut loader: Loader, target_idx: u64, ancestor_path: st
 // - Unsupported host builtins, missing relative paths, traversal, and invalid
 //   syntax/package configs remain fatal.
 priv fn Loader.link_dynamic_imports(mut loader: Loader, mod_index: u64, parent: str, offset: u64, end: u64) needs { std.sys.Fs } fails { Issue } {
-    for imp in loader.program.modules[mod_index].imports {
-        if imp.source == "bun:test" { return }
-    }
+    // mock.module may still define any other specifier of a Bun test file.
+    let bun = loader.program.modules[mod_index].imports.any({ imp => imp.source == "bun:test" })
+    let mocked = if bun { loader.bun_mocks(loader.program.modules[mod_index].clone(), offset, end) } else { Set.new<str>() }
+    // A file that a test loads at run time loads its own imports the same way.
+    let late = loader.test_entry.is_empty() && !loader.dynamic_root.is_empty() && (loader.bun || loader.vitest)
     let missing_names = Map.new<str, str>()
     let lazy_locals = Map.new<str, str>()
     for i in offset..end {
         if loader.program.nodes[i].op != "dynamic_import" { continue }
         let spec = loader.program.nodes[i].text.clone()
         let line = loader.program.nodes[i].line
+        if loader.config_major != 0 && spec == "vite" {
+            let local = "*dyn_vite_$i"
+            let index = loader.load(config_module("vitest/config"))?
+            loader.program.modules[mod_index].imports.push(Binding { source: spec, index, name: "*", local: local.clone() })
+            loader.program.nodes[i].op = "linked_import"
+            loader.program.nodes[i].text = local
+            continue
+        }
+        if late && !dynamic_node_module(spec) { loader.lower_late_import(i); continue }
         // A standalone ImportCall resolves only when its job executes.
         if loader.test262 || ((loader.test_entry.is_empty() || loader.standalone_await) && !dynamic_node_module(spec)) { continue }
-        if dynamic_node_module(spec) {
+        if bun && !dynamic_node_module(spec) {
+            // A module that the file also imports statically has run already.
+            let linked = std.u64.MAX
+            for imp in loader.program.modules[mod_index].imports { if imp.source == spec && imp.index != std.u64.MAX { linked = imp.index } }
+            if linked != std.u64.MAX {
+                let local = "*dyn_bun_$i"
+                loader.program.modules[mod_index].imports.push(Binding { source: spec, index: linked, name: "*", local: local.clone() })
+                loader.program.nodes[i].op = "linked_import"
+                loader.program.nodes[i].text = local
+                continue
+            }
+            // The other files load on the first call, as in any module. A name
+            // that this file also passes elsewhere may belong to mock.module.
+            let named = !(spec.starts_with(".") || spec.starts_with("/")) && for j in offset..end {
+                if loader.program.nodes[j].form == Form.String && loader.program.nodes[j].text == spec { break true }
+            } else { false }
+            let found = try { !loader.resolve_import(parent, spec)?.is_empty() } catch { Issue { .. } => false }
+            if !found && spec.starts_with(".") && spec.contains("?") { loader.lower_late_import(i); continue }
+            if mocked.contains(spec) || named || !found { continue }
+        }
+        let mock = loader.host_mock(parent, spec)
+        if mock.is_none() && dynamic_node_module(spec) {
             if lazy_locals.get_cloned(spec) is .Some(local) {
                 loader.program.nodes[i].op = "linked_import"
                 loader.program.nodes[i].text = local
@@ -574,7 +768,7 @@ priv fn Loader.link_dynamic_imports(mut loader: Loader, mod_index: u64, parent: 
             loader.program.nodes[i].text = local
             continue
         }
-        if host_module(spec) { continue }
+        if mock.is_none() && host_module(spec) { continue }
         if missing_names.get_cloned(spec) is .Some(fn_name) {
             let fn_id = push_node(mut loader.program.nodes, Node { op: "id", form: Form.Name, text: fn_name, line })
             loader.program.nodes[i] = Node { op: "call", children: [fn_id], line }
@@ -585,9 +779,9 @@ priv fn Loader.link_dynamic_imports(mut loader: Loader, mod_index: u64, parent: 
             loader.program.nodes[i] = Node { op: "call", children: [fn_id], line }
             continue
         }
-        let target = try { loader.resolve_import(parent, spec)? } catch {
+        let target = try { mock ?? loader.resolve_import(parent, spec)? } catch {
             Issue { .. } => {
-                if is_absent_bare_package(parent, spec) {
+                if !bun && is_absent_bare_package(parent, spec) {
                     let fn_name = loader.lower_missing_import(mod_index, parent, spec, line)?
                     missing_names.insert(spec, fn_name.clone())
                     let fn_id = push_node(mut loader.program.nodes, Node { op: "id", form: Form.Name, text: fn_name, line })
@@ -602,12 +796,22 @@ priv fn Loader.link_dynamic_imports(mut loader: Loader, mod_index: u64, parent: 
         if loader.done.lookup(target) is .Some(found) { target_idx = found }
         else if loader.active.contains(target) { ancestor = target.clone() }
         else {
+            let mark = loader.mark()
             loader.in_dynamic += 1
             defer { loader.in_dynamic -= 1 }
-            target_idx = loader.load(target)?
+            target_idx = try { loader.load(target)? } catch {
+                error => {
+                    // Bun links the target when the call runs, so an unused
+                    // import of a broken optional package has no effect.
+                    if !loader.bun { fail error }
+                    loader.rewind(mark)
+                    loader.lower_late_import(i)
+                    continue
+                },
+            }
         }
         let helper_idx = loader.dyn_helper(target_idx, ancestor, line)?
-        let local = "*dyn_load_$helper_idx"
+        let local = "*dyn_load_$helper_idx:$spec"
         loader.program.modules[mod_index].imports.push(Binding { source: "*dyn_import*", name: "*load", local: local.clone(), index: helper_idx })
         lazy_locals.insert(spec, local.clone())
         let fn_id = push_node(mut loader.program.nodes, Node { op: "id", form: Form.Name, text: local, line })
@@ -642,7 +846,7 @@ fn Loader.load(mut loader: Loader, path: str, mocha_entry: bool = false) -> u64 
             fail Issue { line: 0, message: "Invalid data module path: $file" }
         }
         if kind == "text" { return loader.add(path, loader.read_source(file)?, false)? }
-        if !loader.dynamic_root.is_empty() && !within_project_root(loader.dynamic_root, file) {
+        if loader.outside(file) {
             fail Issue { line: 0, message: "Computed import path outside project root" }
         }
         let bound = std.num.min(SOURCE_BYTES, loader.graph_budget() - loader.bytes)
@@ -651,6 +855,8 @@ fn Loader.load(mut loader: Loader, path: str, mocha_entry: bool = false) -> u64 
         loader.program.byte_sources.push(std.bytes.Bytes.into_vec(move bytes))
         return loader.add(path, "", false)?
     }
+    if !loader.config.components.is_empty() && component_source(path) { return loader.load_component(path)? }
+    if loader.config_source(path) is .Some(source) { return loader.add(path, source, false)? }
     // Consume the factory before linking an explicitly requested original.
     if loader.factories.remove(path.clone()) is .Some(factory) { return loader.mock_module(path, factory)? }
     if loader.program.commonjs.bodies.contains(path) {
@@ -666,6 +872,7 @@ fn Loader.load(mut loader: Loader, path: str, mocha_entry: bool = false) -> u64 
         }
         return loader.add(path, url, false)?
     }
+    if loader.blank_style(path) { return loader.add(path, "", false)? }
     let json = path.ends_with(".json")
     if json && loader.program.commonjs.json_sources.lookup(path) is .Some(id) {
         // A require edge already paid for this source. An ESM import still
@@ -675,16 +882,18 @@ fn Loader.load(mut loader: Loader, path: str, mocha_entry: bool = false) -> u64 
         loader.bytes -= text.len()
         return loader.add(path, text, false)?
     }
+    // An import() or an original behind a mock links after its importer.
+    let nested = !loader.active.is_empty() || loader.in_dynamic > 0
     if !raw && !json && !typed && !jsx_source(path) && !path.ends_with(".js") && !path.ends_with(".mjs") &&
-        !((mocha_entry || !loader.active.is_empty()) && path.ends_with(".cjs")) &&
-        !(!loader.active.is_empty() && extensionless_dependency(path)) {
+        !((mocha_entry || nested) && path.ends_with(".cjs")) &&
+        !(nested && extensionless_dependency(path)) {
         fail Issue { line: 0, message: "Expected a JS, TS or JSON file, got $path" }
     }
-    let source = loader.read_source(path)?
-    if !raw && !json && (source.contains("@vitest-environment happy-dom") || source.contains("@vitest-environment jsdom")) {
+    let source = loader.babel_source(path)? ?? loader.plugin_source(path)? ?? loader.read_source(path)?
+    if loader.config.environment.is_empty() && !raw && !json && (source.contains("@vitest-environment happy-dom") || (path != loader.test_entry && source.contains("@vitest-environment jsdom"))) {
         fail Issue { line: 0, message: "DOM test environment is unsupported: $path" }
     }
-    loader.add(path, source, typed)?
+    loader.add(path, source, typed || flow_source(path, source))?
 }
 
 // A script that only re-exports a local file is that file. Importers then
@@ -710,9 +919,9 @@ priv fn Loader.forwarded(loader: Loader, path: str) -> str needs { std.sys.Fs } 
 // need the explicit call.
 // shortcut: only the directories from the test up to its package.json are
 // searched, not all roots. Read roots when a project keeps mocks elsewhere.
-fn Loader.package_mock(mut loader: Loader, parent: str, spec: str) -> Option<str> needs { std.sys.Fs } fails { Issue } {
-    if !loader.jest || spec.starts_with(".") || spec.starts_with("/") || spec.starts_with("#") || spec.contains("\0") ||
-        core_require(spec) { return .None }
+fn Loader.package_mock(mut loader: Loader, parent: str, spec: str, explicit: bool = false) -> Option<str> needs { std.sys.Fs } fails { Issue } {
+    if spec.starts_with(".") || spec.starts_with("/") || spec.starts_with("#") || spec.contains("\0") ||
+        (!explicit && (!loader.jest || core_require(spec) || loader.unmocked.contains(spec))) { return .None }
     let dir = std.path.parent(loader.program.entry_path) ?? return .None
     while true {
         for ext in [".js", ".jsx", ".ts", ".tsx", ".cjs", ".mjs"] {
@@ -737,6 +946,12 @@ fn Loader.package_mock(mut loader: Loader, parent: str, spec: str) -> Option<str
 }
 
 fn Loader.resolve_import(mut loader: Loader, parent: str, spec: str) -> str needs { std.sys.Fs } fails { Issue } {
+    let path = loader.resolve_without_jest_override(parent, spec)?
+    if loader.jest_overrides.get_cloned(path) is .Some(replacement) && parent != replacement { return replacement }
+    path
+}
+
+priv fn Loader.resolve_without_jest_override(mut loader: Loader, parent: str, spec: str) -> str needs { std.sys.Fs } fails { Issue } {
     if loader.test262 {
         let dir = std.path.parent(parent) ?? "."
         if spec.starts_with("./") || spec.starts_with("../") {
@@ -746,9 +961,12 @@ fn Loader.resolve_import(mut loader: Loader, parent: str, spec: str) -> str need
     }
     let virtual = "*virtual_mock*:$spec"
     if loader.factories.contains(virtual) || loader.done.contains(virtual) { return virtual }
+    if loader.component_import(parent, spec)? is .Some(component) { return component }
+    if loader.mapped_import(parent, spec)? is .Some(mapped) { return mapped }
     for alias in loader.config.aliases {
-        if spec == alias.0 || spec.starts_with("${alias.0}/") {
+        if spec == alias.0 || spec.starts_with("${alias.0}/") || (alias.0.ends_with("/") && spec.starts_with(alias.0)) {
             let path = "${alias.1}${spec[alias.0.len()..spec.len()]}"
+            if path.starts_with("./") { return loader.find_module(parent, path)? }
             return loader.find_module("/entry", ".$path")?
         }
     }
@@ -774,10 +992,11 @@ fn Loader.resolve_import(mut loader: Loader, parent: str, spec: str) -> str need
     loader.find_module(parent, spec)?
 }
 
-struct LoadOptions { import_type: str = "", standalone_await: bool = false, dynamic_root: str = "", test_entry: bool = false, config: ViteConfig = ViteConfig {}, mocha_entry: bool = false, jest: bool = false, pngjs: bool = false, large: bool = false, parsed: Option<view std.sync.Mutex<ParsedModules>> = .None }
+struct LoadOptions { plugins: Option<view std.sync.Sink<ComponentRequest>> = .None, environment: bool = true, import_type: str = "", standalone_await: bool = false, dynamic_root: str = "", dynamic_temp: str = "", test_entry: bool = false, bun: bool = false, vitest: bool = false, config: ViteConfig = ViteConfig {}, mocha_entry: bool = false, jest: bool = false, pngjs: bool = false, large: bool = false, deep: bool = false, parsed: Option<view std.sync.Shared<std.sync.Mutex<ParsedModules>>> = .None }
 
-fn Loader.configure_limits(mut loader: Loader, large: bool) {
+fn Loader.configure_limits(mut loader: Loader, large: bool, deep: bool = false) {
     loader.large = large
+    loader.deep = deep
     if large {
         loader.module_limit = 8192
         loader.node_limit = 4000000
@@ -808,7 +1027,7 @@ fn Loader.failed(mut loader: Loader, mut inputs: LoadInputs) {
 }
 
 fn load_tracked(path: str, options: LoadOptions, mut inputs: LoadInputs) -> Program needs { std.sys.Fs } fails { Issue } {
-    let loader = Loader { standalone_await: options.standalone_await, dynamic_root: options.dynamic_root.clone(), pngjs: options.pngjs, jest: options.jest, config: options.config.clone(), parsed: options.parsed }
+    let loader = Loader { standalone_await: options.standalone_await, dynamic_root: options.dynamic_root.clone(), dynamic_temp: options.dynamic_temp.clone(), pngjs: options.pngjs, jest: options.jest, bun: options.bun, vitest: options.vitest, config: options.config.clone(), parsed: options.parsed, plugins: options.plugins }
     try { loader.load_entry_file(path, options)? } catch {
         e => {
             loader.failed(mut inputs)
@@ -822,19 +1041,61 @@ priv fn Loader.load_entry_file(mut loader: Loader, path: str, options: LoadOptio
     let resolved = try { std.sys.Fs.resolve(path)? } catch {
         std.sys.IoError { .. } => fail Issue { line: 0, message: "Cannot read $path [reason=read]" },
     }
-    loader.configure_limits(options.large)
+    loader.configure_limits(options.large, options.deep)
     loader.program.entry_path = resolved.clone()
+    loader.program.extensions = loader.config.extensions.clone()
+    if !options.config.environment.is_empty() { return loader.load_configured(resolved, options)? }
+    if options.test_entry {
+        let source = loader.read_source(resolved)?
+        if options.config.jsdom || source.contains("@vitest-environment jsdom") {
+            loader.config.environment = if options.config.jsdom { "jsdom" } else { "node" }
+            loader.choose_environment(source, options.environment)?
+            loader.config.environment = ""
+        }
+    }
     for file in options.config.setup {
         let setup = std.sys.Fs.resolve(file) ?? fail vite_error("Cannot resolve setup file $file")
         if setup == resolved { fail vite_error("Setup cannot be the test entry") }
         let _ = loader.load(setup)?
     }
     if options.test_entry { loader.test_entry = resolved.clone() }
-    let _ = loader.load(module_key(resolved, options.import_type), options.mocha_entry)?
+    let key = module_key(resolved, options.import_type)
+    if !options.dynamic_root.is_empty() && !resolved.ends_with(".mjs") && (resolved.ends_with(".cjs") || js_package_type(resolved)? != "module") {
+        // An imported file may be CommonJS. Like a dependency, it needs a parent.
+        let parent = config_module("import")
+        let _ = loader.active.insert(parent.clone())
+        let _ = loader.load(key)?
+        let _ = loader.active.remove(parent)
+        loader.close_cycles()?
+    } else { let _ = loader.load(key, options.mocha_entry)? }
+    loader.finish_entry()?
+}
+
+// Setup files and the test link like dependencies, since both may be
+// CommonJS. An active entry of their own gives them that role.
+priv fn Loader.load_configured(mut loader: Loader, resolved: str, options: LoadOptions) needs { std.sys.Fs } fails { Issue } {
+    let root = config_module("bloodtest")
+    let _ = loader.active.insert(root.clone())
+    loader.choose_environment(loader.read_source(resolved)?, options.environment)?
+    if !options.config.prelude.is_empty() { let _ = loader.load(config_module("setup"))? }
+    let parent = std.path.join(if options.config.root.is_empty() { std.path.parent(resolved) ?? "/" } else { options.config.root }, "package.json")
+    for file in options.config.setup {
+        let setup = if file.starts_with("/") { std.sys.Fs.resolve(file) ?? fail vite_error("Cannot resolve setup file $file") }
+            else { loader.find_module(parent, file)? }
+        if setup == resolved { fail vite_error("Setup cannot be the test entry") }
+        let _ = loader.load(setup)?
+    }
+    if options.test_entry { loader.test_entry = resolved.clone() }
+    // Vitest only accepts an ES module.
+    if !options.config.jest { let _ = loader.active.remove(root.clone()) }
+    let _ = loader.load(resolved)?
+    let _ = loader.active.remove(root)
+    loader.close_cycles()?
     loader.finish_entry()?
 }
 
 fn Loader.finish_entry(mut loader: Loader) needs { std.sys.Fs } fails { Issue } {
+    loader.program.jest_globals = loader.jest
     for idx in loader.lazy_modules.items_view().to_vec() {
         let body = loader.program.modules[idx].body
         loader.program.nodes[body].text = "*lazy*"

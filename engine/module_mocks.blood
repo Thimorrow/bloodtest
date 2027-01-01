@@ -1,0 +1,484 @@
+namespace bloodjs
+
+// Mocks whose exports only their value can name: a factory that returns a
+// function or a computed object, an automock, and mocks of host modules. The
+// linked module holds the value in *result and reads every export from it.
+
+priv const JEST_MOCK: str = "*jest_mock*:"
+priv const HOST_MOCK: str = "*host_mock*:"
+priv const BUN_MOCK: str = "*bun_mock*:"
+priv const DO_MOCK: str = "*do_mock*:"
+
+fn Module.jest_mock(m: Module) -> bool { m.path.starts_with(JEST_MOCK) }
+
+fn jest_mock_target(actual: str) -> str { "$JEST_MOCK$actual" }
+
+// The module that a path in the graph stands for.
+fn mocked_path(path: str) -> str {
+    if !path.starts_with(JEST_MOCK) { return path.clone() }
+    let actual = path[JEST_MOCK.len()..].clone()
+    if core_require(actual) { node_canonical(actual) } else { actual }
+}
+
+// The replacement of a bare module that mock.module names in a Bun test file.
+fn bun_mock_target(spec: str) -> str { "$BUN_MOCK$spec" }
+fn Module.bun_mock(m: Module) -> bool { m.path.starts_with(BUN_MOCK) }
+
+fn do_mock_target(path: str) -> str { "$DO_MOCK$path" }
+fn do_mock_key(text: str) -> Option<str> { if text.starts_with(DO_MOCK) { .Some(text[DO_MOCK.len()..].clone()) } else { .None } }
+
+// The mock an import or require of a host module leads to. Vitest leaves
+// installed packages to Node, so only project files see the mock there.
+fn Loader.host_mock(loader: Loader, parent: str, spec: str) -> Option<str> {
+    if loader.host_mocks.is_empty() || (!loader.jest && !loader.bun && parent.contains("/node_modules/")) { return .None }
+    let target = loader.host_mocks.get_cloned(node_canonical(spec)) ?? return .None
+    if target == parent { .None } else { .Some(target) }
+}
+
+fn Loader.mock_host(mut loader: Loader, spec: str, target: str) {
+    loader.host_mocks.insert(node_canonical(spec), target.clone())
+}
+
+fn host_mock_target(spec: str, jest: bool) -> str { "${if jest { JEST_MOCK } else { HOST_MOCK }}$spec" }
+
+fn Loader.require_mock(mut loader: Loader, target: str, depth: u64) -> CommonJSTarget needs { std.sys.Fs } fails { Issue } {
+    if target.starts_with("*") { return .EsModule(loader.link_required_module(target, depth)?) }
+    loader.require_body(target, depth, "", .Mock)? ?? fail Issue { line: 0, message: "Unsupported manual mock $target" }
+}
+
+// Link the module behind a mock without letting it replace the mock.
+priv fn Loader.load_actual(mut loader: Loader, path: str) -> u64 needs { std.sys.Fs } fails { Issue } {
+    if loader.actuals.lookup(path) is .Some(index) { return index }
+    if loader.active.contains(path) { fail Issue { line: 0, message: "Cyclic original import of $path" } }
+    let factory = loader.factories.remove(path.clone())
+    let linked = loader.done.lookup(path)
+    if linked is .Some(index) {
+        if !loader.program.modules[index].mocked { return index }
+        let _ = loader.done.remove(path.clone())
+    }
+    loader.in_dynamic += 1
+    defer { loader.in_dynamic -= 1 }
+    let actual = loader.load(path)?
+    if factory is .Some(entry) {
+        let _ = loader.done.remove(path.clone())
+        loader.factories.insert(path.clone(), entry.clone())
+    }
+    if linked is .Some(index) { loader.done.insert(path.clone(), index) }
+    loader.actuals.insert(path.clone(), actual)
+    actual
+}
+
+// The key names a linked module or a host module for Machine.actual_exports.
+priv fn Loader.actual_binding(mut loader: Loader, target: str, local: str) -> Binding needs { std.sys.Fs } fails { Issue } {
+    let key = if core_require(target) { target.clone() } else {
+        let index = loader.load_actual(target)?
+        loader.program.commonjs.es_modules.push(index)
+        "$index"
+    }
+    Binding { source: "vitest", name: "*vitest.actual:$key", local: local.clone(), index: std.u64.MAX }
+}
+
+// vi.mock(import("x")) only names the module. The import never runs.
+fn Loader.name_mocks(mut loader: Loader, m: Module, body: Vec<u64>, vi: str) {
+    for id in body {
+        let nodes = loader.program.nodes
+        if nodes[id].op != "stmt" { continue }
+        let call = nodes[nodes[id].children[0]]
+        if call.op != "call" || call.children.len() < 2 { continue }
+        let member = nodes[call.children[0]]
+        if member.op != "get" || member.quoted || member.text != "mock" || nodes[member.children[0]].text != vi { continue }
+        let at = call.children[1]
+        let spec = if nodes[at].op == "dynamic_import" { nodes[at].text.clone() }
+            else if nodes[at].op == "linked_import" { for imp in m.imports { if imp.local == nodes[at].text { break imp.source.clone() } } else { "" } }
+            else { "" }
+        if spec.is_empty() { continue }
+        let line = nodes[at].line
+        loader.program.nodes[at] = Node { op: "str", form: Form.String, text: spec, line }
+    }
+}
+
+fn Loader.dynamic_mock(mut loader: Loader, path: str, factory: Factory) -> u64 needs { std.sys.Fs } fails { Issue } {
+    let line = factory.line
+    let jest = path.starts_with(JEST_MOCK)
+    let actual = if jest { path[JEST_MOCK.len()..].clone() } else if path.starts_with(HOST_MOCK) { path[HOST_MOCK.len()..].clone() } else { path.clone() }
+    let m = Module { path: path.clone(), body: 0, imports: [], exports: [], mocked: true, dynamic: true }
+    let args: Vec<str> = ["*invoke"]
+    m.imports.push(Binding { source: "vitest", name: if factory.auto { "*vitest.automock" } else { "*vitest.factory" }, local: "*invoke", index: std.u64.MAX })
+    if !factory.auto && !m.bun_mock() {
+        m.imports.push(Binding { source: "*prelude*", name: factory.local.clone(), local: "*fn", index: factory.prelude })
+        args.push("*fn")
+    }
+    if factory.original || factory.auto { m.imports.push(loader.actual_binding(actual, "*original")?) }
+    let index = loader.program.modules.len()
+    let base = loader.program.nodes.len()
+    if loader.module_count() >= loader.module_limit || base + 11 > loader.node_budget(1) { fail graph_limit(path, "graph-nodes", loader.node_budget(1)) }
+    let children: Vec<u64> = []
+    for name in args { children.push(mk_id(mut loader.program.nodes, name, line)) }
+    if m.bun_mock() { children.push(push_node(mut loader.program.nodes, Node { op: "str", form: Form.String, text: path[BUN_MOCK.len()..].clone(), line })) }
+    children.push(loader.program.nodes.len())
+    loader.program.nodes.push(Node { op: "num", form: Form.Number, numeric: index.to_f64(), line })
+    if factory.original || factory.auto { children.push(mk_id(mut loader.program.nodes, "*original", line)) }
+    let call = loader.program.nodes.len()
+    loader.program.nodes.push(Node { op: "call", children, line })
+    loader.program.nodes.push(Node { op: "const", text: "*result", children: [call], line })
+    let body: Vec<u64> = [call + 1]
+    let views: Vec<str> = ["*", "default"]
+    for name in views {
+        let at = loader.program.nodes.len()
+        loader.program.nodes.push(Node { op: "mock_export", text: name.clone(), label: if jest { 1 } else { 0 }, line })
+        loader.program.nodes.push(Node { op: "const", text: "*mock.$name", children: [at], line })
+        body.push(at + 1)
+    }
+    m.exports.push(Export { name: "default", local: "*mock.default", line })
+    if jest { m.exports.push(Export { name: "module.exports", local: "*result", line }) }
+    m.body = loader.program.nodes.len()
+    loader.program.nodes.push(Node { op: "block", children: body, line })
+    loader.link(mut m)?
+    if loader.in_dynamic > 0 { let _ = loader.lazy_modules.insert(index) }
+    loader.program.modules.push(m)
+    loader.done.insert(path.clone(), index)
+    index
+}
+
+// vi.importActual("x") names its module, so the original can be linked ahead.
+// Factories moved to the prelude need the same binding.
+fn Loader.link_actuals(mut loader: Loader, index: u64, parent: str, first: u64, end: u64) needs { std.sys.Fs } fails { Issue } {
+    let vi = for imp in loader.program.modules[index].imports {
+        if vi_source(imp.source) && (imp.name is "vi" | "vitest") { break imp.local.clone() }
+    } else { if !loader.jest && loader.config.globals { "vi" } else { return } }
+    for i in first..end {
+        let n = loader.program.nodes[i].clone()
+        if n.op != "call" || n.optional || n.children.len() < 2 || loader.program.nodes[n.children[1]].op != "str" { continue }
+        let callee = loader.program.nodes[n.children[0]].clone()
+        if callee.op == "get" && !callee.quoted && (callee.text is "doMock" | "doUnmock") && !callee.optional {
+            let base = loader.program.nodes[callee.children[0]]
+            if base.op == "id" && base.text == vi && !loader.jest { loader.link_do_mock(index, parent, i)? }
+            continue
+        }
+        if n.children.len() != 2 || callee.op != "get" || callee.text != "importActual" || callee.optional { continue }
+        let base = loader.program.nodes[callee.children[0]]
+        if base.op != "id" || base.text != vi { continue }
+        let spec = loader.program.nodes[n.children[1]].text.clone()
+        let target = if core_require(spec) { spec.clone() } else {
+            try { loader.resolve_import(parent, spec)? } catch { Issue { .. } => continue }
+        }
+        let local = "*actual$i"
+        let binding = loader.actual_binding(target, local)?
+        loader.program.modules[index].imports.push(binding.clone())
+        if parent == loader.test_entry && loader.prelude != std.u64.MAX { loader.program.modules[loader.prelude].imports.push(binding) }
+        let id = mk_id(mut loader.program.nodes, local, n.line)
+        loader.program.nodes[i] = Node { op: "call", children: [id], line: n.line }
+    }
+}
+
+// vi.doMock("x", factory) runs in place, so the call itself registers the
+// mock. Add what only the loader knows: the module and its original.
+priv fn Loader.link_do_mock(mut loader: Loader, index: u64, parent: str, call: u64) needs { std.sys.Fs } fails { Issue } {
+    let n = loader.program.nodes[call].clone()
+    let spec = loader.program.nodes[n.children[1]].text.clone()
+    let target = if core_require(spec) { node_canonical(spec) } else {
+        try { loader.resolve_import(parent, spec)? } catch { Issue { .. } => fail Issue { line: n.line, message: "Cannot resolve the vi.doMock target '$spec'" } }
+    }
+    n.children[1] = loader.program.nodes.len()
+    loader.program.nodes.push(Node { op: "str", form: Form.String, text: do_mock_target(target), line: n.line })
+    if n.children.len() == 3 {
+        let factory = loader.program.nodes[n.children[2]].clone()
+        if !factory.function_node() || factory.uses_original(loader.program.nodes, false, n.line)? {
+            let local = "*domock$call"
+            let binding = loader.actual_binding(target, local)?
+            loader.program.modules[index].imports.push(binding)
+            n.children.push(mk_id(mut loader.program.nodes, local, n.line))
+        }
+    }
+    loader.program.nodes[call] = n
+}
+
+// A factory can use the test file's imports. They are live bindings, so only
+// one read before that module ran fails.
+fn Loader.share_imports(mut loader: Loader, m: Module) {
+    if loader.prelude == std.u64.MAX { return }
+    for imp in m.imports {
+        if imp.source == "*prelude*" || !loader.prelude_refs.contains(imp.local) { continue }
+        let known = for old in loader.program.modules[loader.prelude].imports { if old.local == imp.local { break true } } else { false }
+        if !known { loader.program.modules[loader.prelude].imports.push(imp.clone()) }
+    }
+}
+
+priv fn Machine.host_actual(mut vm: Machine, p: Program, spec: str, name: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if node_binding(spec, name).is_none() { fail Issue { line, message: "Cannot load the original of host module '$spec'" } }
+    vm.reset_bind_host_import(p, Binding { source: spec.clone(), name: name.clone(), local: "", index: std.u64.MAX }, line)? ??
+        fail Issue { line, message: "Cannot load the original of host module '$spec'" }
+}
+
+fn Machine.vitest_actual(mut vm: Machine, p: Program, key: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let index = std.num.parse_u64(key) ?? std.u64.MAX
+    if index == std.u64.MAX {
+        let ns = vm.host_actual(p, key, "*", line)?
+        return vm.bun_promise(ns, false, line)?
+    }
+    if vm.vitest_reset_gen > 0 { return vm.reset_dynamic_load(p, index, line, true)? }
+    let ns = vm.required_namespaces.get_cloned(index) ?? fail Issue { line, message: "Missing linked original module" }
+    vm.dynamic_load(p, index, ns.index, line)?
+}
+
+// What require returns for the original, or its namespace.
+priv fn Machine.actual_exports(mut vm: Machine, p: Program, key: str, jest: bool, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let index = std.num.parse_u64(key) ?? std.u64.MAX
+    if index == std.u64.MAX { return vm.host_actual(p, key, if jest { "default" } else { "*" }, line)? }
+    let ns = if vm.vitest_reset_gen > 0 { vm.reset_require(p, index, line)? } else {
+        vm.evaluate_lazy(p, index, line)?
+        vm.required_namespaces.get_cloned(index) ?? fail Issue { line, message: "Missing linked original module" }
+    }
+    if jest && p.modules[index].exported("module.exports").is_some() { return vm.namespace_member(ns, "module.exports", line)? }
+    ns
+}
+
+fn Machine.vitest_automock(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let m = p.modules[args[0].number.to_u64()]
+    let jest = m.jest_mock()
+    let actual = vm.actual_exports(p, args[1].text["*vitest.actual:".len()..].clone(), jest, line)?
+    let seen: Vec<(Value, Value)> = []
+    let out = vm.automock(p, actual, if jest { MockOwner.Jest } else { MockOwner.Vitest }, mut seen, line)?
+    if jest && actual.kind == Kind.Namespace && vm.heap[out.index].property("__esModule").is_none() {
+        vm.heap[out.index].append_field("__esModule", boolean(true))
+        vm.heap[out.index].properties[vm.heap[out.index].properties.len() - 1].enumerable = false
+    }
+    out
+}
+
+priv fn Machine.mock_names(mut vm: Machine, p: Program, value: Value, line: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let list = vm.call(p, builtin("Object.getOwnPropertyNames"), [value.clone()], line)?
+    let names: Vec<str> = []
+    for item in vm.heap[list.index].items { if item.kind == Kind.String { names.push(item.text.clone()) } }
+    names
+}
+
+// Functions and classes become mocks without an implementation, arrays
+// become empty, objects keep their shape and other values stay.
+// shortcut: instances share the mocked methods of their prototype. Jest and
+// Vitest give each instance its own. Create them in construct_mock if needed.
+priv fn Machine.automock(mut vm: Machine, p: Program, value: Value, owner: MockOwner, mut seen: Vec<(Value, Value)>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    vm.tick(line)?
+    if !value.object_like() { return value.clone() }
+    for pair in seen { if pair.0.same(value, true) { return pair.1.clone() } }
+    if vm.depth >= vm.depth_limit(160) || seen.len() >= 4096 { fail Issue { line, message: "Module too large to automock" } }
+    vm.depth += 1
+    defer { vm.depth -= 1 }
+    if value.kind == Kind.Array {
+        let empty = vm.record(Kind.Array, Record {}, line)?
+        seen.push((value.clone(), empty.clone()))
+        return empty
+    }
+    if value.kind == Kind.Class || value.callable() || (value.kind == Kind.Builtin && !host_object(value.text)) {
+        let mock = vm.new_mock(p, Behavior {}, line)?
+        let label = if value.kind == Kind.Builtin { Value {} } else { vm.read_member(p, value, "name", line)? }
+        vm.mocks[mock.index].owner = owner
+        if owner == MockOwner.Jest { vm.mocks[mock.index].name = "jest.fn()"; vm.mock_history(mock.index, line)? }
+        else if label.kind == Kind.String && !label.text.is_empty() { vm.mocks[mock.index].name = label.text }
+        seen.push((value.clone(), mock.clone()))
+        if value.kind == Kind.Builtin || value.is_mock() { return mock }
+        let fields = vm.record(Kind.Object, Record {}, line)?
+        vm.automock_fields(p, value, fields.index, owner, mut seen, line)?
+        if !vm.heap[fields.index].properties.is_empty() { vm.mocks[mock.index].fields = .Some(fields.index) }
+        let proto = vm.read_member(p, value, "prototype", line)?
+        if proto.kind == Kind.Object {
+            let target = vm.mock_prototype(p, mock.index, line)?
+            vm.automock_methods(p, proto, target.index, owner, mut seen, line)?
+        }
+        return mock
+    }
+    if !(value.kind is .Object | .Namespace | .Builtin) {
+        fail Issue { line, message: "Automocking a ${value.kind.name()} is unsupported. Use a factory" }
+    }
+    let out = vm.record(Kind.Object, Record { ordinary: true }, line)?
+    seen.push((value.clone(), out.clone()))
+    vm.automock_fields(p, value, out.index, owner, mut seen, line)?
+    if value.kind == Kind.Object {
+        let proto = vm.call(p, builtin("Object.getPrototypeOf"), [value.clone()], line)?
+        if proto.kind == Kind.Object { vm.automock_methods(p, proto, out.index, owner, mut seen, line)? }
+    }
+    out
+}
+
+priv fn Machine.automock_fields(mut vm: Machine, p: Program, value: Value, out: u64, owner: MockOwner, mut seen: Vec<(Value, Value)>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let function = value.kind is .Function | .Class
+    for name in vm.mock_names(p, value, line)? {
+        if function && (name is "length" | "name" | "prototype" | "arguments" | "caller") { continue }
+        // Reading a getter could run code the mock is there to avoid.
+        if vm.stored_property(value, name) is .Some(prop) && prop.accessor { continue }
+        let item = vm.read_member(p, value, name, line)?
+        let next = vm.automock(p, item, owner, mut seen, line)?
+        vm.heap[out].append_field(name, next)
+    }
+}
+
+// Methods of a class and of the classes it extends.
+priv fn Machine.automock_methods(mut vm: Machine, p: Program, proto: Value, out: u64, owner: MockOwner, mut seen: Vec<(Value, Value)>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let at = proto.clone()
+    while at.kind == Kind.Object {
+        vm.tick(line)?
+        for name in vm.mock_names(p, at, line)? {
+            if name == "constructor" || vm.heap[out].property(name).is_some() { continue }
+            if vm.heap[at.index].property(name) is .Some(found) && vm.heap[at.index].properties[found].accessor { continue }
+            let item = vm.read_member(p, at, name, line)?
+            let next = vm.automock(p, item, owner, mut seen, line)?
+            vm.heap[out].append_field(name, next)
+            let last = vm.heap[out].properties.len() - 1
+            vm.heap[out].properties[last].enumerable = false
+        }
+        at = vm.call(p, builtin("Object.getPrototypeOf"), [at], line)?
+    }
+}
+
+// Jest compiles imports to reads of what require returned. A value without
+// __esModule is its own default export. Vitest hands out the value's own
+// properties and reports the others when something reads them.
+// shortcut: an export keeps the value it had when the mock ran. Read it live
+// if a test assigns to a mock's properties and expects an import to follow.
+fn Machine.mock_export(mut vm: Machine, p: Program, scope: u64, n: Node) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let result = vm.read(scope, "*result", n.line)?
+    let jest = n.label == 1
+    if n.text == "*" {
+        let slot = vm.local_slot(scope, "*spaces")
+        if slot == std.u64.MAX { return Value {} }
+        let list = vm.locals[slot].slot.value.index
+        for i in 0..vm.heap[list].items.len() {
+            let ns = vm.heap[list].items[i].index
+            vm.fill_namespace(p, ns, result, jest, n.line)?
+        }
+        return Value {}
+    }
+    let marked = jest && result.object_like() && vm.read_member(p, result, "__esModule", n.line)?.truth()
+    if jest && n.text == "default" && !marked { return result }
+    if !jest && !vm.call(p, builtin("Object.hasOwn"), [result.clone(), string(n.text)], n.line)?.truth() {
+        return Value { kind: Kind.Import, index: std.u64.MAX, text: "The mock does not export '${n.text}'" }
+    }
+    if result.nullish() { return Value {} }
+    vm.read_member(p, result, n.text, n.line)?
+}
+
+// A namespace can be requested before the mock ran. Remember it until then.
+fn Machine.mock_namespace(mut vm: Machine, ns: Value, scope: u64) fails { Issue } {
+    vm.escaped = true
+    let slot = vm.local_slot(scope, "*spaces")
+    if slot == std.u64.MAX {
+        let list = vm.record(Kind.Array, Record {}, 0)?
+        vm.define(scope, "*spaces", Slot { value: list })?
+        slot = vm.local_slot(scope, "*spaces")
+    }
+    let list = vm.locals[slot].slot.value.index
+    vm.heap[list].items.push(ns.clone())
+}
+
+priv fn Machine.fill_namespace(mut vm: Machine, p: Program, ns: u64, result: Value, jest: bool, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let data = Record {}
+    let names: Vec<str> = []
+    // A mock keeps its own properties apart from its state.
+    let own = if !result.is_mock() { result.clone() }
+        else if vm.mocks[result.index].fields is .Some(fields) { Value { kind: Kind.Object, index: fields } }
+        else { Value {} }
+    if own.object_like() {
+        let keys = vm.call(p, builtin("Object.keys"), [own], line)?
+        for item in vm.heap[keys.index].items { names.push(item.text.clone()) }
+    }
+    let marked = jest && result.object_like() && vm.read_member(p, result, "__esModule", line)?.truth()
+    if jest && !marked && !names.contains("default") { names.push("default") }
+    names.sort()
+    for name in names {
+        let value = if jest && !marked && name == "default" { result.clone() } else { vm.read_member(p, result, name, line)? }
+        data.append_field(name, value)
+    }
+    if jest {
+        // What a linked require reads.
+        data.append_field("module.exports", result.clone())
+        data.properties[data.properties.len() - 1].enumerable = false
+    }
+    vm.heap[ns] = move data
+}
+
+// Later imports of the module get this mock. The first one runs the factory.
+fn Machine.vitest_do_mock(mut vm: Machine, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
+    if args.is_empty() || args[0].kind != Kind.String || !args[0].text.starts_with(DO_MOCK) {
+        fail Issue { line, message: "$name requires a literal module and vi imported from vitest" }
+    }
+    let key = args[0].text[DO_MOCK.len()..].clone()
+    vm.escaped = true
+    if name == "vi.doUnmock" {
+        let _ = vm.do_mocks.remove(key)
+        return builtin("vi")
+    }
+    if args.len() < 2 || !args[1].callable() { fail Issue { line, message: "vi.doMock requires a factory function" } }
+    if vm.do_mocks.len() >= 1024 { fail Issue { line, message: "Too many vi.doMock modules" } }
+    let mock = vm.record(Kind.Object, Record { items: [args[1].clone(), args.get_cloned(2) ?? Value {}, Value {}] }, line)?
+    vm.do_mocks.insert(key, mock.index)
+    vm.follow_do_mocks()
+    builtin("vi")
+}
+
+// Imports now go through the registry that resetModules() uses. It starts
+// with every module that has already run.
+fn Machine.follow_do_mocks(mut vm: Machine) {
+    if vm.vitest_reset_gen != 0 { return }
+    vm.vitest_reset_gen = 1
+    vm.vitest_adopting = true
+    for index in vm.vitest_reset_modules.keys_view().to_vec() {
+        if index >= vm.vitest_scopes.len() || vm.vitest_scopes[index] != 0 { let _ = vm.vitest_reset_modules.remove(index) }
+    }
+}
+
+fn Machine.adopt_modules(mut vm: Machine) {
+    if !vm.vitest_adopting { return }
+    for index in 0..vm.vitest_orig_scopes.len() {
+        if vm.vitest_scopes[index] != 0 { continue }
+        let known = vm.vitest_reset_modules.lookup(index) ?? ResetModule { scope: vm.vitest_orig_scopes[index] }
+        if known.state == 0 { vm.vitest_reset_modules.insert(index, ResetModule { scope: known.scope, ns: known.ns, state: 2 }) }
+    }
+}
+
+// Vitest leaves the imports of installed packages alone, Jest does not.
+fn Machine.do_mock_of(vm: Machine, p: Program, parent: str, imp: Binding) -> Option<u64> {
+    if vm.do_mocks.is_empty() || (parent.contains("/node_modules/") && !p.jest_globals) { return .None }
+    if imp.index < p.modules.len() { return vm.do_mocks.lookup(mocked_path(p.modules[imp.index].path)) }
+    if imp.index == std.u64.MAX && node_module(imp.source) { vm.do_mocks.lookup(node_canonical(imp.source)) } else { .None }
+}
+
+fn Machine.do_mock_namespace(mut vm: Machine, p: Program, mock: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let ready = vm.heap[mock].items[2].clone()
+    if ready.kind == Kind.Namespace { return ready }
+    if ready.kind == Kind.Pending { fail Issue { line, message: "A vi.doMock factory imports its own mock" } }
+    if vm.heap[mock].items.len() == 4 {
+        let exports = vm.jest_factory(p, mock, line)?
+        let ns = vm.record(Kind.Namespace, Record {}, line)?
+        vm.fill_namespace(p, ns.index, exports, true, line)?
+        vm.heap[mock].items[2] = ns.clone()
+        return ns
+    }
+    vm.escaped = true
+    vm.heap[mock].items[2] = Value { kind: Kind.Pending }
+    defer { if vm.heap[mock].items[2].kind == Kind.Pending { vm.heap[mock].items[2] = Value {} } }
+    let params: Vec<Value> = []
+    if vm.heap[mock].items[1].kind != Kind.Undefined { params.push(vm.heap[mock].items[1].clone()) }
+    vm.start_host_jobs()
+    let result = vm.call(p, vm.heap[mock].items[0].clone(), params, line, true)?
+    if result.kind == Kind.BunPromise { result = vm.bun_wait(p, result, line)? }
+    if !result.object_like() { fail vm.node_error(line, "", "[vitest] The vi.doMock factory is not returning an object", "Error")? }
+    let ns = vm.record(Kind.Namespace, Record {}, line)?
+    vm.fill_namespace(p, ns.index, result, false, line)?
+    vm.heap[mock].items[2] = ns.clone()
+    ns
+}
+
+fn Machine.do_mock_import(mut vm: Machine, p: Program, mock: u64, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let ns = try { vm.do_mock_namespace(p, mock, line)? } catch {
+        Issue { thrown: true, value, message, .. } => return vm.bun_promise(value ?? string(message), true, line)?,
+        _ => ?,
+    }
+    vm.bun_promise(ns, false, line)?
+}
+
+fn Machine.do_mock_binding(vm: Machine, mock: u64, name: str) -> Value {
+    let ns = vm.heap[mock].items[2].clone()
+    if name == "*" { return ns }
+    let at = vm.heap[ns.index].property(name) ?? return if vm.heap[mock].items.len() == 4 { Value {} } else { Value { kind: Kind.Import, index: std.u64.MAX, text: "The vi.doMock factory does not export '$name'" } }
+    vm.heap[ns.index].properties[at].value.clone()
+}

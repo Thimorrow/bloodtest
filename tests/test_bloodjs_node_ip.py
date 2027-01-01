@@ -182,6 +182,20 @@ class NodeIP(unittest.TestCase):
             });
         """)
 
+    def test_the_default_result_order(self):
+        self.check("""
+            import dns, { getDefaultResultOrder } from "node:dns";
+            import { getDefaultResultOrder as read, setDefaultResultOrder } from "node:dns/promises";
+            test("order", () => {
+                assert.equal(read, getDefaultResultOrder);
+                assert.equal(dns.promises.getDefaultResultOrder(), "verbatim");
+                assert.equal(setDefaultResultOrder("ipv4first"), undefined);
+                assert.equal(dns.getDefaultResultOrder(), "ipv4first");
+                assert.throws(() => dns.setDefaultResultOrder("ipv4"), { code: "ERR_INVALID_ARG_VALUE" });
+                assert.equal(read(), "ipv4first");
+            });
+        """)
+
     def test_option_getters_and_promise_timing(self):
         self.check("""
             import { promises } from "node:dns";

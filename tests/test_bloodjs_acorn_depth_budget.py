@@ -64,10 +64,10 @@ class AcornDepthBudget(unittest.TestCase):
                     self.assertIn(message, " ".join(report["errors"]))
 
     def test_default_limits_unchanged(self):
-        # Non---large mode still counts every AST expression node toward vm.depth (160).
+        # Without --large the same guards hold.
         self.run_suite("""
             function f(n) { return n === 0 ? 0 : (true && f(n - 1)); }
-            test("default ternary+binary+call capped", () => { expect(f(70)).toBe(0); });
+            test("default ternary+binary+call capped", () => { expect(f(100000)).toBe(0); });
         """, passed=0, failed=1, large=False, message="recursion limit")
 
         self.run_suite("""
@@ -151,7 +151,7 @@ class AcornDepthBudget(unittest.TestCase):
             ("deep_member", """
                 const a = { b: { c: { d: true } } };
                 function f(n) { return n === 0 ? 0 : (a.b.c.d && f(n - 1)); }
-                test("deep member", () => { f(500); });
+                test("deep member", () => { f(100000); });
             """),
         ]
         for label, src in cases:

@@ -186,14 +186,10 @@ class OfflineModules(unittest.TestCase):
         self.compare(imports, 'done(createRequire(import.meta.url)("worker_threads").Worker === Worker);', True)
         for ctor in ["Worker", "lib.Worker", 'factory("worker_threads").Worker',
                      'createRequire(import.meta.url)("worker_threads").Worker']:
-            attempt = 'const C = ' + ctor + '; try { new C("unused"); } catch (err) {}'
-            script = self.write("denied.mjs", imports + attempt)
-            for binary in ("bloodjs", "bloodrun"):
-                result = self.cli(ROOT / binary, script, status=1)
-                self.assertIn("unsupported in the offline", result.stderr)
-            self.check(imports + 'test("worker", () => {' + attempt + '});', "unsupported in the offline")
+            attempt = 'const C = ' + ctor + '; let code; try { new C("unused"); } catch (err) { code = err.code; }'
+            self.compare(imports + attempt, "done(code);", "ERR_WORKER_PATH")
         for expr, expected in [
-            ('factory("node:child_process")', "createRequire"),
+            ('factory("node:cluster")', "createRequire"),
             ('factory("node:test")', "createRequire"),
             ('factory("./missing-worker.cjs")', "createRequire"),
             ('createRequire("relative/project.cjs")', "must be a file URL object"),
@@ -285,13 +281,13 @@ class OfflineModules(unittest.TestCase):
             'const ch = dc.channel("recursive"); ch.subscribe(n => ch.publish(n+1)); ch.publish(1);',
             'const t = dc.tracingChannel("nested"); function visit(){t.traceSync(visit);} visit();',
         ]:
-            statement = 'try {' + body + '} catch (err) { console.log("swallowed"); }'
+            statement = 'try {' + body + '} catch (err) { if (err instanceof RangeError) throw err; console.log("swallowed"); }'
             script = self.write("recursion.mjs", imports + statement)
             for binary in ("bloodjs", "bloodrun"):
                 result = self.cli(ROOT / binary, script, status=1)
-                self.assertIn("recursion limit exceeded", result.stderr)
+                self.assertIn("Maximum call stack size exceeded", result.stderr)
                 self.assertEqual(result.stdout, "")
-            self.check(imports + 'test("recursive", () => {' + statement + '});', "recursion limit exceeded")
+            self.check(imports + 'test("recursive", () => {' + statement + '});', "Maximum call stack size exceeded")
         self.compare(imports, '''
             const ch = dc.channel("bounded");
             let count = 0;

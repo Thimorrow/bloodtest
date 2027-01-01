@@ -178,7 +178,7 @@ class BloodHooks(unittest.TestCase):
         for setup, reason in [
             ("beforeEach(1)", "needs a function"),
             ("beforeEach((done) => done())", "not callable"),
-            ("beforeAll(() => ({then: () => {}}))", "thenables"),
+            ("beforeAll(() => ({then: () => {}}))", "did not settle"),
             ("beforeEach(() => [2, 1].sort(() => ({})))", "Unsupported conversion"),
             ("beforeEach(() => test('late', () => {}))", "after collection"),
         ]:

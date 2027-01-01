@@ -675,10 +675,10 @@ class Proxies(unittest.TestCase):
 
     def test_unsupported_features_cannot_be_caught(self):
         for expr, message in (
-            ("const f=new Proxy(()=>0,{apply(){return f();}});f()", "recursion limit"),
-            ("function f(){return Reflect.apply(f,null,[]);} f()", "recursion limit"),
+            ("const f=new Proxy(()=>0,{apply(){return f();}});f()", "Maximum call stack size exceeded"),
+            ("function f(){return Reflect.apply(f,null,[]);} f()", "Maximum call stack size exceeded"),
             ("new Proxy({}, [])", "plain object"),
-            ("const P=new Proxy(function(){},{construct(){return new P();}});new P()", "recursion limit"),
+            ("const P=new Proxy(function(){},{construct(){return new P();}});new P()", "Maximum call stack size exceeded"),
             ("new (new Proxy(function(){},{construct(){return missingName();}}))()", "Undefined name"),
             ("Reflect.apply(()=>0,null,{length:1000000})", "argument limit"),
             ("new Proxy(()=>0,{apply(){return missingName();}})()", "Undefined name"),
@@ -686,25 +686,27 @@ class Proxies(unittest.TestCase):
             ("Reflect.set({set x(v){'use strict';this.n=v;}},'x',3,1)", "Unsupported write"),
             ("Object.hasOwn(new Proxy({},{getOwnPropertyDescriptor(){return missingName();}}),'x')", "Undefined name"),
             ("Object.freeze(new Proxy(p, {defineProperty(){return missingName();}}))", "Undefined name"),
-            ("const q=new Proxy({},{ownKeys(){return Reflect.ownKeys(q);}});Reflect.ownKeys(q)", "Proxy recursion limit"),
+            ("const q=new Proxy({},{ownKeys(){return Reflect.ownKeys(q);}});Reflect.ownKeys(q)", "Maximum call stack size exceeded"),
             ("Object.keys(new Proxy({},{ownKeys(){return {length:999999};}}))", "key limit"),
             ("const q=new Proxy({},{deleteProperty(){return delete (1).x;}});delete q.x", "deletion"),
-            ("const q=new Proxy({},{deleteProperty(){return delete q.x;}});delete q.x", "Proxy recursion limit"),
+            ("const q=new Proxy({},{deleteProperty(){return delete q.x;}});delete q.x", "Maximum call stack size exceeded"),
             ("const q=new Proxy({},{deleteProperty(){return unknown();}});delete q.x", "Undefined name"),
             ("({...new Proxy({},{ownKeys(){return missingName();}})})", "Undefined name"),
             ("JSON.stringify(new Proxy(p, {ownKeys(){return missingName();}}))", "Undefined name"),
-            ("new Proxy({}, {get(t,k,r){return r[k];}}).x", "Proxy recursion limit"),
-            ("new Proxy({}, {set(t,k,v,r){r[k]=v; return true;}}).x=3", "Proxy recursion limit"),
-            ("({set x(v){this.x=v;}}).x=3", "recursion limit"),
-            ("Reflect.get({get x(){return Reflect.get(this,'x');}},'x')", "Proxy recursion limit"),
+            ("new Proxy({}, {get(t,k,r){return r[k];}}).x", "Maximum call stack size exceeded"),
+            ("new Proxy({}, {set(t,k,v,r){r[k]=v; return true;}}).x=3", "Maximum call stack size exceeded"),
+            ("({set x(v){this.x=v;}}).x=3", "Maximum call stack size exceeded"),
+            ("Reflect.get({get x(){return Reflect.get(this,'x');}},'x')", "Maximum call stack size exceeded"),
         ):
             with self.subTest(expr=expr):
-                source = 'const p=new Proxy({x:1},{});try {' + expr + '}catch{console.log("hidden");}'
+                # Only a recursion error may be caught, so any other limit must not print the marker.
+                handler = "if (e instanceof RangeError) throw e;" if "call stack" in message else 'console.log("hidden");'
+                source = 'const p=new Proxy({x:1},{});try {' + expr + '}catch(e){' + handler + '}'
                 result = self.cli(ROOT / "bloodjs", "-e", source, status=1)
                 self.assertIn(message, result.stderr)
                 self.assertNotIn("hidden", result.stdout)
 
-    def test_proxied_cleanup_reports_thenable_at_function_line(self):
+    def test_a_proxied_cleanup_waits_for_its_thenable(self):
         case = self.root / "cleanup.test.js"
         case.write_text("""import {beforeEach, test, expect} from "vitest";
             beforeEach(() => {
@@ -719,7 +721,7 @@ class Proxies(unittest.TestCase):
             report = json.loads(proc.stdout)
             self.assertEqual(report["engine"], "bloodjs")
             self.assertEqual(len(report["errors"]), 1, report)
-            self.assertIn("line 5: Returned thenables are unsupported", report["errors"][0])
+            self.assertIn("cleanup (afterEach): Promise did not settle and no jobs remain", report["errors"][0])
 
     def test_dynamic_thenables_and_unsupported_comparisons_cannot_pass(self):
         case = self.root / "protocol.test.js"
@@ -738,7 +740,7 @@ class Proxies(unittest.TestCase):
                 [report[k] for k in ("engine", "files", "passed", "failed", "skipped")],
                 ["bloodjs", 1, 1, 3, 0], report,
             )
-            self.assertIn("Returned thenables are unsupported", report["errors"][0])
+            self.assertIn("not resolved", report["errors"][0])
             self.assertIn("not resolved", report["errors"][1])
             self.assertIn("not.toEqual {}", report["errors"][2])
 

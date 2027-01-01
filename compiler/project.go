@@ -21,6 +21,9 @@ import (
 )
 
 type options struct {
+	omittedStages                                              []string
+	unitEnv                                                    []string
+	TestIDs                                                    bool `json:"test_ids"`
 	Roots                                                      []string
 	Filter, Config                                             string
 	Hot, Shared, Watch, Stdin, Serial, JSON, Project, Parallel bool
@@ -365,9 +368,9 @@ var runnerOptions = map[string]struct{ switches, values []string }{
 			"--pool.maxWorkers", "--project", "--shard", "--include", "--exclude", "--reporter", "--testNamePattern", "-t"},
 	},
 	"bun": {
-		[]string{"--concurrent", "--isolate", "--only-failures", "--dots", "--randomize", "--smol", "--no-install"},
+		[]string{"--concurrent", "--isolate", "--only-failures", "--dots", "--randomize", "--smol", "--no-install", "--coverage", "--bail"},
 		[]string{"--preload", "--require", "-r", "--config", "-c", "--timeout", "--max-concurrency",
-			"--test-name-pattern", "-t", "--reporter", "--seed", "--shard", "--parallel-delay", "--env-file"},
+			"--test-name-pattern", "-t", "--reporter", "--seed", "--shard", "--parallel-delay", "--env-file", "--path-ignore-patterns"},
 	},
 	"node": {
 		[]string{"--test-force-exit", "--no-warnings", "--enable-source-maps", "--experimental-strip-types"},
@@ -377,14 +380,14 @@ var runnerOptions = map[string]struct{ switches, values []string }{
 	},
 	"jest": {
 		[]string{"--ci", "--runInBand", "--run-in-band", "-i", "--runTestsByPath", "--no-cache",
-			"--verbose", "--silent", "--colors", "--no-color", "--detectOpenHandles", "--forceExit"},
+			"--verbose", "--silent", "--colors", "--no-color", "--detectOpenHandles", "--forceExit", "--coverage"},
 		[]string{"--config", "-c", "--env", "--testEnvironment", "--test-environment", "--rootDir", "--root-dir",
 			"--maxWorkers", "--max-workers", "-w", "--testNamePattern", "--test-name-pattern", "-t",
 			"--testTimeout", "--test-timeout", "--maxConcurrency", "--max-concurrency", "--shard"},
 	},
 	"vitest": {
 		[]string{"--globals", "--isolate", "--no-isolate", "--no-file-parallelism", "--no-cache",
-			"--silent", "--no-color", "--color"},
+			"--silent", "--no-color", "--color", "--coverage"},
 		[]string{"--config", "-c", "--root", "-r", "--dir", "--mode", "--environment", "--project",
 			"--pool", "--reporter", "--testNamePattern", "--test-name-pattern", "-t", "--testTimeout",
 			"--test-timeout", "--hookTimeout", "--hook-timeout", "--maxWorkers", "--max-workers",
@@ -476,6 +479,13 @@ func resolveProject(o options) (*project, error) {
 	if script == "" && (pkg.DevDependencies["vitest"] != "" || pkg.Dependencies["vitest"] != "") {
 		script = "vitest run"
 	}
+	// Explicit --project still denotes the full script. A diagnostic replay
+	// must use exactly the same unit stage as the ordinary invocation.
+	if !o.Project || o.TestIDs {
+		if unit, env, omitted := unitStage(dir, script, pkg.Scripts); unit != "" {
+			script, o.unitEnv, o.omittedStages = unit, env, omitted
+		}
+	}
 	words := strings.Fields(script)
 	if len(words) == 0 {
 		return nil, nil
@@ -487,7 +497,7 @@ func resolveProject(o options) (*project, error) {
 		return customProject(dir, pkg.PackageManager, o)
 	}
 	bare := len(words) == 1 || len(words) == 2 && (words[1] == "run" || words[1] == "--run")
-	if tool == "vitest" && !o.Project && bare && staticConfig(dir) && !usesFramework(o.Roots) {
+	if tool == "vitest" && !o.Project && bare && len(o.omittedStages) == 0 && len(o.unitEnv) == 0 && staticConfig(dir) && !usesFramework(o.Roots) {
 		return nil, nil
 	}
 	selection = patterns{}
@@ -559,6 +569,9 @@ func directProject(dir, manager string, words, explicit []string, o options) (*p
 			}
 			continue
 		case tool == "vitest" && (arg == "--run" || arg == "--watch" || i == 1 && (arg == "run" || arg == "watch")):
+			continue
+		// Preserve the default nonzero status of an empty test selection.
+		case tool == "vitest" && arg == "--passWithNoTests" && (!o.Project || o.TestIDs):
 			continue
 		case tool == "vitest" && (arg == "init" || arg == "list" || arg == "related" || arg == "bench" || arg == "dev"):
 			return customProject(dir, manager, o)
@@ -693,6 +706,10 @@ func bt_project(input *C.char, n C.size_t) C.int {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
+	if opts.TestIDs && (p == nil || !slices.Contains([]string{"vitest", "jest", "bun"}, p.tool)) {
+		fmt.Fprintln(os.Stderr, "--test-ids with --project requires Vitest, Jest or Bun")
+		return 2
+	}
 	if p == nil {
 		if opts.Project {
 			fmt.Fprintln(os.Stderr, "No supported project test command")
@@ -704,6 +721,9 @@ func bt_project(input *C.char, n C.size_t) C.int {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
+	}
+	if len(p.opts.omittedStages) > 0 {
+		fmt.Fprintf(os.Stderr, "bloodtest · unit tests only. Omitted package steps: %s. Use --project for the full script.\n", strings.Join(p.opts.omittedStages, ", "))
 	}
 	if !opts.JSON {
 		fmt.Fprintf(os.Stderr, "bloodtest · %s (project)\n", p.tool)

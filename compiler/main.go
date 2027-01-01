@@ -9,6 +9,7 @@ import "C"
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -219,6 +220,13 @@ func transform(path, src string) (transformed result) {
 	if c := nativeJest.Load(); c != nil && c.environment.clientJS(path) {
 		loader = api.LoaderJSX
 	}
+	if config != nil && config.LinguiMacros && loader != api.LoaderJSON && strings.Contains(src, "@lingui/core/macro") && !config.externalDependency(path) {
+		code, err := expandLingui(path, src, loader)
+		if err != nil {
+			return result{info: fmt.Sprintf("Lingui macros in %s: %v", path, err)}
+		}
+		src, loader = code, api.LoaderJS
+	}
 	if config != nil && loader != api.LoaderJSON && strings.Contains(src, "globSync") && strings.Contains(src, "import") && within(config.root, path) && !config.externalDependency(path) {
 		code, inputs, err := expandFileImports(path, src, loader, config)
 		if err != nil {
@@ -339,7 +347,8 @@ func transform(path, src string) (transformed result) {
 		(strings.Contains(src, "@rstest/core") || rstestGlobals.Load()) && strings.Contains(src, "with") && strings.Contains(src, "importActual") {
 		options.Bundle = true
 		options.Plugins = []api.Plugin{rstestAttributes(), moduleEdges(path)}
-	} else if strings.Contains(src, "require") || strings.Contains(src, importSuffix) || strings.Contains(src, `\`) || config.hasAlias() || (config != nil && (config.hooks != nil || config.Lingui)) || nativeJest.Load().modules() {
+	} else if strings.Contains(src, "require") || strings.Contains(src, importSuffix) || strings.Contains(src, `\`) ||
+		config.hasAlias() || (config != nil && config.volatile()) || nativeJest.Load().modules() {
 		options.Bundle = true
 		options.Plugins = []api.Plugin{moduleEdges(path)}
 	}

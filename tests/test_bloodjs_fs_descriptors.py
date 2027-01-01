@@ -193,14 +193,15 @@ class Descriptors(unittest.TestCase):
                 const current = openSync("input");
                 assert.notEqual(old, current);
                 for (const fd of [0,1,2,3,old,2147483647]) {
-                    assert.equal(failure(() => fstatSync(fd)).code, "EBADF");
+                    // Descriptors 1 and 2 can be written and described.
+                    if (fd !== 1 && fd !== 2) assert.equal(failure(() => fstatSync(fd)).code, "EBADF");
                     assert.equal(failure(() => closeSync(fd)).code, "EBADF");
                     assert.equal(failure(() => readSync(fd, new Uint8Array(1))).code, "EBADF");
                     assert.equal(failure(() => readSync(fd, new Uint8Array(0))).code, "EBADF");
                 }
                 assert.equal(fstatSync(current).size, 6);
                 closeSync(current);
-                assert.equal(failure(() => openSync("/tmp/bloodjs/../input")).code, "EACCES");
+                assert.equal(failure(() => openSync("../bloodjs-forbidden", "w")).code, "EACCES");
             });
         """, node=False)
 
@@ -239,16 +240,57 @@ class Descriptors(unittest.TestCase):
         # Buffer.alloc charges a step per byte in addition to the file read.
         self.suite(source.replace("new Uint8Array", "Buffer.alloc"), flags=("--large",))
 
+    def test_larger_file_is_read_in_place(self):
+        self.input.write_bytes(b"a" + bytes(3000000) + b"z")
+        self.suite("""
+            for (const name of ["input", "alias"]) test("head and tail of " + name, () => {
+                const f = openSync(name, "r");
+                assert.equal(fstatSync(f).size, 3000002);
+                const b = Buffer.alloc(4);
+                assert.equal(readSync(f, b, 0, 4, 0), 4);
+                assert.deepEqual([...b], [97, 0, 0, 0]);
+                assert.equal(readSync(f, b, 0, 4, 3000000), 2);
+                assert.deepEqual([...b], [0, 122, 0, 0]);
+                assert.equal(readSync(f, b), 4);
+                assert.equal(b[0], 97);
+                assert.equal(failure(() => fs.writeSync(f, "x")).code, "EBADF");
+                closeSync(f);
+                assert.equal(failure(() => readSync(f, b)).code, "EBADF");
+            });
+            test("stream through a link", async () => {
+                let size = 0;
+                await new Promise((done, fail) => fs.createReadStream("alias")
+                    .on("data", (chunk) => { size += chunk.length; }).on("error", fail).on("end", done));
+                assert.equal(size, 3000002);
+            });
+        """, passed=3)
+
     def test_limit_and_unsupported_modes_are_fatal(self):
-        (self.root / "large").write_bytes(bytes(2097153))
-        for call in ('openSync("input", "r+")', 'openSync("input", "w")'):
-            with self.subTest(call=call):
-                self.suite('test("host write denied", () => {' + call + ';});', "EACCES", node=False)
-                self.assertEqual(self.input.read_bytes(), b"abcdef")
+        with open(self.root / "large", "wb") as file:
+            file.truncate((1 << 28) + 1)
+        outside = TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        host = Path(outside.name) / "host"
+        host.write_bytes(b"abcdef")
+        for flags in ('"r+"', '"w"', '"rs+"', "constants.O_WRONLY | constants.O_TRUNC"):
+            with self.subTest(flags=flags):
+                self.suite('test("write denied", () => {openSync(' + json.dumps(str(host)) + "," + flags + ');});', "EACCES", node=False)
+                self.assertEqual(host.read_bytes(), b"abcdef")
+        self.suite("""
+            test("project files", () => {
+                for (const [flags, left] of [["r+", "Xbcdef"], ["rs+", "Xbcdef"], [constants.O_WRONLY | constants.O_TRUNC, "X"], ["w", "X"]]) {
+                    fs.writeFileSync("mine", "abcdef");
+                    const fd = openSync("mine", flags);
+                    fs.writeSync(fd, "X");
+                    closeSync(fd);
+                    assert.equal(fs.readFileSync("mine", "utf8"), left);
+                }
+            });
+        """, node=False)
         for call, error in [
-            ('openSync("input", "rs+")', "Unsupported openSync"),
-            ('openSync("input", constants.O_WRONLY | constants.O_TRUNC)', "Unsupported openSync"),
-            ('openSync("large")', "2 MiB"),
+            ('openSync("input", constants.O_WRONLY | constants.O_NOFOLLOW)', "Unsupported openSync"),
+            ('openSync("input", "w!")', "Unsupported openSync"),
+            ('openSync("large")', "256 MiB"),
             ('fstatSync(openSync("input"), {bigint:true})', "Unsupported stat"),
             ('for(let i=0;i<1025;i++) openSync("input")', "descriptor limit"),
         ]:

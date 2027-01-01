@@ -1,0 +1,377 @@
+namespace bloodjs
+
+// Worker of node:worker_threads. A worker is this program again, started like
+// a fork, so it has its own memory and limits. Its start and its errors go
+// through the channel of the fork as [kind, data], everything else through
+// message ports, both with the encoding below. See worker_ports.blood.
+const WORKER_THREADS_JS: str = r#"
+const { coded, expected, connect, start } = inner;
+const unsupported = what => host('unsupported', `${what} of worker threads is unsupported in BloodJS`);
+
+// JSON for everything that structuredClone() can copy. A plain JSON value
+// stands for itself, an array holds a tag first. Objects count from zero in
+// the order in which both sides meet them. A port in the transfer list moves
+// to the receiver and sent collects its place. Without a list the value is
+// already a private copy.
+const views = ['DataView', 'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array',
+  'Float16Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array'];
+const kindOf = value => Object.prototype.toString.call(value).slice(8, -1);
+function encode(input, list, sent = [], source) {
+  const seen = new Map();
+  const fields = value => Object.keys(value).map(key => [key, walk(value[key])]);
+  const walk = value => {
+    if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
+    if (value === undefined) return ['undefined'];
+    if (typeof value === 'number') return Number.isFinite(value) && !Object.is(value, -0) ? value : ['number', Object.is(value, -0) ? '-0' : String(value)];
+    if (typeof value === 'bigint') return ['bigint', String(value)];
+    if (seen.has(value)) return ['again', seen.get(value)];
+    seen.set(value, seen.size);
+    if (Array.isArray(value)) {
+      const items = [], named = [];
+      let holes = false;
+      for (let i = 0; i < value.length; i++) { if (i in value) items.push(walk(value[i])); else { holes = true; items.push(['hole']); } }
+      for (const key of Object.keys(value)) if (!(String(key >>> 0) === key && key < value.length)) named.push([key, walk(value[key])]);
+      return named.length || holes ? ['array', items, named] : ['array', items];
+    }
+    if (value instanceof Error) {
+      const message = Object.getOwnPropertyDescriptor(value, 'message'), cause = Object.getOwnPropertyDescriptor(value, 'cause');
+      return ['error', value.name, walk(message && 'value' in message ? `${message.value}` : undefined), walk(value.stack), ...(cause && 'value' in cause ? [walk(cause.value)] : [])];
+    }
+    if (value instanceof Map) return ['map', [...value].map(([key, item]) => [walk(key), walk(item)])];
+    if (value instanceof Set) return ['set', [...value].map(walk)];
+    if (value instanceof Date) return ['date', walk(value.getTime())];
+    if (value instanceof RegExp) return ['regexp', value.source, value.flags];
+    if (value instanceof SharedArrayBuffer) return ['shared', ...ports('publish', value)];
+    if (value instanceof Port) return ['port', ...release(value, sent)];
+    if (value instanceof ArrayBuffer) return ['buffer', Buffer.from(value).toString('base64')];
+    if (ArrayBuffer.isView(value)) return ['view', views.indexOf(kindOf(value)), walk(value.buffer), value.byteOffset, value.length ?? value.byteLength];
+    if (value instanceof Number || value instanceof String || value instanceof Boolean || value instanceof BigInt) return ['boxed', walk(value.valueOf())];
+    if (kindOf(value) !== 'Object') unsupported(`Sending a value of type ${kindOf(value)}`);
+    return ['object', fields(value)];
+  };
+  const moved = list === null ? [] : ports('items', list);
+  const result = walk(list === null ? input : ports('clone', input, list, source));
+  // Ports outside the message have left as well.
+  for (const item of moved) if (item instanceof Port && !ports('detached', item)) item.close();
+  return result;
+}
+const errors = { Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError };
+function decode(input) {
+  const seen = [];
+  const walk = item => {
+    if (!Array.isArray(item)) return item;
+    const [tag, data, more, ...rest] = item;
+    if (tag === 'undefined') return undefined;
+    if (tag === 'number') return Number(data);
+    if (tag === 'bigint') return BigInt(data);
+    if (tag === 'again') return seen[data];
+    const at = seen.push(undefined) - 1;
+    const keep = value => seen[at] = value;
+    const define = (target, key, value) => Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
+    switch (tag) {
+      case 'array': {
+        const list = keep([]);
+        data.forEach((entry, i) => { if (Array.isArray(entry) && entry[0] === 'hole') list.length = i + 1; else list[i] = walk(entry); });
+        for (const [key, value] of more ?? []) define(list, key, walk(value));
+        return list;
+      }
+      case 'error': {
+        const error = keep(new (errors[data] ?? Error)(walk(more)));
+        Object.defineProperty(error, 'stack', { value: walk(rest[0]), writable: true, configurable: true });
+        if (rest.length > 1) Object.defineProperty(error, 'cause', { value: walk(rest[1]), writable: true, configurable: true });
+        return error;
+      }
+      case 'map': { const map = keep(new Map()); for (const [key, value] of data) map.set(walk(key), walk(value)); return map; }
+      case 'set': { const set = keep(new Set()); for (const value of data) set.add(walk(value)); return set; }
+      case 'date': return keep(new Date(walk(data)));
+      case 'regexp': return keep(new RegExp(data, more));
+      case 'buffer': return keep(new Uint8Array(Buffer.from(data, 'base64')).buffer);
+      case 'shared': return keep(ports('adopt', data, more));
+      case 'port': return keep(new MessagePort(data, more, rest[0]));
+      case 'view': return keep(new globals[views[data]](walk(more), ...rest));
+      case 'boxed': return keep(Object(walk(data)));
+      default: { const object = keep({}); for (const [key, value] of data) define(object, key, walk(value)); return object; }
+    }
+  };
+  return walk(input);
+}
+class MessagePort extends EventEmitter {
+  #id; #side; #shell; #closed = false; #refed = false; #listeners = 0; #handlers = new Map(); #onmessage = null;
+  // The handler can change before a message reaches this listener.
+  #deliver = value => { if (this.#onmessage) this.#event('message', this.#onmessage)(value); };
+  // shell is a port that existed before its peer moved to another process.
+  constructor(id, side, at, shell) {
+    super();
+    this.#id = id;
+    this.#side = side;
+    this.#shell = shell;
+    ports('mark', this, id, side);
+    ports('open', id, side, at, event => {
+      if (event === 'close') { if (!this.#closed) { this.#leave(); this.emit('close'); } return; }
+      const text = ports('turn', id, side);
+      if (text !== undefined && !this.#closed) this.emit('message', decode(JSON.parse(text)));
+    });
+    // Only a listener keeps the process running.
+    const count = step => name => {
+      if (name !== 'message') return;
+      this.#listeners += step;
+      if (this.#listeners === 0) this.unref();
+      else if (step > 0) { this.ref(); this.start(); }
+    };
+    super.on('newListener', count(1));
+    super.on('removeListener', count(-1));
+  }
+  emit(name, ...args) {
+    if (!this.#shell) return super.emit(name, ...args);
+    const listeners = this.rawListeners(name);
+    for (const listener of listeners) {
+      if (listener.listener) this.off(name, listener);
+      Reflect.apply(listener.listener ?? listener, this.#shell, args);
+    }
+    return listeners.length > 0;
+  }
+  postMessage(...args) {
+    if (args.length === 0) throw coded(TypeError, 'ERR_MISSING_ARGS', 'The "message" argument must be specified');
+    const sent = [];
+    const text = JSON.stringify(encode(args[0], args[1], sent, this.#shell ?? this));
+    if (!this.#closed) ports('post', this.#id, this.#side, text, sent);
+  }
+  start() { ports('start', this.#id, this.#side); }
+  #leave() {
+    this.unref();
+    this.#closed = true;
+    ports('close', this.#id, this.#side);
+  }
+  close() {
+    if (this.#closed) return;
+    this.#leave();
+    host('tick', () => this.emit('close'));
+  }
+  ref() { if (!this.#closed) { this.#refed = true; ports('ref', this.#id, this.#side, true); } }
+  unref() { this.#refed = false; ports('ref', this.#id, this.#side, false); }
+  hasRef() { return this.#refed; }
+  static receive(port) {
+    const text = ports('take', port.#id, port.#side);
+    return text === undefined ? undefined : { message: decode(JSON.parse(text)) };
+  }
+  // Everything that has arrived, now.
+  static drain(port) {
+    for (let entry; !port.#closed && (entry = MessagePort.receive(port)) !== undefined;) port.emit('message', entry.message);
+  }
+  static detach(port) {
+    port.#closed = true;
+    port.#refed = false;
+    return [port.#id, port.#side, ports('detach', port.#id, port.#side)];
+  }
+  #event(type, handler) {
+    return value => {
+      const event = type === 'message' ? new MessageEvent(type, { data: value }) : new Event(type), port = this.#shell ?? this;
+      for (const name of ['target', 'currentTarget']) Object.defineProperty(event, name, { value: port, enumerable: true, configurable: true });
+      if (typeof handler === 'function') handler.call(port, event); else handler.handleEvent(event);
+    };
+  }
+  addEventListener(type, handler, options) {
+    if (!handler) return;
+    const known = this.#handlers.get(type) ?? new Map();
+    this.#handlers.set(type, known);
+    if (known.has(handler)) return;
+    const call = this.#event(type, handler);
+    const listener = value => { if (options?.once) this.removeEventListener(type, handler); call(value); };
+    known.set(handler, listener);
+    this.on(type, listener);
+  }
+  removeEventListener(type, handler) {
+    const listener = this.#handlers.get(type)?.get(handler);
+    if (!listener) return;
+    this.#handlers.get(type).delete(handler);
+    this.off(type, listener);
+  }
+  get onmessage() { return this.#onmessage; }
+  set onmessage(handler) {
+    const known = this.#onmessage;
+    this.#onmessage = typeof handler === 'function' ? handler : null;
+    if (known && !this.#onmessage) this.off('message', this.#deliver);
+    else if (!known && this.#onmessage) this.on('message', this.#deliver);
+  }
+  handle(handler) { this.onmessage = handler; }
+  get [Symbol.toStringTag]() { return 'EventTarget'; }
+}
+// The port of this class for a public one. A port whose peer is in the same
+// process has none yet, so both get one, with everything they already hold.
+const own = port => ports('own', port) ?? promote(port);
+function promote(port) {
+  const id = ports('new'), peer = ports('peer', port);
+  const made = [port, peer].map((shell, side) => {
+    const state = ports('state', shell);
+    return { shell, state, port: new MessagePort(id, side, 0, shell) };
+  });
+  made.forEach(({ shell, state: [started, closed, refed, unread, listeners], port }, side) => {
+    ports('bind', shell, port);
+    for (const message of unread) {
+      const sent = [];
+      ports('post', id, 1 - side, JSON.stringify(encode(message, null, sent)), sent);
+    }
+    for (let i = 0; i < listeners.length; i += 2) {
+      if (listeners[i + 1] === 'event') port.addEventListener('message', listeners[i]);
+      else if (listeners[i + 1] === 'handler') port.onmessage = listeners[i];
+      else port[listeners[i + 1]]('message', listeners[i]);
+    }
+    if (started) port.start();
+    if (refed) port.ref(); else port.unref();
+    if (closed) port.close();
+  });
+  return made[0].port;
+}
+function release(port, sent) {
+  const place = MessagePort.detach(own(port));
+  ports('retire', port);
+  sent.push(place[0], place[1]);
+  return place;
+}
+const shared = { receive: port => MessagePort.receive(own(port)), move(port, shell) { ports('bind', shell, new MessagePort(...release(port, []), shell)); } };
+
+let threads = 0;
+class Worker extends EventEmitter {
+  #child; #ended; #over = false; #stopped = false; #port; #streams = {};
+  constructor(filename, options) {
+    super();
+    options = { ...options };
+    for (const name of ['stdin', 'resourceLimits']) if (options[name]) unsupported(`The option '${name}'`);
+    if (options.execArgv?.length) unsupported("The option 'execArgv'");
+    if (typeof options.env === 'symbol') unsupported('SHARE_ENV');
+    if (options.env != null && typeof options.env !== 'object') throw expected('options.env', 'of type object or one of undefined, null, or worker_threads.SHARE_ENV', options.env);
+    if (options.argv != null && !Array.isArray(options.argv)) throw expected('options.argv', 'an instance of Array', options.argv);
+    let source;
+    if (options.eval) {
+      if (typeof filename !== 'string') throw coded(TypeError, 'ERR_INVALID_ARG_VALUE', "The property 'options.eval' must be false when 'filename' is not a string. Received true");
+      source = filename;
+      filename = '';
+    } else if (filename instanceof URL) filename = url.fileURLToPath(filename);
+    else if (typeof filename !== 'string') throw expected('filename', 'of type string or an instance of URL', filename);
+    else if (/^(data|blob|https?):/.test(filename)) unsupported('A script URL');
+    else if (BUN && filename.startsWith('file:')) filename = url.fileURLToPath(filename);
+    else if (!BUN && !/^(\/|\.\.?[\\/])/.test(filename)) {
+      throw coded(TypeError, 'ERR_WORKER_PATH', `The worker script or module filename must be an absolute path or a relative path starting with './' or '../'.${filename.startsWith('file://') ? ' Wrap file:// URLs with `new URL`.' : ''} Received "${filename}"`);
+    }
+    this.threadId = (note?.threadId ?? 0) * 1000 + ++threads;
+    this.threadName = options.name === undefined ? 'WorkerThread' : String(options.name);
+    this.resourceLimits = {};
+    this.stdin = null;
+    const sent = [], workerData = encode(options.workerData, options.transferList, sent);
+    const messages = ports('new'), output = ports('new');
+    this.#port = new MessagePort(messages, 0, 0);
+    this.#port.on('message', message => { if (!this.#stopped) this.emit('message', message); });
+    const written = new MessagePort(output, 0, 0);
+    written.on('message', ([name, chunk]) => this.#streams[name]?.push(chunk));
+    this.#port.unref();
+    written.unref();
+    const piped = ['stdout', 'stderr'].filter(name => options[name]);
+    for (const name of piped) this.#streams[name] = new Readable({ read() {} });
+    const text = JSON.stringify({ threadId: this.threadId, eval: source !== undefined, pid: process.pid, workerData, messages, output, piped });
+    this.#child = start(filename, options.argv ?? [], options.env, text, source, this.threadId);
+    ports('release', messages, output, [messages, 1, output, 1, ...sent], this.#child.pid);
+    this.#child.on('message', ([kind, data, extra]) => {
+      if (this.#stopped) return;
+      // What the worker sent before it failed comes first.
+      if (kind !== 'online') MessagePort.drain(this.#port);
+      if (kind === 'engine') host('unsupported', `Worker thread: ${data}`);
+      if (kind === 'online') this.emit('online');
+      else if (kind === 'syntax') this.emit('error', new SyntaxError(data));
+      else if (kind === 'missing') this.emit('error', coded(Error, 'MODULE_NOT_FOUND', data));
+      else {
+        const error = decode(data);
+        if (extra !== null && !BUN) error.code = decode(extra);
+        this.emit('error', error);
+      }
+    });
+    this.#child.on('error', error => this.emit('error', error));
+    this.#ended = new Promise(resolve => this.#child.on('close', (code, signal) => {
+      this.#over = true;
+      this.threadId = -1;
+      code = signal ? 1 : code;
+      if (signal && !this.#stopped) host('unsupported', `A worker thread was stopped by ${signal}`);
+      MessagePort.drain(this.#port);
+      MessagePort.drain(written);
+      this.#port.close();
+      written.close();
+      for (const name in this.#streams) this.#streams[name].push(null);
+      this.emit('exit', code);
+      resolve(code);
+    }));
+  }
+  postMessage(...args) {
+    if (args.length === 0) throw coded(TypeError, 'ERR_MISSING_ARGS', 'The "message" argument must be specified');
+    if (this.#over) {
+      if (BUN) throw new DOMException('Worker has been terminated', 'InvalidStateError');
+      return;
+    }
+    this.#port.postMessage(...args);
+  }
+  terminate() {
+    if (this.#over) return Promise.resolve(BUN ? 1 : undefined);
+    this.#stopped = true;
+    this.#child.kill('SIGKILL');
+    return this.#ended;
+  }
+  get stdout() { return this.#stream('stdout'); }
+  get stderr() { return this.#stream('stderr'); }
+  #stream(name) { return this.#streams[name] ?? unsupported(`The property '${name}' without the option '${name}: true'`); }
+  async [Symbol.asyncDispose]() { await this.terminate(); }
+  ref() { if (!this.#over) { this.#child.ref(); this.#child.channel?.ref(); } }
+  unref() { if (!this.#over) { this.#child.unref(); this.#child.channel?.unref(); } }
+}
+if (note === undefined) return { Worker, ...shared };
+
+// The other side, before the script of the worker starts.
+note = JSON.parse(note);
+const wire = new EventEmitter();
+connect(wire, notify => host('attach', notify), () => {});
+wire.channel.unref();
+for (const name of ['stdout', 'stderr']) {
+  const original = process[name], piped = note.piped.includes(name);
+  const stream = new Writable({
+    decodeStrings: false,
+    write(chunk, encoding, done) { stream._writev([{ chunk, encoding }], done); },
+  });
+  // Packages replace this one to catch the output.
+  stream._writev = (chunks, done) => {
+    for (let { chunk, encoding } of chunks) {
+      if (typeof chunk === 'string' && !/^utf-?8$/i.test(encoding)) chunk = Buffer.from(chunk, encoding);
+      if (!piped) original.write(chunk);
+      // The two strings of a text need no walk through encode().
+      else ports('post', note.output, 1, JSON.stringify(typeof chunk === 'string' ? ['array', [name, chunk]] : encode([name, chunk], null)), []);
+    }
+    done();
+  };
+  Object.defineProperty(process, name, { value: stream, enumerable: true, configurable: true, writable: true });
+}
+process.pid = note.pid;
+if (note.eval) process.argv[1] = '[worker eval]';
+wire.send(['online']);
+return {
+  Worker, ...shared, isMainThread: false, threadId: note.threadId, parentPort: new MessagePort(note.messages, 1, 0), workerData: decode(note.workerData),
+  fail(error) {
+    let data;
+    try { data = encode(error); } catch { data = encode(new Error(String(error))); }
+    let code = null;
+    try { if (error instanceof Error && error.code !== undefined) code = encode(error.code); } catch {}
+    wire.send(['error', data, code]);
+  },
+};
+"#
+
+// note is what a worker got from its parent. The main thread has none.
+fn Machine.worker_module(mut vm: Machine, p: Program, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.offline.modules.get_cloned("node.worker") is .Some(module) { return module }
+    let child = vm.child_module(p, line)?
+    let names: Vec<str> = ["DOMException", "MessageEvent", "Event"]
+    let factory = vm.engine_script(p, "node:worker_threads", "BUN, note, host, ports, inner, EventEmitter, Readable, Writable, Buffer, process, url, globals, Port, DOMException, MessageEvent, Event", WORKER_THREADS_JS, line)?
+    let args: Vec<Value> = [boolean(vm.bun_host), if vm.children.worker.is_empty() { Value {} } else { string(vm.children.worker) },
+        builtin("node.child.host"), builtin("node.port.host"), vm.member(child, "inner", line)?, vm.events_module(line)?, vm.stream_constructor("node.Readable", line)?,
+        vm.stream_constructor("node.Writable", line)?, builtin("Buffer"), vm.process.clone(), builtin("node.url"), vm.read(0, "globalThis", line)?, builtin("offline.MessagePort")]
+    for name in names { args.push(vm.read(0, name, line)?) }
+    let module = vm.call(p, factory, args, line)?
+    vm.offline.modules.insert("node.worker", module.clone())
+    vm.escaped = true
+    module
+}

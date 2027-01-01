@@ -71,6 +71,53 @@ fn Machine.regexp_read(mut vm: Machine, p: Program, receiver: Value, key: str, l
     vm.read_member(p, receiver, key, line)?
 }
 
+// Nobody has replaced a flag getter.
+priv fn Machine.regexp_getters(vm: Machine) -> bool {
+    let proto = vm.heap[vm.regexp_proto.index]
+    for field in ["hasIndices", "global", "ignoreCase", "multiline", "dotAll", "unicode", "unicodeSets", "sticky", "flags"] {
+        let prop = proto.properties[proto.property(field) ?? return false]
+        if !prop.accessor || prop.value.kind != Kind.Builtin || !prop.value.text.starts_with("RegExp.get.") ||
+            prop.value.text["RegExp.get.".len()..prop.value.text.len()] != field { return false }
+    }
+    true
+}
+
+// Nobody has changed how expressions replace.
+fn Machine.regexp_replaces(vm: Machine) -> bool {
+    let proto = vm.heap[vm.regexp_proto.index]
+    if !vm.regexp_methods() || !vm.regexp_getters() { return false }
+    let symbol = protocol_symbol("replace") ?? return false
+    for prop in proto.properties {
+        if names_symbol(prop.name, symbol.index) { return !prop.accessor && prop.value.kind == Kind.Builtin && prop.value.text == "RegExp.symbol.replace" }
+    }
+    false
+}
+
+// The flags of a regular expression whose getters nobody has replaced.
+priv fn Machine.regexp_plain_flags(vm: Machine, re: Value) -> Option<str> {
+    if re.kind != Kind.Pattern { return .None }
+    let record = vm.heap[re.index]
+    if record.prototype != vm.regexp_proto.index || record.properties.len() != 1 { return .None }
+    if !vm.regexp_getters() { return .None }
+    let flags = if record.keys.is_empty() { re.flags } else { record.keys[0].flags }
+    let out = ""
+    if flags.has_indices { out.push("d") }
+    if flags.global { out.push("g") }
+    if flags.ignore_case { out.push("i") }
+    if flags.multiline { out.push("m") }
+    if flags.dot_all { out.push("s") }
+    if flags.unicode && !flags.sets { out.push("u") }
+    if flags.sets { out.push("v") }
+    if flags.sticky { out.push("y") }
+    .Some(out)
+}
+
+fn Machine.regexp_flags(mut vm: Machine, p: Program, re: Value, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.regexp_plain_flags(re) is .Some(flags) { return flags }
+    let raw = vm.regexp_read(p, re, "flags", line)?
+    vm.regexp_text(p, raw, line)?
+}
+
 priv fn Machine.regexp_get(mut vm: Machine, p: Program, receiver: Value, key: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if regexp_static(key) {
         if vm.experimental && !receiver.same(realm_builtin("RegExp", vm.realm), true) { fail vm.node_error(line, "", "Invalid RegExp static getter receiver")? }
@@ -79,6 +126,7 @@ priv fn Machine.regexp_get(mut vm: Machine, p: Program, receiver: Value, key: st
     if key == "species" { return receiver.clone() }
     // flags is intentionally generic and observes ordinary getters in order.
     if key == "flags" && receiver.object_like() {
+        if vm.regexp_plain_flags(receiver) is .Some(flags) { return string(flags) }
         let result = ""
         let i = 0u64
         for field in ["hasIndices", "global", "ignoreCase", "multiline", "dotAll", "unicode", "unicodeSets", "sticky"] {
@@ -214,11 +262,13 @@ priv fn Machine.regexp_builtin_exec(mut vm: Machine, p: Program, re: Value, subj
 }
 
 fn Machine.regexp_exec(mut vm: Machine, p: Program, re: Value, subject: Value, line: u64, test_only: bool = false) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let exec = vm.regexp_read(p, re, "exec", line)?
-    if exec.host_callable() && !(exec.kind == Kind.Builtin && exec.text == "RegExp.exec") {
-        let result = vm.call(p, exec, [subject.clone()], line, false, re)?
-        if result.kind != Kind.Null && !result.object_like() { fail vm.node_error(line, "", "RegExp exec must return an object or null")? }
-        return result
+    if re.kind != Kind.Pattern || !vm.regexp_native_exec(re, line)? {
+        let exec = vm.regexp_read(p, re, "exec", line)?
+        if exec.host_callable() && !(exec.kind == Kind.Builtin && exec.text == "RegExp.exec") {
+            let result = vm.call(p, exec, [subject.clone()], line, false, re)?
+            if result.kind != Kind.Null && !result.object_like() { fail vm.node_error(line, "", "RegExp exec must return an object or null")? }
+            return result
+        }
     }
     if vm.wrapper_storage(re) is .Some(data) && data.kind == Kind.Pattern {
         return vm.regexp_builtin_exec(p, data, subject, line)?
@@ -256,8 +306,7 @@ fn Machine.regexp_advance(mut vm: Machine, p: Program, re: Value, text: str, uni
 }
 
 priv fn Machine.regexp_match(mut vm: Machine, p: Program, re: Value, subject: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
-    let raw = vm.regexp_read(p, re, "flags", line)?
-    let flags = vm.regexp_text(p, raw, line)?
+    let flags = vm.regexp_flags(p, re, line)?
     if !flags.contains("g") { return vm.regexp_exec(p, re, subject, line)? }
     let unicode = flags.contains("u") || flags.contains("v")
     let matcher = vm.regexp_matcher(re)
@@ -294,6 +343,20 @@ fn Machine.regexp_native_scan(vm: Machine, re: Value, flags: str, line: u64) -> 
     vm.regexp_native_exec(re, line)?
 }
 
+fn Machine.regexp_untouched(vm: Machine, re: Value) -> bool {
+    vm.heap[re.index].prototype == vm.regexp_proto.index && vm.heap[re.index].properties.len() == 1 && re.realm == vm.realm
+}
+
+// Nobody has replaced test or exec for all expressions.
+fn Machine.regexp_methods(vm: Machine) -> bool {
+    let proto = vm.heap[vm.regexp_proto.index]
+    for name in ["test", "exec"] {
+        let prop = proto.properties[proto.property(name) ?? return false]
+        if prop.accessor || prop.value.kind != Kind.Builtin || prop.value.text != (if name == "test" { "RegExp.test" } else { "RegExp.exec" }) { return false }
+    }
+    true
+}
+
 priv fn Machine.regexp_native_exec(vm: Machine, re: Value, line: u64) -> bool fails { Issue } {
     let .Some(at) = vm.lookup_property(re.index, "exec", line)? else { return false }
     let prop = vm.heap[at.0].properties[at.1]
@@ -312,8 +375,7 @@ priv fn Machine.regexp_species_operation(mut vm: Machine, p: Program, re: Value,
             fail vm.node_error(line, "", "RegExp species is not a constructor")?
         }
     }
-    let raw = vm.regexp_read(p, re, "flags", line)?
-    let flags = vm.regexp_text(p, raw, line)?
+    let flags = vm.regexp_flags(p, re, line)?
     if split && !flags.contains("y") { flags.push("y") }
     let intrinsic = species.nullish() || (species.kind == Kind.Builtin && species.text == "RegExp")
     let matcher = if intrinsic {

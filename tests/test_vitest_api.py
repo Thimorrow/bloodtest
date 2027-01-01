@@ -848,7 +848,7 @@ class VitestAPI(unittest.TestCase):
                 proc = subprocess.run([BIN, "--native", "--json", "a.spec.ts"], cwd=root, env={"PATH": ""},
                                       capture_output=True, text=True, timeout=20, check=False)
                 report = json.loads(proc.stdout)
-                self.assertEqual((report["passed"], report["failed"]), (1, 0), report)
+                self.assertEqual((report["passed"], report["failed"], proc.returncode), (1, 0, 0), report)
 
     @unittest.skipUnless(RUNNERS and NODE, "set BLOODTEST_RUNNERS to an npm project with Vitest 5.1")
     def test_vitest_agrees(self):

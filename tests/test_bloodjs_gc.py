@@ -110,6 +110,20 @@ test("only the newest is live", () => {
 });
 """, 2)
 
+    def test_calls_inside_one_expression(self):
+        # The whole recursion runs inside a single statement of the test.
+        self.passes("""
+const tree = (n) => {
+    if (n > 0) return [...tree(n - 1).slice(-1), ...tree(n - 1).slice(-1)];
+    const rows = [];
+    for (let i = 0; i < 3000; i++) rows.push({ i, text: "row" + i, next: { i } });
+    return rows;
+};
+test("recursion", () => {
+    expect(tree(11)).toEqual([{ i: 2999, text: "row2999", next: { i: 2999 } }, { i: 2999, text: "row2999", next: { i: 2999 } }]);
+});
+""")
+
     def test_errors_and_function_properties(self):
         # Both keep their fields in identity tables beside the heap.
         self.passes("""
@@ -283,13 +297,13 @@ for (let t = 0; t < 60; t++) test("t" + t, () => {
 
     def test_retained_values_still_exhaust_the_budget(self):
         cases = {
-            "strings": 'const keep = []; for (let i = 0; i < 100000; i++) keep.push("x".repeat(10000));',
-            "objects": "const keep = []; for (let i = 0; i < 300000; i++) keep.push({ i });",
-            "closures": "const keep = []; for (let i = 0; i < 300000; i++) keep.push(() => i);",
-            "map": "const keep = new Map(); for (let i = 0; i < 300000; i++) keep.set(i, { i });",
-            "linked": "let keep = null; for (let i = 0; i < 300000; i++) keep = { keep };",
-            "weak keys": "const wm = new WeakMap(), k = {}; for (let i = 0; i < 300000; i++) wm.set(k, { prev: wm.get(k) });",
-            "buffers": "const keep = []; for (let i = 0; i < 100000; i++) keep.push(new Uint8Array(10000));",
+            "strings": 'const keep = []; for (let i = 0; i < 1000000; i++) keep.push("x".repeat(10000));',
+            "objects": "const keep = []; for (let i = 0; i < 10000000; i++) keep.push({ i });",
+            "closures": "const keep = []; for (let i = 0; i < 10000000; i++) keep.push(() => i);",
+            "map": "const keep = new Map(); for (let i = 0; i < 10000000; i++) keep.set(i, { i });",
+            "linked": "let keep = null; for (let i = 0; i < 10000000; i++) keep = { keep };",
+            "weak keys": "const wm = new WeakMap(), k = {}; for (let i = 0; i < 10000000; i++) wm.set(k, { prev: wm.get(k) });",
+            "buffers": "const keep = []; for (let i = 0; i < 1000000; i++) keep.push(new Uint8Array(10000));",
         }
         for name, body in cases.items():
             with self.subTest(name):
@@ -300,7 +314,16 @@ for (let t = 0; t < 60; t++) test("t" + t, () => {
         self.exhausts("""
 test("mixed", () => {
     const keep = [];
-    for (let i = 0; i < 100000; i++) { "y".repeat(5000); keep.push("x".repeat(5000)); }
+    for (let i = 0; i < 1000000; i++) { "y".repeat(5000); keep.push("x".repeat(5000)); }
+});
+""")
+
+    def test_a_test_can_hold_more_than_its_budget_from_the_reserve(self):
+        self.passes("""
+test("large", () => {
+    const keep = [];
+    for (let i = 0; i < 8000; i++) keep.push("x".repeat(100000));
+    expect(keep.length).toBe(8000);
 });
 """)
 
@@ -316,12 +339,12 @@ test("native", () => {
 test("report", () => { throw new Error("calls:" + calls); });
 """)
         calls = int(re.search(r"calls:(\d+)", report["errors"][1])[1])
-        self.assertLess(calls * 80000, 16777216 + 80000)
+        self.assertLess(calls * 80000, 2 * 536870912 + 80000)
 
     def test_retention_across_tests(self):
         report = self.exhausts("""
 const all = [];
-for (let t = 0; t < 40; t++) test("t" + t, () => { for (let i = 0; i < 10000; i++) all.push({ i }); });
+for (let t = 0; t < 40; t++) test("t" + t, () => { for (let i = 0; i < 800000; i++) all.push({ i }); });
 """)
         self.assertLess(report["passed"], 12)
 

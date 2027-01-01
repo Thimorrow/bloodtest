@@ -457,7 +457,7 @@ class TransformStream(unittest.TestCase):
                 for (let i=0; i<4097; i++) w.write(i);
             });
         """)
-        self.check(path, passed=0, errors=["recursion limit", "recursion limit",
+        self.check(path, passed=0, errors=["Too many pending timers", "recursion limit",
                                           "pending read limit", "queue limit"])
 
     def test_no_fake_progress_or_swallowed_capability_errors(self):

@@ -57,25 +57,21 @@ class SourceLimits(unittest.TestCase):
             self.check_cli("Module graph too large at", "depth limit=64", large=large)
         (self.directory / "62.mjs").write_text("export {};")
         self.check_cli()
-        for i in range(513):
-            (self.directory / f"{i}.mjs").write_text("export {};")
-        imports = "".join(f'import "./{i}.mjs";\n' for i in range(513))
-        self.entry.write_text(imports + TEST)
-        self.check_cli("Module graph too large at", "modules limit=512")
-        self.entry.write_text('import "./0.mjs";\n' + TEST)
-        self.check_cli()
 
     def test_wide_large_graph_counts_the_entry_and_deduplicates(self):
         for i in range(8192):
             (self.directory / f"part{i}.mjs").write_text("export {};")
         imports = "".join(f'import "./part{i}.mjs";\n' for i in range(8191))
         self.entry.write_text(imports + 'import "./part0.mjs";\n' + TEST)
+        self.check_cli()
         self.check_cli(large=True)
         self.entry.write_text(imports + 'import "./part8191.mjs";\n' + TEST)
-        self.check_cli("Module graph too large", "modules limit=8192", large=True)
+        for large in (False, True):
+            self.check_cli("Module graph too large", "modules limit=8192", large=large)
 
     def test_graph_bytes_charge_each_dependency_once(self):
-        for large, count in [(False, 4), (True, 32)]:
+        count = 32
+        for large in (False, True):
             # Exercise each profile at exactly its cap and one byte over.
             limit = count * 2 * MIB
             imports = "".join(f'import "./{i}.mjs";\n' for i in range(count))
@@ -88,8 +84,6 @@ class SourceLimits(unittest.TestCase):
             with path.open("a") as out:
                 out.write(" ")
             self.check_cli("Module graph too large at", f"graph-bytes limit={limit}", large=large)
-            if not large:
-                self.check_cli(large=True)
             path.write_text("export {};")
             self.check_cli(large=large)
 
@@ -97,22 +91,25 @@ class SourceLimits(unittest.TestCase):
         self.entry.write_text('import "./table.js";\n' + TEST)
         path = self.directory / "table.js"
         path.write_text("//" + "x" * (12 * MIB - 2))
+        self.check_cli()
         self.check_cli(large=True)
         with path.open("a") as out:
             out.write("!")
-        self.check_cli("12 MiB maximum per source", "source-bytes limit=12582912", large=True)
+        for large in (False, True):
+            self.check_cli("12 MiB maximum per source", "source-bytes limit=12582912", large=large)
 
     def test_graph_nodes_and_per_source_parse_bound(self):
-        self.entry.write_text("".join(f'import "./{i}.mjs";\n' for i in range(3)) + TEST)
-        for i in range(3):
+        self.entry.write_text("".join(f'import "./{i}.mjs";\n' for i in range(24)) + TEST)
+        for i in range(24):
             path = self.directory / f"{i}.mjs"
             path.write_text("export default [" + "0," * 170000 + "1];")
-        self.check_cli("Program too large", "graph-nodes limit=500000")
-        self.entry.write_text('import "./2.mjs";\n' + TEST)
+        self.check_cli("Program too large", "graph-nodes limit=4000000")
+        self.entry.write_text('import "./23.mjs";\n' + TEST)
         path.write_text("export default [" + "0," * 250000 + "1];")
-        self.check_cli("Program too complex")
+        self.check_cli()
         path.write_text("export default [" + "0," * 2000000 + "1];")
-        self.check_cli("Program too complex", large=True)
+        for large in (False, True):
+            self.check_cli("Program too complex", large=large)
         path.write_text("export default [1];")
         self.check_cli()
 
@@ -148,10 +145,10 @@ class SourceLimits(unittest.TestCase):
         return table
 
     def test_source_boundary_fault_and_repair(self):
-        table = self.generated_table(2 * MIB)
+        table = self.generated_table(12 * MIB)
         with table.open("a") as out:
             out.write(" ")
-        self.check_cli("2 MiB maximum per source", "source-bytes limit=2097152")
+        self.check_cli("12 MiB maximum per source", "source-bytes limit=12582912")
         table.write_bytes(table.read_bytes()[:-1])
         self.check_cli()
 
@@ -163,7 +160,10 @@ class SourceLimits(unittest.TestCase):
         self.entry.write_text('import data from "./data.cjs";\n' + TEST)
         child = self.directory / "data.cjs"
         child.write_text('module.exports = "' + ("x" * (2*MIB)) + '";')
-        self.check_cli("2 MiB maximum per source", "source-bytes limit=2097152")
+        self.check_cli()
         self.check_cli(large=True)
+        child.write_text('module.exports = "' + ("x" * (12*MIB)) + '";')
+        self.check_cli("12 MiB maximum per source", "source-bytes limit=12582912")
         child.write_text('//' + ('x,' * (2 * MIB + 1)))
-        self.check_cli("source-density", large=True)
+        for large in (False, True):
+            self.check_cli("source-density", large=large)

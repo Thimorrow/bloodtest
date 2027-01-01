@@ -60,16 +60,16 @@ class TsDeepDepth(unittest.TestCase):
             self.assertIn(message, " ".join(report["errors"]))
 
     def test_default_non_large_depth_unchanged(self):
-        # Default mode still charges nested argument calls toward vm.depth (160).
+        # Default mode bounds nested argument calls like direct ones.
         self.run_bloodjs("""
             function id(v) { return v; }
             function parse(n) { return n === 0 ? 1 : id(parse(n - 1)); }
-            test("default nested args capped", () => { expect(parse(70)).toBe(1); });
+            test("default nested args capped", () => { expect(parse(100000)).toBe(1); });
         """, passed=0, failed=1, large=False, message="recursion limit")
 
         self.run_bloodjs("""
             function f(n) { return n === 0 ? 0 : f(n - 1); }
-            test("default 190 direct capped", () => { expect(f(190)).toBe(0); });
+            test("default direct capped", () => { expect(f(100000)).toBe(0); });
         """, passed=0, failed=1, large=False, message="recursion limit")
 
     def test_large_ts_parser_depth_patterns_match_node(self):
@@ -158,14 +158,14 @@ class TsDeepDepth(unittest.TestCase):
     def test_large_unbounded_recursion_parallel_fails_cleanly(self):
         cases = [
             ("direct", "function f() { return f(); } test('t', () => { f(); });", "recursion limit"),
-            ("nested_args", "function w(x) { return x; } function f(n) { return n === 0 ? 0 : w(w(f(n - 1))); } test('t', () => { f(500); });", "recursion limit"),
-            ("nested_args3", "function w(x) { return x; } function f(n) { return n === 0 ? 0 : w(w(w(f(n - 1)))); } test('t', () => { f(500); });", "recursion limit"),
-            ("call", "function f() { return f.call(null); } test('t', () => { f(); });", "Function call recursion limit exceeded"),
-            ("reflect", "function f() { return Reflect.apply(f, null, []); } test('t', () => { f(); });", "Reflect.apply recursion limit exceeded"),
-            ("bind", "function f() { return f.bind(null)(); } test('t', () => { f(); });", "Function call recursion limit exceeded"),
+            ("nested_args", "function w(x) { return x; } function f(n) { return n === 0 ? 0 : w(w(f(n - 1))); } test('t', () => { f(100000); });", "recursion limit"),
+            ("nested_args3", "function w(x) { return x; } function f(n) { return n === 0 ? 0 : w(w(w(f(n - 1)))); } test('t', () => { f(100000); });", "recursion limit"),
+            ("call", "function f() { return f.call(null); } test('t', () => { f(); });", "recursion limit exceeded"),
+            ("reflect", "function f() { return Reflect.apply(f, null, []); } test('t', () => { f(); });", "recursion limit exceeded"),
+            ("bind", "function f() { return f.bind(null)(); } test('t', () => { f(); });", "recursion limit exceeded"),
             ("setter", "const o = { set x(v) { this.x = v; } }; test('t', () => { o.x = 1; });", "recursion limit"),
             ("to_primitive", "const o = { [Symbol.toPrimitive]() { return o + 0; } }; test('t', () => { o + 0; });", "recursion limit"),
-            ("proxy_apply", "const p = new Proxy(() => {}, { apply() { return p(); } }); test('t', () => { p(); });", "Proxy recursion limit exceeded"),
+            ("proxy_apply", "const p = new Proxy(() => {}, { apply() { return p(); } }); test('t', () => { p(); });", "recursion limit exceeded"),
             ("class_ctor", "class A { constructor() { new A(); } } test('t', () => { new A(); });", "recursion limit"),
         ]
         for label, src, expected in cases:

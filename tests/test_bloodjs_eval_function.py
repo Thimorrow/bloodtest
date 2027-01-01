@@ -119,7 +119,7 @@ class DynamicCode(unittest.TestCase):
             (Path(root) / name).write_text(source, encoding="utf-8")
             result = subprocess.run([str(BLOODJS), "--test", "--json", *flags, name], cwd=root,
                                     env={"PATH": "", "HOME": root}, text=True, capture_output=True, timeout=60, check=False)
-        self.assertIn(result.returncode, (0, 1), result.stderr[-600:])
+        self.assertEqual(result.returncode, 0, (result.stdout[-600:], result.stderr[-600:]))
         report = json.loads(result.stdout)
         self.assertEqual((report["passed"], report["failed"]), (count, 0), report["errors"][:3])
 
@@ -360,16 +360,18 @@ class DynamicCode(unittest.TestCase):
             'const keep = []; for (;;) keep.push(new Function("a", "return a + 1"))': "allocation limit exceeded",
             'const keep = []; for (;;) keep.push(eval("() => 1"))': "allocation limit exceeded",
             'eval("x;".repeat(9000000))': "allocation limit exceeded",
-            'function f() { return eval("f()") } f()': "recursion limit exceeded",
-            'const f = new Function("g", "return g(g)"); f(f)': "recursion limit exceeded",
-            'const f = new Function("g", "return g()"); const g = () => f(g); g()': "recursion limit exceeded",
-            'function f() { eval("{".repeat(90) + "f()" + "}".repeat(90)) } f()': "recursion limit exceeded",
             'eval("(".repeat(500) + "1" + ")".repeat(500))': "nesting limit reached",
             'eval("1+".repeat(200000) + "1")': "Program too complex",
-            """eval("import('./x.js')")""": "Unsupported import() in dynamic code",
-            """new Function("return import('./x.js')")""": "Unsupported import() in dynamic code",
+            """require("node:vm").runInThisContext(`new Function("return import('./x.js')")`)()""": "Unsupported import() in dynamic code",
         })
-        # Test files run on worker threads, whose native stacks are smaller.
+        # Recursion is the one limit a script may catch, as in Node.
+        for body in ('function f() { return eval("f()") } f()', 'const f = new Function("g", "return g(g)"); f(f)',
+                     'const f = new Function("g", "return g()"); const g = () => f(g); g()',
+                     'function f() { eval("{".repeat(90) + "f()" + "}".repeat(90)) } f()'):
+            with self.subTest(body):
+                result = run_script(BLOODJS, f"try {{ {body} }} catch (e) {{ console.log(e instanceof RangeError, e.message); }}")
+                self.assertEqual((result.returncode, result.stdout), (0, "true Maximum call stack size exceeded\n"), result.stderr[-600:])
+        # Deep syntax and deep calls share one native stack.
         for flags in ([], ["--large"]):
             with self.subTest(flags=flags), tempfile.TemporaryDirectory(prefix="bloodjs-eval-") as root:
                 names = []
@@ -379,16 +381,101 @@ class DynamicCode(unittest.TestCase):
                         (Path(root) / names[-1]).write_text(f"""import {{ test }} from "vitest";
 const source = "{start}".repeat(45) + "nest()" + "}}".repeat(45);
 function nest() {{ {run}; }}
-test("nested", () => {{ try {{ nest(); }} catch {{}} }});
+test("nested", () => {{ nest(); }});
 """, encoding="utf-8")
                 result = subprocess.run([str(BLOODJS), "--test", "--json", *flags, *names], cwd=root,
                                         env={"PATH": "", "HOME": root}, text=True, capture_output=True, timeout=60, check=False)
                 self.assertEqual(result.returncode, 1, result.stderr[-600:])
                 report = json.loads(result.stdout)
                 self.assertEqual((report["passed"], report["failed"]), (0, 4))
-                self.assertIn("limit", report["errors"][0])
+                self.assertRegex(report["errors"][0], "limit|Maximum call stack size exceeded")
 
     # Function constructors
+
+    def test_import_resolves_against_the_file_that_created_the_code(self):
+        files = {
+            "main.mjs": """
+                import load, { literal, nested, late } from "./deep/load.cjs";
+                const show = async work => { try { console.log((await work()).default); } catch (e) { console.log(e.name, e.code); } };
+                await show(() => load("./value.mjs"));
+                await show(() => load("node:path").then(m => ({ default: m.basename("a/b") })));
+                await show(() => load("pack"));
+                await show(() => load("./missing.mjs"));
+                await show(literal);
+                await show(nested);
+                await show(() => late());
+                await show(() => eval("import('./value.mjs')"));
+                await show(() => (0, eval)("import('./value.mjs')"));
+                await show(async () => await new Function("a", "return (async () => ({ default: (await import(a)).default + '!' }))()")("./value.mjs"));
+                const twice = new Function("return import('./value.mjs')");
+                console.log(await twice() === await import("./value.mjs"));
+            """,
+            "value.mjs": "export default 'top';",
+            "deep/value.mjs": "export default 'deep';",
+            "deep/node_modules/pack/package.json": '{ "exports": { "import": "./esm.mjs", "require": "./cjs.cjs" } }',
+            "deep/node_modules/pack/esm.mjs": "export default 'pack for import';",
+            "deep/node_modules/pack/cjs.cjs": "module.exports = 'pack for require';",
+            "deep/load.cjs": """
+                module.exports = new Function("path", "return import(path)");
+                module.exports.literal = () => eval("import('./value.mjs')");
+                module.exports.nested = () => new Function("return new Function('return import(\\"./value.mjs\\")')()")();
+                module.exports.late = async () => { await null; return eval("(async () => await import('./value.mjs'))()"); };
+            """,
+        }
+        with tempfile.TemporaryDirectory(prefix="bloodjs-eval-") as root:
+            for name, text in files.items():
+                path = Path(root) / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            results = [subprocess.run([str(binary), "main.mjs"], cwd=root, env={"PATH": "", "HOME": root}, text=True,
+                                      capture_output=True, timeout=60, check=False) for binary in (BLOODJS, NODE)]
+        for result in results:
+            self.assertEqual((result.returncode, result.stdout), (0, "\n".join([
+                "deep", "b", "pack for import", "Error ERR_MODULE_NOT_FOUND", "deep", "deep", "deep", "top", "top", "top!", "true", ""])),
+                result.stderr[-600:])
+
+    def test_interop_probes_of_built_in_modules(self):
+        source = """
+            for (const name of ["path", "fs", "fs/promises", "os", "util", "events", "crypto", "child_process", "http", "zlib"]) {
+                const m = require(name);
+                Promise.resolve(m).then(v => console.log(name, v === m, [m.then, m.__esModule, m.toJSON, m.$$typeof, m.nodeType].join()));
+            }
+        """
+        results = [run_script(binary, source) for binary in filter(None, (BLOODJS, NODE))]
+        for result in results:
+            self.assertEqual((result.returncode, result.stdout.count(" true ,,,,\n")), (0, 10), result.stderr[-600:])
+
+    def test_output_before_an_uncaught_error_stays(self):
+        for binary in filter(None, (BLOODJS, NODE)):
+            for body in ("undefined();", "setTimeout(() => { throw new Error('late'); });", "Promise.reject(new Error('lost'));"):
+                with self.subTest(binary=binary, body=body):
+                    result = run_script(binary, "console.log('first'); " + body)
+                    self.assertEqual((result.returncode, result.stdout), (1, "first\n"), result.stderr[-600:])
+
+    def test_computed_import_of_built_in_modules(self):
+        # Some names that Node exports for each module.
+        names = {"path": ["join", "sep"], "node:fs": ["readFileSync", "promises"], "fs/promises": ["readFile", "mkdir"], "os": ["tmpdir", "EOL"],
+                 "util": ["inspect", "promisify"], "events": ["EventEmitter", "once"], "stream": ["Readable", "pipeline"],
+                 "url": ["URL", "fileURLToPath"], "assert": ["equal", "deepStrictEqual"], "child_process": ["spawn", "execFileSync"], "module": ["createRequire"],
+                 "timers/promises": ["setTimeout", "setImmediate"], "worker_threads": ["Worker", "isMainThread"],
+                 "zlib": ["gzipSync", "constants"], "http": ["createServer", "request"], "buffer": ["Buffer", "Blob"],
+                 "process": ["cwd", "env"], "vm": ["Script", "runInContext"], "async_hooks": ["AsyncLocalStorage"]}
+        source = f"""
+            import {{ createRequire }} from "node:module";
+            const require = createRequire(import.meta.url);
+            for (const [name, exports] of Object.entries({json.dumps(names)})) {{
+                const m = await import(name), other = await import(name.startsWith("node:") ? name.slice(5) : "node:" + name);
+                console.log(name, m[Symbol.toStringTag], m === other, m.default === require(name),
+                    Object.keys(m).every(k => k === "module.exports" || k === "default" || m[k] === m.default[k]),
+                    exports.filter(k => !Object.keys(m).includes(k) || m[k] === undefined).join() || "complete");
+            }}
+            const {{ basename }} = await import(names());
+            console.log(basename("a/b"));
+            function names() {{ return "node:path"; }}
+        """
+        for binary in filter(None, (BLOODJS, NODE)):
+            result = run_script(binary, source, "case.mjs")
+            self.assertEqual((result.returncode, result.stdout), (0, "".join(f"{n} Module true true true complete\n" for n in names) + "b\n"), result.stderr[-600:])
 
     def test_function_constructor(self):
         self.compare({

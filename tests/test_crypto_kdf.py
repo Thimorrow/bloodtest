@@ -47,7 +47,7 @@ class CryptoReference:
                 timeout=timeout, check=False, env={"PATH": ""},
             )
         report = json.loads(proc.stdout)
-        self.assertEqual((report["passed"], report["failed"], report["errors"]), (passed, 0, []), report)
+        self.assertEqual((report["passed"], report["failed"], report["errors"], proc.returncode), (passed, 0, [], 0), report)
         self.assertEqual(report["engine"], "blood")
         return [line.split(" > ", 1)[1] for line in report["logs"]]
 
@@ -344,7 +344,7 @@ class CryptoKDF(CryptoReference, unittest.TestCase):
             """)
             proc = subprocess.run([BIN, "--native", "--json"], cwd=root, capture_output=True, text=True, timeout=60)
         report = json.loads(proc.stdout)
-        self.assertEqual((report["passed"], report["failed"]), (2, 0), report)
+        self.assertEqual((report["passed"], report["failed"], proc.returncode), (2, 0, 0), report)
         times = {"slow": [], "fast": []}
         for line in report["logs"]:
             name, origin, now = line.split(" > ", 1)[1].split()

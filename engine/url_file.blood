@@ -30,6 +30,12 @@ fn Machine.module_meta(mut vm: Machine, p: Program, index: u64) -> Value needs {
         vm.charge(path.len() + dir.len(), 0)?
         data.append_field("dirname", string(dir))
         data.append_field("filename", string(path))
+        if p.bun_globals {
+            vm.charge(path.len() * 2 + dir.len(), 0)?
+            data.append_field("file", string(std.path.file_name(path) ?? ""))
+            data.append_field("path", string(path))
+            data.append_field("dir", string(dir))
+        }
     }
     if m.meta.main { data.append_field("main", boolean(p.is_main(m)?)) }
     // Keep the defining module on the callable, independent of both its
@@ -42,7 +48,14 @@ fn Machine.module_meta(mut vm: Machine, p: Program, index: u64) -> Value needs {
         vm.charge(href.len(), 0)?
         data.append_field("url", string(href))
     }
-    if vm.vite_env.kind == Kind.Object { data.append_field("env", vm.vite_env.clone()) }
+    // Node loads installed packages itself, without Vite's additions.
+    if vm.vite_env.kind == Kind.Object { if !m.path.contains("/node_modules/") { data.append_field("env", vm.vite_env.clone()) } }
+    else if p.bun_globals {
+        // Bun exposes a distinct view onto the same environment variables.
+        let env = vm.member(vm.process, "env", 0)?
+        env.text = "bun.env"
+        data.append_field("env", env)
+    }
     vm.dictionary(move data, 0)?
 }
 
@@ -54,6 +67,17 @@ priv fn Machine.file_options(vm: Machine, args: Vec<Value>, line: u64) fails { I
     let windows = vm.member(args[1], "windows", line)?
     if windows.nullish() || (windows.kind == Kind.Boolean && !windows.truth()) { return }
     fail Issue { line, message: "Only POSIX file URL paths are supported" }
+}
+
+// A DOM environment has a URL class of its own. Node therefore takes every
+// object with the parts of a URL for one, except the result of url.parse().
+fn Machine.foreign_url(mut vm: Machine, p: Program, input: Value, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let href = vm.read_member(p, input, "href", line)?
+    if href.kind != Kind.String || href.text.is_empty() || !vm.read_member(p, input, "protocol", line)?.truth() { return .None }
+    for key in ["auth", "path"] {
+        if vm.read_member(p, input, key, line)?.kind != Kind.Undefined { return .None }
+    }
+    .Some(vm.construct(builtin("URL"), [href], line)?)
 }
 
 fn Machine.file_path(mut vm: Machine, input: Value, line: u64) -> str fails { Issue } {
@@ -91,7 +115,7 @@ fn Machine.file_url_call(mut vm: Machine, name: str, args: Vec<Value>, line: u64
         fail vm.node_error(line, "ERR_INVALID_ARG_TYPE", "The \"path\" argument must be of type string")?
     }
     vm.spend_steps(input.text.len(), line)?
-    let path = posix_absolute(input.text, line)?
+    let path = vm.absolute(input.text, line)?
     if input.text.ends_with("/") && path != "/" { path.push("/") }
     let url = try { std.url.parse(file_href(path))? } catch {
         std.Malformed { .. } => fail vm.node_error(line, "ERR_INVALID_URL", "Invalid URL")?,
@@ -100,18 +124,30 @@ fn Machine.file_url_call(mut vm: Machine, name: str, args: Vec<Value>, line: u64
 }
 
 // Node 24 bare builtin names. Resolution is independent of which modules
-// the VM can execute. Prefix-only names (node:test, etc.) are URLs already.
-priv fn bare_builtin(spec: str) -> bool {
-    spec is "_http_agent" | "_http_client" | "_http_common" | "_http_incoming" | "_http_outgoing" | "_http_server" |
-        "_stream_duplex" | "_stream_passthrough" | "_stream_readable" | "_stream_transform" | "_stream_wrap" |
-        "_stream_writable" | "_tls_common" | "_tls_wrap" | "assert" | "assert/strict" | "async_hooks" | "buffer" |
-        "child_process" | "cluster" | "console" | "constants" | "crypto" | "dgram" | "diagnostics_channel" | "dns" |
-        "dns/promises" | "domain" | "events" | "fs" | "fs/promises" | "http" | "http2" | "https" | "inspector" |
-        "inspector/promises" | "module" | "net" | "os" | "path" | "path/posix" | "path/win32" | "perf_hooks" |
-        "process" | "punycode" | "querystring" | "readline" | "readline/promises" | "repl" | "stream" |
-        "stream/consumers" | "stream/promises" | "stream/web" | "string_decoder" | "sys" | "timers" |
-        "timers/promises" | "tls" | "trace_events" | "tty" | "url" | "util" | "util/types" | "v8" | "vm" |
-        "wasi" | "worker_threads" | "zlib"
+// the VM can execute. Prefix-only names are URLs already.
+const BARE_BUILTINS: [str; 68] = [
+    "_http_agent", "_http_client", "_http_common", "_http_incoming", "_http_outgoing", "_http_server",
+    "_stream_duplex", "_stream_passthrough", "_stream_readable", "_stream_transform", "_stream_wrap",
+    "_stream_writable", "_tls_common", "_tls_wrap", "assert", "assert/strict", "async_hooks", "buffer",
+    "child_process", "cluster", "console", "constants", "crypto", "dgram", "diagnostics_channel", "dns",
+    "dns/promises", "domain", "events", "fs", "fs/promises", "http", "http2", "https", "inspector",
+    "inspector/promises", "module", "net", "os", "path", "path/posix", "path/win32", "perf_hooks", "process",
+    "punycode", "querystring", "readline", "readline/promises", "repl", "stream", "stream/consumers",
+    "stream/promises", "stream/web", "string_decoder", "sys", "timers", "timers/promises", "tls", "trace_events",
+    "tty", "url", "util", "util/types", "v8", "vm", "wasi", "worker_threads", "zlib",
+]
+const PREFIXED_BUILTINS: [str; 4] = ["sea", "sqlite", "test", "test/reporters"]
+
+fn bare_builtin(spec: str) -> bool {
+    for i in 0..BARE_BUILTINS.len { if BARE_BUILTINS[i] == spec { return true } }
+    false
+}
+
+fn is_builtin_module(spec: str) -> bool {
+    if !spec.starts_with("node:") { return bare_builtin(spec) }
+    let name = spec[5..spec.len()]
+    for i in 0..PREFIXED_BUILTINS.len { if PREFIXED_BUILTINS[i] == name { return true } }
+    bare_builtin(name)
 }
 
 // A missing file or directory keeps its lexical URL. Only regular files

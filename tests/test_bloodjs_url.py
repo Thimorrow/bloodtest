@@ -106,6 +106,20 @@ class PosixPath(URLCase):
 
 
 class ModuleURL(URLCase):
+    def test_an_object_with_the_parts_of_a_url_names_a_file(self):
+        self.compare("""
+            import {fileURLToPath, parse} from "node:url";
+            import {existsSync, readFileSync} from "node:fs";
+            const own = {href: import.meta.url, protocol: "file:", hostname: "", pathname: new URL(import.meta.url).pathname};
+            const size = readFileSync(own, "utf8").length;
+            function results() {
+                const refused = [parse(import.meta.url), {href: import.meta.url}, {}].map(value => {
+                    try { return fileURLToPath(value); } catch (error) { return error.code; }
+                });
+                return [fileURLToPath(own) === fileURLToPath(import.meta.url), size > 0, existsSync(own), refused];
+            }
+        """)
+
     def test_resource_paths_belong_to_the_defining_module(self):
         helper = self.entry.parent / "deeper" / "asset.mjs"
         helper.parent.mkdir()

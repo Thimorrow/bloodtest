@@ -24,7 +24,7 @@ func (c *vitestConfig) needsModuleLoader() bool {
 
 // Hooks and generated modules can depend on files outside the watched inputs.
 func (c *vitestConfig) volatile() bool {
-	return c.hooks != nil || c.Lingui || c.KitRuntime != ""
+	return c.hooks != nil || c.Lingui || c.LinguiMacros || c.KitRuntime != ""
 }
 
 // sharedPlan also lists the files that need their own module graph for mocks.

@@ -1,0 +1,336 @@
+namespace bloodjs
+
+// Vite plugins live in a compiler VM, separate from the test VMs. The linker
+// asks for each module and each import as it reaches them. A transform may
+// add imports, and a resolver may keep state that its load hook needs later.
+@derive(std.Json)
+struct Component {
+    code: str = "", lang: str = "", error: str = "", same: bool = false,
+    // A transform result says whether the plugin chain has a resolver.
+    resolve: bool = false,
+    // A resolveId result, empty to let the regular loader resolve the name.
+    target: str = "",
+}
+
+// The part of Vite that calls the plugins, with the settings of a Vitest server.
+priv const COMPONENTS_JS: str = r#"
+import { EventEmitter } from "node:events";
+// The in-process server has no listening socket. Plugins use its close event
+// to release resources they acquired in configureServer.
+const httpServer = new EventEmitter(), watcher = new EventEmitter();
+const startPlugins = async () => {
+  await run();
+  const { config, root } = configs[INPUT.component - 1];
+  const plugins = config.plugins.filter(plugin => !plugin.bloodtestPlugin);
+  const context = { ...pluginContext,
+    resolve(id, importer) {
+      if (!/^\.{0,2}\//.test(id)) throw new Error("Unsupported src " + id);
+      return { id: nodePath.resolve(nodePath.dirname(importer), id) };
+    },
+  };
+  const resolved = { ...config, root, command: "serve", mode: "test", isProduction: false, plugins,
+    build: config.build ?? {}, server: { ...config.server, hmr: false }, logger: { info() {}, warn() {}, error() {} } };
+  const each = async (name, ...args) => { for (const plugin of hooked(plugins, name)) await hook(plugin[name]).call(context, ...args); };
+  await each("configResolved", resolved);
+  await each("configureServer", { config: resolved, httpServer, watcher, middlewares: { use() {} } });
+  await each("options", {});
+  await each("buildStart", {});
+  // The declared filter of a hook.
+  const matches = (rule, text) => {
+    if (rule == null) return true;
+    const list = value => value == null ? [] : [value].flat(), one = rule => {
+      if (rule instanceof RegExp) { rule.lastIndex = 0; return rule.test(text); }
+      if (/[*?{}()[\]!]/.test(rule)) throw new Error("Unsupported filter " + rule);
+      return text === rule || text.includes(rule);
+    };
+    const { include, exclude } = typeof rule === "object" && !Array.isArray(rule) && !(rule instanceof RegExp) ? rule : { include: rule };
+    return !list(exclude).some(one) && (!list(include).length || list(include).some(one));
+  };
+  const ask = async (name, id, code, args) => {
+    const found = [];
+    for (const plugin of hooked(plugins, name)) {
+      const { filter } = plugin[name];
+      if (filter && !(matches(filter.id, id) && (code === undefined || matches(filter.code, code)))) continue;
+      const result = await hook(plugin[name]).call(context, ...args(code), { ssr: SSR });
+      if (result == null) continue;
+      if (name !== "transform") return result;
+      code = typeof result === "string" ? result : result.code ?? code;
+      found.push(result);
+    }
+    return name === "transform" ? { code, lang: found.findLast(result => result.meta?.vite?.lang)?.meta.vite.lang ?? "" } : undefined;
+  };
+  const resolve = hooked(plugins, "resolveId").length > 0;
+  return async (id, spec) => {
+    if (spec !== undefined) {
+      const result = await ask("resolveId", spec, undefined, () => [spec, id]);
+      return { target: result === false || result?.external ? "" : result?.id ?? result ?? (spec.startsWith("\0") ? spec : "") };
+    }
+    const loaded = await ask("load", id, undefined, () => [id]);
+    const source = loaded?.code ?? loaded ?? fs.readFileSync(id.replace(/\?.*$/, ""), "utf8");
+    const { code, lang } = await ask("transform", id, source, code => [code, id]);
+    return loaded == null && code === source ? { same: true, resolve } : { code, lang, resolve };
+  };
+};
+let serve;
+globalThis["<vite>"] = async (id, spec) => {
+  try {
+    if (id === undefined) {
+      httpServer.emit("close");
+      watcher.emit("close");
+      return "{}";
+    }
+    if (!serve) serve = startPlugins();
+    const request = await serve;
+    return JSON.stringify(await request(id, spec));
+  } catch (error) {
+    return JSON.stringify({ error: String(error?.message ?? error) || "Vite plugin failed" });
+  }
+};
+"#
+
+// A component, or a block of one that its compiled module imports.
+fn component_source(path: str) -> bool { path.ends_with(".vue") || path.contains("?vue&") || path.starts_with(PLUGIN_MODULE) }
+
+// A module without a file, which a plugin names and loads.
+priv const PLUGIN_MODULE: str = "<\0plugin:"
+
+// The path of a module that a plugin has resolved.
+priv fn plugin_path(id: str) -> str needs { std.sys.Fs } {
+    if id.starts_with("/") && component_stat(id).is_some() { id.clone() } else { "$PLUGIN_MODULE$id>.mjs" }
+}
+
+// The modules that the plugins name. A block of another file keeps its query.
+fn Loader.component_import(mut loader: Loader, parent: str, spec: str) -> Option<str> needs { std.sys.Fs } fails { Issue } {
+    if loader.config.components.is_empty() { return .None }
+    if spec.contains("?vue&") {
+        let at = spec.find("?vue&") ?? 0
+        let file = spec[0..at].clone()
+        return .Some("${if file.starts_with("/") { file } else { loader.resolve_import(parent, file)? }}${spec[at..spec.len()]}")
+    }
+    if !loader.plugin_parents.contains(parent) { return .None }
+    // A Vue helper can have a raw NUL id without a resolveId hook.
+    if !loader.plugin_resolver {
+        return if spec.starts_with("\0") { .Some(plugin_path(spec)) } else { .None }
+    }
+    let found = loader.component_request(parent, .Some(spec.clone()))?
+    if found.target.is_empty() { .None } else { .Some(plugin_path(found.target)) }
+}
+
+fn Loader.load_component(mut loader: Loader, path: str) -> u64 needs { std.sys.Fs } fails { Issue } {
+    // Vitest empties the styles of components like other style sheets.
+    if loader.blank_style(path) { return loader.add(path, "export default '';", false)? }
+    if path.contains("?vue&type=style") { fail Issue { line: 0, message: "Unsupported style in $path" } }
+    let found = loader.compile_component(path)?
+    let lang = if path.contains("?") { path[(path.rfind(".") ?? 0) + 1..path.len()].clone() } else { found.lang }
+    loader.add(path, found.code, lang is "ts" | "tsx")?
+}
+
+// A script as the plugins leave it, or nothing if they do not change it. Node
+// itself loads the plain scripts of installed packages.
+fn Loader.plugin_source(mut loader: Loader, path: str) -> Option<str> fails { Issue } {
+    if !loader.config.transforms || !path.starts_with("/") || path.contains("?") || !(ts_extension(path) || jsx_source(path) || path.ends_with(".js") || path.ends_with(".mjs")) ||
+        (path.contains("/node_modules/") && !jsx_source(path) && !ts_extension(path)) { return .None }
+    let found = loader.compile_component(path)?
+    if found.same { .None } else { .Some(found.code) }
+}
+
+priv fn Loader.compile_component(mut loader: Loader, path: str) -> Component fails { Issue } {
+    let found = loader.component_request(path, .None)?
+    let _ = loader.plugin_parents.insert(path.clone())
+    loader.plugin_resolver = found.resolve
+    found
+}
+
+fn component_file(path: str) -> str { path[0..path.find("?vue&") ?? path.len()].clone() }
+
+priv fn component_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    if path.starts_with("<") { return .None }
+    .Some(std.sys.Fs.stat(component_file(path)) ?? return .None)
+}
+
+struct ComponentQuery {
+    config: str, env: Vec<(str, str)>, ssr: bool, path: str, spec: Option<str>, remaining: u64,
+}
+
+// The compiler serves interleaved file loads. The allowance belongs to the
+// requesting loader, never to a cached transform or to the whole batch.
+struct ComponentReply { unit: Component, remaining: u64 }
+
+priv struct Compiled {
+    info: Option<std.sys.Stat>, unit: Component, links: Map<str, Component> = Map.new(),
+}
+
+priv struct ViteCompiler {
+    config: str, ssr: bool, program: Program, vm: Machine, span: GcSpan,
+    done: Map<str, Compiled> = Map.new(),
+}
+
+priv struct Components { compilers: Vec<ViteCompiler> = [] }
+
+priv fn ViteCompiler.shutdown(mut compiler: ViteCompiler) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    // Closing uses only what was left by the last request.
+    let remaining = compiler.vm.steps
+    let closed = call_plugin(mut compiler.vm, compiler.program, [], remaining)?
+    if closed.error.is_empty() { compiler.vm.finish_host_jobs(compiler.program)? }
+    closed.error
+}
+
+priv fn Components.close(mut components: Components) -> str needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    for compiler in mut components.compilers {
+        let problem = provide { std.sys.Clock.Fixed } {
+            try { compiler.shutdown()? } catch { e => e.description() }
+        }
+        if !problem.is_empty() { errors.push("Vite server close: $problem") }
+        compiler.vm.close_sockets()
+        compiler.vm.close_host()
+    }
+    std.text.join(errors, "\n")
+}
+
+priv fn Loader.component_request(mut loader: Loader, path: str, spec: Option<str>) -> Component fails { Issue } {
+    let query = ComponentQuery { config: loader.config.components.clone(), env: loader.config.process_env.clone(),
+        ssr: !loader.program.dom, path: path.clone(), spec: spec.clone(), remaining: loader.plugin_remaining }
+    let .Some(worker) = loader.plugins else { fail Issue { line: 0, message: "Cannot start Vite plugin worker" } }
+    let ComponentReply { unit: found, remaining } = request_component(worker, move query)?
+    loader.plugin_remaining = remaining
+    if !found.error.is_empty() { fail Issue { line: 0, message: "${component_file(path)}: ${found.error}" } }
+    found
+}
+
+// A client and a server have different transforms even in the same project.
+priv fn Components.request(mut components: Components, query: ComponentQuery, stack: u64) -> ComponentReply needs { std.sys.Fs } fails { Issue } {
+    provide { std.sys.Clock.Fixed } {
+        for compiler in mut components.compilers {
+            if compiler.config == query.config && compiler.ssr == query.ssr { return compiler.request(query)? }
+        }
+        let input = std.json.decode<PlanInput>(query.config) ?? fail Issue { line: 0, message: "Invalid configuration" }
+        let (program, vm) = config_machine(input, query.env, "const SSR = ${query.ssr};$COMPONENTS_JS", stack)?
+        let startup = LARGE_INIT_STEPS - vm.steps
+        let span = vm.gc_span()
+        let index = components.compilers.len()
+        components.compilers.push(ViteCompiler { config: query.config.clone(), ssr: query.ssr, program, vm, span })
+        components.compilers[index].request(query, startup)?
+    }
+}
+
+priv fn ViteCompiler.request(mut compiler: ViteCompiler, query: ComponentQuery, startup: u64 = 0) -> ComponentReply needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let path = query.path
+    let info = component_stat(path)
+    if compiler.done.get_view(path) is .Some(known) {
+        if query.spec is .Some(spec) {
+            if known.links.get_cloned(spec) is .Some(link) { return ComponentReply { unit: link, remaining: query.remaining } }
+        } else if known.info == info { return ComponentReply { unit: known.unit.clone(), remaining: query.remaining } }
+    }
+    let id = if path.starts_with(PLUGIN_MODULE) { path[PLUGIN_MODULE.len()..path.len() - 5].clone() } else { path.clone() }
+    let args: Vec<Value> = [string(id)]
+    if query.spec is .Some(spec) { args.push(string(spec)) }
+    let unit = call_plugin(mut compiler.vm, compiler.program, args, query.remaining.saturating_sub(startup))?
+    // At this point the result is plain Blood data. Plugin closures and
+    // pending jobs are roots in the VM, and no JS value is held by the loader.
+    compiler.vm.gc_poll(mut compiler.span, std.u64.MAX)
+    if query.spec is .Some(spec) {
+        let _ = compiler.done.modify(path) { mut known => known.links.insert(spec.clone(), unit.clone()) }
+    } else { compiler.done.insert(path.clone(), Compiled { info, unit: unit.clone() }) }
+    ComponentReply { unit, remaining: compiler.vm.steps }
+}
+
+// A VM cannot move between workers. Keep the compiler on one thread and
+// exchange only requests and results. Parsing and test execution stay parallel.
+linear struct ComponentRequest { query: ComponentQuery, reply: std.sync.Sink<Result<ComponentReply, Issue>> }
+linear struct PluginWorker { thread: std.sys.Thread<str>, requests: std.sync.Sink<ComponentRequest> }
+
+fn start_plugins(used: bool) -> Option<PluginWorker> needs { std.sys.Fs, std.sys.Threads } {
+    if !used { return .None }
+    let requests = std.sync.Channel.new<ComponentRequest>(0)
+    let sink = requests.sink()
+    match std.sys.Thread.spawn(move requests, std.sys.Thread.Options { stack_bytes: .Some(DEEP_STACK_BYTES / 8) }, { move inbox =>
+        let components = Components {}
+        while true {
+            let item = try { inbox.recv()? } catch { std.sync.ChannelClosed => break }
+            let ComponentRequest { query, reply } = move item
+            let result = try { components.request(query, stack_units(DEEP_STACK_BYTES / 8))? }
+            let _ = reply.send(move result)
+            std.sync.Sink.release(move reply)
+        }
+        std.sync.Channel.close_drain(move inbox) { move request => discard_request(move request) }
+        components.close()
+    }) {
+        .Ok(thread) => .Some(PluginWorker { thread: move thread, requests: move sink }),
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg: inbox, .. } = move refused
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.close_drain(move inbox) { move request => discard_request(move request) }
+            .None
+        },
+    }
+}
+
+fn plugin_sink(worker: Option<PluginWorker>) -> Option<view std.sync.Sink<ComponentRequest>> {
+    if worker is .Some(running) { .Some(running.requests) } else { .None }
+}
+
+fn stop_plugins(move worker: Option<PluginWorker>) -> str {
+    if move worker is .Some(running) {
+        let PluginWorker { thread, requests } = move running
+        std.sync.Sink.release(move requests)
+        return std.sys.Thread.join(move thread)
+    }
+    ""
+}
+
+priv fn discard_request(move request: ComponentRequest) {
+    let ComponentRequest { reply, .. } = move request
+    std.sync.Sink.release(move reply)
+}
+
+priv fn request_component(worker: std.sync.Sink<ComponentRequest>, move query: ComponentQuery) -> ComponentReply fails { Issue } {
+    let reply = std.sync.Channel.new<Result<ComponentReply, Issue>>(1)
+    defer std.sync.Channel.release(move reply)
+    match worker.try_send(ComponentRequest { query: move query, reply: reply.sink() }) {
+        .Ok(_) => {},
+        .Err(.Closed { item }) => discard_request(move item),
+        .Err(.Full { item }) => discard_request(move item),
+    }
+    let result = try { reply.recv()? } catch { std.sync.ChannelClosed => fail Issue { line: 0, message: "Vite plugin worker stopped" } }
+    result?
+}
+
+priv fn call_plugin(mut vm: Machine, p: Program, args: Vec<Value>, allowance: u64) -> Component needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    // As with test hooks, enter a callback only when its work starts. Time
+    // spent waiting for other files is outside this request.
+    vm.grant_steps(allowance)
+    let run = vm.read_member(p, Value { kind: Kind.Object, index: vm.global_root }, "<vite>", 0)?
+    vm.start_host_jobs()
+    let promise = vm.call(p, run, args, 0)?
+    let text = vm.bun_wait(p, promise, 0)?.text
+    // The server lives across hook calls. Await the hook and its microtasks
+    // here, then drain the server's remaining jobs after its close event.
+    vm.flush_microtasks(p, 0)?
+    vm.bun_check_rejections(0)?
+    std.json.decode<Component>(text) ?? fail Issue { line: 0, message: "Invalid result of the Vite plugins" }
+}
+
+test "the compiler charges uncached hooks to the requesting file across interleaved loads" {
+    provide { std.sys.Host } {
+        let program = parse_file("globalThis['<vite>'] = async () => '{}';", false)?
+        let vm = Machine {}
+        vm.run(program)?
+        let span = vm.gc_span()
+        let compiler = ViteCompiler { config: "", ssr: false, program, vm, span }
+        let first = ComponentQuery { config: "", env: [], ssr: false, path: "<first>", spec: .None, remaining: 10000 }
+        let a = compiler.request(first, 200)?
+        assert a.remaining < first.remaining - 200
+        let hit = compiler.request(first)?
+        assert hit.remaining == first.remaining
+        let b = compiler.request(ComponentQuery { path: "<other>", remaining: 50000, ..first.clone() })?
+        assert b.remaining > first.remaining && b.remaining < 50000
+        let next = compiler.request(ComponentQuery { spec: .Some("./dep"), remaining: a.remaining, ..first.clone() })?
+        assert next.remaining < a.remaining
+        let exhausted = try {
+            let _ = compiler.request(ComponentQuery { path: "<limited>", remaining: 1, ..first.clone() })?
+            false
+        } catch { Issue { message, .. } => message == "BloodJS execution limit exceeded" }
+        assert exhausted
+    }
+}

@@ -1,0 +1,351 @@
+namespace bloodjs
+
+// A private dense array can retain many trees with the same layout. Keep
+// each row's root (including its class and prototype) in its original slot,
+// and store the ordered shape of its data properties and children once.
+// Only primitive payloads vary by row. No heap reference lives in this box.
+struct TreeField {
+    name: str,
+    kind: Kind,
+    count: u64,
+    ordinary: bool,
+    null_prototype: bool,
+}
+
+struct PackedTrees {
+    shape: Vec<TreeField> = [],
+    numbers: Vec<f64> = [],
+    strings: Vec<str> = [],
+    // A row, once exposed, must never be reconstructed over user writes.
+    ready: Vec<bool> = [],
+    remaining: u64 = 0,
+    // Storage needed to rebuild one row, excluding its existing root.
+    descriptors: u64 = 0,
+    children: u64 = 0,
+    elements: u64 = 0,
+    width: u64 = 0,
+    texts: u64 = 0,
+}
+
+fn PackedTrees.storage(t: PackedTrees) -> u64 {
+    // All stored names and values fit in Blood's inline strings.
+    std.mem.size_of<PackedTrees>() + t.shape.cap() * std.mem.size_of<TreeField>() +
+        t.numbers.cap() * std.mem.size_of<f64>() + t.strings.cap() * std.mem.size_of<str>() + t.ready.cap() * std.mem.size_of<bool>()
+}
+
+priv fn Record.tree_data(r: Record) -> bool {
+    r.fields.is_empty() && r.keys.is_empty() && r.private_store == std.u64.MAX &&
+        r.removed.names.is_none() && r.trees.is_none() && r.extensible && !r.sealed && !r.frozen &&
+        !r.weak && !r.raw_json && !r.error_data && !r.mapped_arguments && !r.legacy_caller &&
+        !r.deferred_namespace && r.sparse_length == 0 && r.range_paid == 0
+}
+
+// Preorder layout. Limit both the recursion and the size of the shape.
+// Reject cycles and repeated children before checking for external aliases.
+// No mutation of the trees takes place until every row has been checked.
+priv fn PackedTrees.visit(mut t: PackedTrees, heap: Vec<Record>, mut seen: Vec<bool>, value: Value, name: str,
+    depth: u64, first: bool, mut pos: u64) -> bool {
+    if depth > 8 || pos >= 128 || name.len() > 23 || value.realm != 0 { return false }
+    let kind = value.kind
+    let count = 0u64
+    let ordinary = false
+    if kind is .Object | .Array {
+        let id = value.index
+        if id >= heap.len() || seen[id] { return false }
+        let r = heap[id]
+        if !r.tree_data() { return false }
+        if depth == 0 && value.text == "instance" {
+            // The ownership check below also verifies the retained class links.
+            if r.ordinary { return false }
+        } else if !value.text.is_empty() || value.scope != 0 || r.prototype != std.u64.MAX { return false }
+        seen[id] = true
+        ordinary = r.ordinary
+        if kind == Kind.Object {
+            if !r.items.is_empty() || (depth != 0 && !ordinary) { return false }
+            count = r.properties.len()
+            if first { t.descriptors += count }
+        } else {
+            if !r.properties.is_empty() || depth == 0 { return false }
+            count = r.items.len()
+            if first { t.elements += count }
+        }
+        if depth != 0 && first { t.children += 1 }
+    } else {
+        if value.index != 0 || value.scope != 0 { return false }
+        if kind is .Number | .Boolean {
+            if first { t.width += 1 }
+        } else if kind == Kind.String {
+            if value.text.len() > 23 { return false }
+            if first { t.texts += 1 }
+        } else if !(kind is .Null | .Undefined) { return false }
+    }
+    if first {
+        t.shape.push(TreeField { name: name.clone(), kind, count, ordinary, null_prototype: value.null_prototype })
+    } else {
+        if pos >= t.shape.len() { return false }
+        let field = t.shape[pos]
+        if field.kind != kind || field.count != count || field.name != name || field.ordinary != ordinary ||
+            field.null_prototype != value.null_prototype { return false }
+    }
+    pos += 1
+    if kind == Kind.Object {
+        for prop in heap[value.index].properties {
+            if prop.accessor || !prop.enumerable || !prop.configurable || !prop.writable || !prop.setters.is_empty() ||
+                symbol_key(prop.name) || !t.visit(heap, mut seen, prop.value, prop.name, depth + 1, first, mut pos) { return false }
+        }
+    } else if kind == Kind.Array {
+        for child in heap[value.index].items {
+            if !t.visit(heap, mut seen, child, "", depth + 1, first, mut pos) { return false }
+        }
+    }
+    true
+}
+
+priv fn PackedTrees.copy_row(mut t: PackedTrees, heap: Vec<Record>, value: Value) {
+    match value.kind {
+        .Number | .Boolean => t.numbers.push(value.number),
+        .String => t.strings.push(value.text.clone()),
+        .Object => { for prop in heap[value.index].properties { t.copy_row(heap, prop.value) } },
+        .Array => { for child in heap[value.index].items { t.copy_row(heap, child) } },
+        _ => {},
+    }
+}
+
+// Consider at most one array per collection, in its declaring activation.
+// The span protects anything a suspended native caller might hold. Check
+// ownership with a separate trace from every root except this binding.
+// The collector itself always sees the restored binding and runs normally.
+fn Machine.pack_local_trees(mut vm: Machine, span: GcSpan, scope: u64) {
+    if scope >= vm.scopes.len() || vm.scopes[scope].parameters == std.u64.MAX || vm.realm != 0 ||
+        vm.node_vm.active || vm.dynamic.extended || vm.scopes[scope].with_scope != std.u64.MAX { return }
+    let local = vm.scopes[scope].head
+    while local < vm.locals.len() {
+        let slot = vm.locals[local].slot
+        if slot.tree_candidate && slot.value.kind == Kind.Array && slot.value.text.is_empty() && slot.value.realm == 0 {
+            let id = slot.value.index
+            let array = vm.heap[id]
+            if vm.gc.born[id] >= span.floor && array.items.len() >= 32 && array.items[0].kind == Kind.Object &&
+                array.tree_data() && array.properties.is_empty() && array.prototype == std.u64.MAX { break }
+        }
+        local = vm.locals[local].previous
+    }
+    if local >= vm.locals.len() { return }
+    // A failed probe must not trigger another trace at each subsequent
+    // collection. Check the entire shape before tracing any outside roots.
+    vm.locals[local].slot.tree_candidate = false
+    let id = vm.locals[local].slot.value.index
+    let seen = Vec.filled<bool>(vm.heap.len(), false)
+    seen[id] = true
+    let trees = PackedTrees {}
+    let rows = vm.heap[id].items.len()
+    for i in 0..rows {
+        let pos = 0u64
+        if !trees.visit(vm.heap, mut seen, vm.heap[id].items[i], "", 0, i == 0, mut pos) || pos != trees.shape.len() { return }
+    }
+    let payload = trees.width * std.mem.size_of<f64>() + trees.texts * std.mem.size_of<str>() + std.mem.size_of<bool>()
+    if trees.storage() + rows * payload >= rows * trees.descriptors * 96 { return }
+
+    let value = std.mem.replace(mut vm.locals[local].slot.value, Value {})
+    let other = vm.gc_mark(span, scope)
+    vm.locals[local].slot.value = value
+    // A weak key or target can still be observed even if it wasn't marked.
+    if !other.weak.is_empty() { return }
+    for i in 0..seen.len() { if seen[i] && other.heap[i] { return } }
+    // An instance can reach its class and prototype outside of its fields.
+    // Both links must already have been visited by the independent trace.
+    for row in vm.heap[id].items {
+        if row.text == "instance" {
+            let proto = vm.heap[row.index].prototype
+            if row.scope >= vm.heap.len() || !other.heap[row.scope] || proto >= vm.heap.len() || !other.heap[proto] { return }
+        }
+    }
+    trees.ready = Vec.filled<bool>(rows, false)
+    trees.remaining = rows
+    trees.numbers = Vec.with_capacity<f64>(rows * trees.width)
+    trees.strings = Vec.with_capacity<str>(rows * trees.texts)
+    for item in vm.heap[id].items { trees.copy_row(vm.heap, item) }
+    for i in 0..rows {
+        let root = vm.heap[id].items[i].index
+        vm.heap[root].properties = []
+    }
+    vm.heap[id].trees = .Some(std.Box.new(trees))
+    vm.locals[local].slot.packed = true
+}
+
+@derive(Copy)
+priv struct TreeCursor { field: u64 = 0, number: u64 = 0, text: u64 = 0 }
+
+priv fn Machine.tree_value(mut vm: Machine, t: PackedTrees, mut cursor: TreeCursor, line: u64) -> Value fails { Issue } {
+    let field = t.shape[cursor.field]
+    cursor.field += 1
+    let kind = field.kind
+    if kind is .Number | .Boolean {
+        cursor.number += 1
+        return Value { kind, number: t.numbers[cursor.number - 1] }
+    }
+    if kind == Kind.String {
+        cursor.text += 1
+        return string(t.strings[cursor.text - 1])
+    }
+    if kind is .Null | .Undefined { return Value { kind } }
+    let data = Record { ordinary: field.ordinary }
+    if kind == Kind.Array {
+        data.items = Vec.with_capacity<Value>(field.count)
+        for _ in 0..field.count { data.items.push(vm.tree_value(t, mut cursor, line)?) }
+    } else { data.properties = vm.tree_properties(t, mut cursor, field.count, line)? }
+    let value = vm.record(kind, move data, line)?
+    value.null_prototype = field.null_prototype
+    value
+}
+
+priv fn Machine.tree_properties(mut vm: Machine, t: PackedTrees, mut cursor: TreeCursor, count: u64, line: u64) -> Vec<Property> fails { Issue } {
+    let props = Vec.with_capacity<Property>(count)
+    for _ in 0..count {
+        let name = t.shape[cursor.field].name.clone()
+        props.push(Property { name, value: vm.tree_value(t, mut cursor, line)? })
+    }
+    props
+}
+
+priv fn Record.tree_budget(r: Record, row: u64) -> (u64, u64) {
+    let .Some(box) = r.trees else { return (0, 0) }
+    let t = box.view()
+    if row < r.items.len() && t.ready[row] { return (0, 0) }
+    let n = if row < r.items.len() { 1u64 } else { t.remaining }
+    (n * ((t.descriptors + t.children) * 96 + t.elements * 64), n * t.shape.len())
+}
+
+// Materialize once, before JS can observe an element or pass the array to
+// any other API. Reserve enough budget for the worst case (no free slots)
+// before taking the backing store. Rebuilding cannot call JS or collect.
+fn Machine.read_trees(mut vm: Machine, local: u64, line: u64, row: u64 = std.u64.MAX) fails { Issue } {
+    let id = vm.locals[local].slot.value.index
+    let budget = vm.heap[id].tree_budget(row)
+    if budget.1 == 0 { return }
+    let rows = vm.heap[id].items.len()
+    if budget.0 > vm.bytes { vm.charge(budget.0, line)? }
+    vm.spend_steps(budget.1, line)?
+    let .Some(owned) = vm.heap[id].trees.take() else { return }
+    let trees = owned.view_of_mut()
+    let count = trees[0].shape[0].count
+    let first = if row < rows { row } else { 0u64 }
+    let end = if row < rows { row + 1 } else { rows }
+    for i in first..end {
+        if trees[0].ready[i] { continue }
+        vm.charge(count * 96, line)?
+        let cursor = TreeCursor { field: 1, number: i * trees[0].width, text: i * trees[0].texts }
+        let root = vm.heap[id].items[i].index
+        let props = vm.tree_properties(trees[0], mut cursor, count, line)?
+        vm.heap[root].properties = props
+        trees[0].ready[i] = true
+        trees[0].remaining -= 1
+        if root < vm.prior_heap { vm.escaped = true }
+    }
+    if trees[0].remaining != 0 { vm.heap[id].trees = .Some(owned) }
+    else { vm.locals[local].slot.packed = false }
+}
+
+// Length and numeric subscripts don't expose the array itself. Require
+// simple locals so no user code can run between the guard and the read.
+fn Machine.tree_slot(mut vm: Machine, p: Program, id: u64, scope: u64) -> Option<u64> {
+    if p.nodes[id].form != Form.Name { return .None }
+    let local = vm.near_slot(scope, id, p.nodes[id].text)
+    if local == std.u64.MAX || !vm.locals[local].slot.packed { return .None }
+    .Some(local)
+}
+
+fn Machine.tree_index(mut vm: Machine, p: Program, n: Node, scope: u64, local: u64, line: u64) -> Option<Value> fails { Issue } {
+    let key = p.nodes[n.children[1]]
+    let x = if key.form == Form.Number { key.numeric }
+        else if key.form == Form.Name {
+            let at = vm.near_slot(scope, n.children[1], key.text)
+            if at == std.u64.MAX || vm.locals[at].slot.mapped || vm.locals[at].slot.value.kind != Kind.Number { return .None }
+            vm.locals[at].slot.value.number
+        } else { return .None }
+    let id = vm.locals[local].slot.value.index
+    if !(x >= 0.0 && x < vm.heap[id].items.len().to_f64() && x.trunc() == x) { return .None }
+    vm.visit(p.nodes[n.children[0]].line)?
+    vm.visit(key.line)?
+    vm.read_trees(local, line, x.to_u64())?
+    .Some(vm.heap[id].items[x.to_u64()].clone())
+}
+
+test "packed arrays release children and preserve independent row data" {
+    let vm = Machine {}
+    let scope = vm.enter(std.u64.MAX, 1)?
+    vm.scopes[scope].parameters = scope
+    // Slot zero also appears in the default machine roots.
+    let _ = vm.record(Kind.Object, Record {}, 1)?
+    let span = vm.gc_span()
+    let list = vm.record(Kind.Array, Record {}, 1)?
+    vm.append_local(scope, "rows", Slot { value: list.clone(), tree_candidate: true })?
+    for i in 0..64 {
+        let data = Record { ordinary: true }
+        data.append_field("label", string("entry$i"))
+        data.append_field("count", number(i.to_f64()))
+        let child = vm.dictionary(move data, 1)?
+        let row = Record { ordinary: true }
+        row.append_field("child", child)
+        let obj = vm.record(Kind.Object, move row, 1)?
+        vm.heap[list.index].items.push(obj)
+    }
+    let root = vm.heap[list.index].items[15].index
+    vm.gc.requests += 1
+    vm.gc_poll(mut span, scope)
+    assert vm.heap[list.index].trees.is_some()
+    assert vm.gc.free_heap.len() == 64
+    assert vm.heap[root].properties.is_empty() && vm.heap[root].properties.cap() == 0
+    // Both budget failures happen before any tree or cursor is consumed.
+    let bytes = vm.bytes
+    let steps = vm.steps
+    vm.bytes = 1
+    let exhausted = try { vm.read_trees(0, 1, 15)?; false } catch {
+        e => e.message == "BloodJS allocation limit exceeded",
+    }
+    assert exhausted && vm.heap[list.index].trees.is_some() && vm.heap[root].properties.is_empty()
+    vm.bytes = bytes
+    vm.steps = 1
+    let timed_out = try { vm.read_trees(0, 1)?; false } catch {
+        e => e.message == "BloodJS execution limit exceeded",
+    }
+    assert timed_out && vm.heap[list.index].trees.is_some() && vm.gc.free_heap.len() == 64
+    vm.steps = steps
+    vm.read_trees(0, 1, 15)?
+    assert vm.gc.free_heap.len() == 63 && vm.heap[root].properties.len() == 1
+    let exposed = vm.heap[root].properties[0].value.index
+    vm.read_trees(0, 1, 15)?
+    assert vm.heap[root].properties[0].value.index == exposed && vm.gc.free_heap.len() == 63
+    let _ = vm.record(Kind.Object, Record {}, 1)?
+    let rows = vm.read_lexical(0, "rows", 1)?
+    assert rows.index == list.index && vm.heap[list.index].trees.is_none()
+    assert vm.heap[list.index].items[15].index == root
+    for i in 0..64 {
+        let child = vm.heap[vm.heap[list.index].items[i].index].properties[0].value
+        assert child.null_prototype
+        assert vm.heap[child.index].properties[0].value.text == "entry$i"
+        assert vm.heap[child.index].properties[1].value.number == i.to_f64()
+    }
+}
+
+test "an aliased tree is checked only once and stays unpacked" {
+    let vm = Machine {}
+    let scope = vm.enter(std.u64.MAX, 1)?
+    vm.scopes[scope].parameters = scope
+    let _ = vm.record(Kind.Object, Record {}, 1)?
+    let span = vm.gc_span()
+    let list = vm.record(Kind.Array, Record {}, 1)?
+    vm.append_local(scope, "rows", Slot { value: list.clone(), tree_candidate: true })?
+    for i in 0..64 {
+        let row = Record { ordinary: true }
+        row.append_field("n", number(i.to_f64()))
+        let obj = vm.record(Kind.Object, move row, 1)?
+        vm.heap[list.index].items.push(obj)
+    }
+    let alias = vm.heap[list.index].items[63].clone()
+    vm.append_local(scope, "alias", Slot { value: alias.clone(), writable: true })?
+    vm.pack_local_trees(span, scope)
+    assert !vm.locals[0].slot.tree_candidate && !vm.locals[0].slot.packed
+    vm.store(scope, "alias", Value {}, 1)?
+    vm.pack_local_trees(span, scope)
+    assert vm.heap[list.index].trees.is_none() && vm.heap[alias.index].properties[0].value.number == 63.0
+}

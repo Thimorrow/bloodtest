@@ -156,47 +156,48 @@ class CjsProcessCpResolve(unittest.TestCase):
             });
         """)
 
-    def test_child_process_methods_are_fatal_and_uncatchable(self):
+    def test_child_process_methods_start_programs(self):
         self.write("node_modules/child_process/index.js", 'throw Error("shadowed child_process");')
-        calls = (
-            'cp.execSync("echo blocked")',
-            'cp.spawn("echo", ["blocked"])',
-            'cp.exec("echo blocked")',
-            'cp.execFile("echo", ["blocked"])',
-            'cp.spawnSync("echo", ["blocked"])',
-            'cp.execFileSync("echo", ["blocked"])',
-            'cp.fork("unused.js")',
-            'cp.ChildProcess()',
-            'new cp.ChildProcess()',
-        )
         for spec in ("child_process", "node:child_process"):
-            for expr in calls:
-                with self.subTest(spec=spec, expr=expr):
-                    self.write("dep.cjs", f"""
-                        const cp = require({json.dumps(spec)});
-                        try {{
-                            {expr};
-                        }} catch (e) {{
-                            throw Error("MUST NOT BE CATCHABLE: " + e);
-                        }}
-                    """)
-                    proc = self.cli(ROOT / "bloodjs", self.root / "dep.cjs", status=1)
-                    self.assertNotIn("shadowed", proc.stderr)
-                    self.assertNotIn("MUST NOT BE CATCHABLE", proc.stderr)
-                    self.assertIn("Child processes are unsupported in BloodJS", proc.stderr)
+            with self.subTest(spec=spec):
+                self.write("dep.cjs", f"""
+                    const cp = require({json.dumps(spec)});
+                    const text = value => String(value).trim();
+                    console.log(text(cp.execSync("echo a")), text(cp.spawnSync("echo", ["b"]).stdout), text(cp.execFileSync("echo", ["c"])));
+                    cp.exec("echo d", (error, out) => {{
+                        console.log(error, text(out));
+                        cp.execFile("echo", ["e"], (error, out) => {{
+                            console.log(error, text(out));
+                            cp.spawn("echo", ["f"]).stdout.on("data", chunk => console.log(text(chunk)));
+                        }});
+                    }});
+                    console.log(new cp.ChildProcess().pid);
+                """)
+                proc = self.cli(ROOT / "bloodjs", self.root / "dep.cjs")
+                self.assertEqual((proc.stdout, proc.stderr), ("a b c\nundefined\nnull d\nnull e\nf\n", ""))
 
-    def test_child_process_dynamic_import_call_is_fatal_and_uncatchable(self):
+    def test_unsupported_fork_is_fatal_and_uncatchable(self):
+        for spec in ("child_process", "node:child_process"):
+            with self.subTest(spec=spec):
+                self.write("dep.cjs", f"""
+                    const cp = require({json.dumps(spec)});
+                    try {{ cp.fork("unused.js", {{execArgv: ["--require"]}}); }} catch (e) {{ throw Error("MUST NOT BE CATCHABLE: " + e); }}
+                """)
+                proc = self.cli(ROOT / "bloodjs", self.root / "dep.cjs", status=1)
+                self.assertNotIn("MUST NOT BE CATCHABLE", proc.stderr)
+                self.assertIn("--require", proc.stderr)
+                self.assertIn("unsupported in BloodJS", proc.stderr)
+
+    def test_child_process_dynamic_import_call(self):
         self.check_test("""
-            test("dynamic import call is fatal", async () => {
+            test("dynamic import call", async () => {
                 const cp = await import("node:child_process");
-                try {
-                    cp.execSync("echo blocked");
-                } catch (e) {
-                    throw Error("MUST NOT BE CATCHABLE: " + e);
-                }
+                expect(cp.execSync("echo ready", {encoding: "utf8"})).toBe("ready\\n");
+                let error;
+                try { cp.execFileSync("sh", ["-c", "exit 7"], {stdio: "pipe"}); } catch (e) { error = e; }
+                expect(error.status).toBe(7);
             });
-        """, passed=0, error="Child processes are unsupported in BloodJS")
-
+        """)
 
 if __name__ == "__main__":
     unittest.main()

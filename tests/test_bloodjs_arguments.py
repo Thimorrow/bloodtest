@@ -32,6 +32,26 @@ class FunctionArguments(unittest.TestCase):
           console.log(get(9).join(','));
         """, "1 3 false\n7 true 0,1,2\n4,2,3\n")
 
+    def test_changed_elements(self):
+        self.compare("""
+          function f(x) {
+            const seen = [arguments[0], arguments[1], arguments[2], arguments[0.5], arguments[-1], arguments["0"]];
+            delete arguments[0]; seen.push(arguments[0]);
+            arguments[0] = "again"; seen.push(arguments[0], arguments[1]);
+            Object.defineProperty(arguments, 1, {get(){ return "got"; }}); seen.push(arguments[1]);
+            arguments.length = 0; seen.push(arguments[0], arguments.length);
+            return seen.map(String).join();
+          }
+          console.log(f("a", "b"));
+          Object.prototype[2] = "inherited";
+          console.log(f("a", "b"));
+          delete Object.prototype[2];
+          console.log(f("a", "b", parseInt), f());
+        """, "a,b,undefined,undefined,undefined,a,undefined,again,b,got,again,0\n"
+             "a,b,inherited,undefined,undefined,a,undefined,again,b,got,again,0\n"
+             "a,b,function parseInt() { [native code] },undefined,undefined,a,undefined,again,b,got,again,0 "
+             "undefined,undefined,undefined,undefined,undefined,undefined,undefined,again,undefined,got,again,0\n")
+
     def test_defaults_nested_functions_and_methods(self):
         self.compare("""
           function f(a = arguments.length) {

@@ -27,6 +27,26 @@ class PromisePrototypeLookupTest(unittest.TestCase):
         self.assertEqual(blood_proc.returncode, 0, blood_proc.stderr)
         self.assertEqual(blood_proc.stdout, node_proc.stdout)
 
+    def test_object_methods_follow_the_live_prototype_chain(self):
+        self.assert_matches_node("""
+            class P extends Promise {}
+            const plain = Promise.resolve(0), sub = P.resolve(0);
+            const methods = () => [plain, sub].map(p => typeof p.toString);
+            const seen = [methods()];
+            Object.defineProperty(Object.prototype, "probe", {
+                configurable: true, get() { return this === plain || this === sub }
+            });
+            seen.push([plain.probe, sub.probe]);
+            delete Object.prototype.probe;
+            Promise.prototype.toString = undefined;
+            seen.push(methods());
+            delete Promise.prototype.toString;
+            seen.push(methods());
+            delete Object.prototype.toString;
+            seen.push(methods());
+            console.log(JSON.stringify(seen));
+        """)
+
     def test_thenable_lookup_across_intrinsics_and_chaining(self):
         self.assert_matches_node("""
             const events = [];

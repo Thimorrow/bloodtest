@@ -172,18 +172,20 @@ class FsGracefulEnd2End(unittest.TestCase):
         """
         self.compare(source)
 
-    def test_callback_host_denial_and_realpath_sandbox(self):
+    def test_callback_realpath_resolves_project_links(self):
         source = """
         import test from "node:test";
         import assert from "node:assert/strict";
         import { realpath } from "node:fs";
         import { promisify } from "node:util";
 
-        test("callback fs rejects host paths with EACCES", async () => {
+        test("callback realpath follows links of the project", async () => {
             const rp = promisify(realpath);
             const rpn = promisify(realpath.native);
-            assert.equal((await rp("fixture/input.txt").catch(e => e)).code, "EACCES");
-            assert.equal((await rpn("fixture/input.txt").catch(e => e)).code, "EACCES");
+            const file = process.cwd() + "/fixture/input.txt";
+            assert.equal(await rp("fixture/input.txt"), file);
+            assert.equal(await rpn("fixture/input.txt"), file);
+            assert.equal((await rp("fixture/absent").catch(e => e)).code, "ENOENT");
         });
         """
         self.run_blood(source)

@@ -1,4 +1,4 @@
-"""BloodJS date formatting defaults to UTC independently of the host TZ."""
+"""BloodJS date formatting defaults to UTC when TZ is not set."""
 
 import json
 from pathlib import Path
@@ -17,9 +17,9 @@ class IntlDates(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
-    def cli(self, *args, status=0, zone="Asia/Kolkata"):
+    def cli(self, *args, status=0, **zone):
         proc = subprocess.run(
-            args, cwd=self.root, env={"PATH": "", "HOME": str(self.root), "TZ": zone},
+            args, cwd=self.root, env={"PATH": "", "HOME": str(self.root), **zone},
             capture_output=True, text=True, timeout=20,
         )
         self.assertEqual(proc.returncode, status, proc)
@@ -29,7 +29,7 @@ class IntlDates(unittest.TestCase):
         entry = self.root / "main.mjs"
         entry.write_text(source)
         if NODE:
-            oracle = self.cli(NODE, entry, zone="UTC").stdout
+            oracle = self.cli(NODE, entry, TZ="UTC").stdout
             if expected is not None:
                 self.assertEqual(oracle, expected)
             expected = oracle
@@ -159,7 +159,7 @@ class IntlDates(unittest.TestCase):
                 last=current;
             }
             console.log(JSON.stringify(changes));
-        """, zone="UTC")
+        """, TZ="UTC")
         boundaries = json.loads(scan.stdout)
         self.assertEqual(len(boundaries), 2 * 116)
         samples = [0, *boundaries, 2145916799999]
@@ -239,13 +239,16 @@ class IntlDates(unittest.TestCase):
             catch (e) { console.log(e.name); }
         """, "RangeError\n" * 10)
 
+    def test_generic_city_label(self):
+        self.compare('console.log(Intl.DateTimeFormat("de",{timeZone:"America/Phoenix",timeZoneName:"shortGeneric"}).format(0))',
+                     "31.12.1969, Phoenix (Ortszeit)\n")
+
     def test_unsupported_features_are_not_silently_substituted(self):
         for expr, message in (
             ('Intl.DateTimeFormat("ga-IE-x-" + "abc-".repeat(70) + "abc")', "Unsupported Intl.Locale tag length"),
             ('(12345n).toLocaleString("ga-IE")', "Unsupported Intl locale"),
             ('Intl.DateTimeFormat("ga-IE")', "Unsupported Intl locale"),
-            ('Intl.DateTimeFormat("en-GB",{calendar:"islamic"})', "calendar"),
-            ('Intl.DateTimeFormat("en-US",{hour:"numeric",second:"numeric"})', "field combination"),
+            ('new Intl.RelativeTimeFormat("ga-IE")', "Unsupported Intl locale"),
         ):
             with self.subTest(expr=expr):
                 source = 'try {' + expr + '} catch {console.log("hidden");}'

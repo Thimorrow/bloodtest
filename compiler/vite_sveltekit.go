@@ -217,6 +217,10 @@ func (c *vitestConfig) resolveViteImport(importer, spec string) (string, error) 
 	if c.Lingui && (strings.HasSuffix(spec, ".po") || strings.HasSuffix(spec, "?lingui")) {
 		return "", fmt.Errorf("Lingui catalog compilation is unsupported for %s", spec)
 	}
+	// Any macro import left after expansion still needs a compiler.
+	if c.LinguiMacros && (spec == "@lingui/core/macro" || spec == "@lingui/react/macro" || spec == "@lingui/macro") && !c.externalDependency(importer) {
+		return "", fmt.Errorf("unsupported Lingui macro import %s", spec)
+	}
 	if c.KitRuntime != "" {
 		name, _, _ := strings.Cut(spec, "?")
 		for _, prefix := range []string{"$app/env/private", "$env/static/private", "$env/dynamic/private", "<sveltekit:generated>/env/private"} {

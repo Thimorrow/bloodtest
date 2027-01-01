@@ -160,13 +160,15 @@ class TypedProperties(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             script = Path(directory) / "limit.js"
             for body, message in [
-                ("const a = new Uint16Array(1); a.join = a.toString; a.toString()", "recursion limit"),
+                ("const a = new Uint16Array(1); a.join = a.toString; a.toString()", "Maximum call stack size exceeded"),
                 ("Object.getOwnPropertyDescriptors(new Uint8Array(100000))", "allocation limit"),
                 ("const a = new Uint8Array(1); Object.defineProperty(a, 'constructor', "
-                 "{get() { return a.slice(); }}); a.slice()", "recursion limit"),
+                 "{get() { return a.slice(); }}); a.slice()", "Maximum call stack size exceeded"),
             ]:
                 with self.subTest(message=message):
-                    script.write_text("try {" + body + "} catch (e) {}", encoding="utf-8")
+                    # Only a recursion error may be caught, so any other limit must not reach the catch block.
+                    rethrow = "if (e instanceof RangeError) throw e;" if "call stack" in message else ""
+                    script.write_text("try {" + body + "} catch (e) {" + rethrow + "}", encoding="utf-8")
                     result = subprocess.run([ROOT / "bloodjs", script], cwd=directory,
                                             capture_output=True, text=True, timeout=15)
                     self.assertEqual(result.returncode, 1, result)

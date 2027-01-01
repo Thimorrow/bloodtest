@@ -191,7 +191,7 @@ class TopLevelAwait(unittest.TestCase):
             ('await import("./absent.js");', "cannot resolve"),
             ('await import("./bad.test.ts");', "Cyclic"),
             ('export const flag = 1; await import("./cycle.js");', "Cyclic"),
-            ('const file = "./boom.js"; await import(file);', "Cannot read"),
+            ('const file = "./boom.js"; await import(file);', "Cannot find module"),
             ('const file = "./boom.ts"; await import(file);', "dependency ran"),
             ('if (false) { await import("./boom.js"); }', "unconditional"),
             ('const n = false && await import("./boom.js");', "unconditional"),
@@ -208,7 +208,6 @@ class TopLevelAwait(unittest.TestCase):
 
     def test_scope_is_limited_to_vitest_entries(self):
         for source in [
-            'import {test} from "bun:test"; const v = await 1; test("no", () => {});',
             vitest.HEADER + 'function bad() { return await 1; } test("no", () => {});',
             vitest.HEADER + 'function bad(n = await 1) {} test("no", () => {});',
         ]:

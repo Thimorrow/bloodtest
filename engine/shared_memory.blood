@@ -1,0 +1,448 @@
+namespace bloodjs
+
+// Worker threads are processes, so a SharedArrayBuffer that reaches one needs
+// real shared storage. It lives in one file of the private directory. Every
+// VM works on its own copy in vm.buffers. At each synchronization point it
+// writes the bytes it changed since the last one, found by comparing with a
+// second copy, and reads what others wrote. Atomics run inside the file's
+// lock and are such points, as are messages, waits and the turns of the event
+// loop. Between two of them JavaScript promises no order.
+struct SharedBlock {
+    buffer: u64,
+    offset: u64,
+    // The bytes as of the last synchronization.
+    twin: Vec<u8>,
+}
+struct SharedState {
+    fd: i32 = -1,
+    // A pipe that others write to when they have something for this VM.
+    wake: i32 = -1,
+    name: u64 = 0,
+    version: u64 = 0,
+    turns: u64 = 0,
+    // The position of each buffer in blocks.
+    known: Map<u64, u64> = Map.new(),
+    blocks: Vec<SharedBlock> = [],
+    ports: Vec<RemotePort> = [],
+    // Something may have arrived since the ports were last looked at.
+    stirred: bool = false,
+    // Inside Atomics.wait no job may run.
+    blocked: bool = false,
+    // Why the last worker ended, unless it simply finished.
+    lost: str = "",
+}
+
+// The file starts with the change count, the end of the blocks, the next port
+// and the last waiter slot in use, then the order of the waiters. Slots of 32
+// bytes for the waiters, two owners for each port and the last changed blocks
+// follow.
+priv const FREE: u64 = 8
+priv const NEXT_PORT: u64 = 16
+priv const WAITERS_USED: u64 = 24
+priv const WAIT_ORDER: u64 = 32
+priv const WAITERS: u64 = 64
+priv const WAITER_LIMIT: u64 = 1024
+priv const PORTS: u64 = 32832
+priv const PORT_LIMIT: u64 = 65536
+priv const CHANGES: u64 = 1081408
+priv const CHANGE_LIMIT: u64 = 512
+priv const BLOCKS: u64 = 1085504
+priv const SHARED_LIMIT: u64 = 268435456
+// An owner is the name of a process. Zero is a port on its way.
+const PORT_CLOSED: u64 = std.u64.MAX
+// States of a waiter slot. Zero is free.
+priv const WAITING: u64 = 1
+priv const NOTIFIED: u64 = 2
+
+priv fn shared_problem(line: u64) -> Issue { Issue { line, message: "Cannot access the shared memory of the worker threads" } }
+
+fn Machine.shared_open(mut vm: Machine, line: u64) needs { std.sys.Fs } fails { Issue } {
+    if vm.shared.fd >= 0 { return }
+    vm.make_temp(line)?
+    let base = vm.temp_base()
+    let name = vm.own_pid()
+    let fd = host_int("open", ["$base/shared", "${std.os.O_RDWR | std.os.O_CREAT}", "384"]) ?? fail shared_problem(line)
+    let wake = host_int("fifo", ["$base/wake-$name"]) ?? { close_raw(fd.to_i32()); fail shared_problem(line) }
+    vm.shared.fd = fd.to_i32()
+    vm.shared.wake = wake.to_i32()
+    vm.shared.name = name
+}
+
+fn Machine.shared_close(mut vm: Machine) needs { std.sys.Fs } {
+    if vm.shared.fd < 0 { return }
+    close_raw(vm.shared.fd)
+    close_raw(vm.shared.wake)
+    vm.shared.fd = -1
+    vm.shared.wake = -1
+    vm.shared.ports.clear()
+}
+
+fn Machine.shared_lock(vm: Machine, line: u64) needs { std.sys.Fs } fails { Issue } {
+    let _ = host_text("lock", ["${vm.shared.fd}", "2"]) ?? fail shared_problem(line)
+}
+
+fn Machine.shared_unlock(vm: Machine) needs { std.sys.Fs } { let _ = host_text("lock", ["${vm.shared.fd}", "8"]) ?? "" }
+
+// Bytes past the end of the file are zero.
+priv fn Machine.shared_read(vm: Machine, at: u64, size: u64, line: u64) -> Vec<u8> needs { std.sys.Fs } fails { Issue } {
+    let data = std.bytes.Bytes.new()
+    host("read", ["${vm.shared.fd}", "$at", "$size"], mut data) ?? fail shared_problem(line)
+    let bytes = std.bytes.Bytes.into_vec(move data)
+    if bytes.len() < size { bytes.resize_u8(size, 0) }
+    bytes
+}
+
+priv fn Machine.shared_write(vm: Machine, at: u64, bytes: [u8], line: u64) needs { std.sys.Fs } fails { Issue } {
+    let data = std.bytes.Bytes.with_capacity(bytes.len())
+    data.push_bytes(bytes)
+    host("write", ["${vm.shared.fd}", "$at"], mut data) ?? fail shared_problem(line)
+}
+
+fn Machine.shared_word(vm: Machine, at: u64, line: u64) -> u64 needs { std.sys.Fs } fails { Issue } {
+    std.bytes.load_u64_le(vm.shared_read(at, 8, line)?.view_of(), 0)
+}
+
+fn Machine.shared_put(vm: Machine, at: u64, value: u64, line: u64) needs { std.sys.Fs } fails { Issue } {
+    let data = std.bytes.Bytes.new()
+    data.push_u64_le(value)
+    vm.shared_write(at, data.view_of(), line)?
+}
+
+// The first and the end of the last difference.
+priv fn changed_range(a: [u8], b: [u8]) -> (u64, u64) {
+    let size = a.len()
+    let low = 0u64
+    while low + 8 <= size && std.bytes.load_u64_le(a, low) == std.bytes.load_u64_le(b, low) { low += 8 }
+    while low < size && a[low] == b[low] { low += 1 }
+    let high = size
+    while high >= low + 8 && std.bytes.load_u64_le(a, high - 8) == std.bytes.load_u64_le(b, high - 8) { high -= 8 }
+    while high > low && a[high - 1] == b[high - 1] { high -= 1 }
+    (low, high)
+}
+
+// Exchange changes in both directions. The caller holds the lock.
+fn Machine.shared_sync(mut vm: Machine, line: u64) needs { std.sys.Fs } fails { Issue } {
+    let first = vm.shared_word(0, line)?
+    let version = first
+    let work = 0u64
+    for i in 0..vm.shared.blocks.len() {
+        let buffer = vm.shared.blocks[i].buffer
+        work += 64 + vm.shared.blocks[i].twin.len()
+        let (low, high) = changed_range(vm.buffers[buffer].view_of(), vm.shared.blocks[i].twin.view_of())
+        if low == high { continue }
+        let offset = vm.shared.blocks[i].offset
+        // Others may have changed the bytes in between.
+        let now = vm.shared_read(offset + low, high - low, line)?
+        for j in low..high {
+            let own = vm.buffers[buffer][j]
+            if own != vm.shared.blocks[i].twin[j] { now[j - low] = own }
+            let byte = now[j - low]
+            vm.buffers[buffer][j] = byte
+            vm.shared.blocks[i].twin[j] = byte
+        }
+        vm.shared_write(offset + low, now.view_of(), line)?
+        vm.shared_put(CHANGES + version % CHANGE_LIMIT * 8, offset, line)?
+        version += 1
+    }
+    if version != first { vm.shared_put(0, version, line)? }
+    let missed = first - vm.shared.version
+    vm.shared.version = version
+    if missed > 0 && !vm.shared.blocks.is_empty() {
+        // The entries written above have replaced the oldest ones.
+        let changes = if missed + (version - first) > CHANGE_LIMIT { [] } else { vm.shared_read(CHANGES, CHANGE_LIMIT * 8, line)? }
+        for i in 0..vm.shared.blocks.len() {
+            let offset = vm.shared.blocks[i].offset
+            let stale = changes.is_empty()
+            for k in 0..(if stale { 0u64 } else { missed }) {
+                if std.bytes.load_u64_le(changes.view_of(), (first - 1 - k) % CHANGE_LIMIT * 8) == offset { stale = true; break }
+            }
+            if !stale { continue }
+            let now = vm.shared_read(offset, vm.shared.blocks[i].twin.len(), line)?
+            work += now.len()
+            vm.buffers[vm.shared.blocks[i].buffer] = now.clone()
+            vm.shared.blocks[i].twin = now
+        }
+    }
+    vm.spend_steps(1 + work / 64, line)?
+}
+
+fn Machine.shared_exchange(mut vm: Machine, line: u64) needs { std.sys.Fs } fails { Issue } {
+    if vm.shared.blocks.is_empty() || vm.shared.fd < 0 { return }
+    vm.shared_lock(line)?
+    defer vm.shared_unlock()
+    vm.shared_sync(line)?
+}
+
+// A loop without Atomics must still see the writes of others some day.
+fn Machine.shared_turn(mut vm: Machine, line: u64) needs { std.sys.Fs } fails { Issue } {
+    vm.shared.turns += 1
+    if vm.shared.turns % 256 == 0 { vm.shared_exchange(line)? }
+}
+
+// The place of a buffer in the file. The first use copies it there.
+fn Machine.shared_publish(mut vm: Machine, value: Value, line: u64) -> u64 needs { std.sys.Fs } fails { Issue } {
+    if vm.shared.known.lookup(value.index) is .Some(at) { return vm.shared.blocks[at].offset }
+    if value.number != 0.0 { fail Issue { line, message: "Sending a growable SharedArrayBuffer to a worker thread is unsupported in BloodJS" } }
+    vm.shared_open(line)?
+    let size = vm.buffers[value.index].len()
+    vm.charge(size + 64, line)?
+    vm.shared_lock(line)?
+    defer vm.shared_unlock()
+    let offset = std.num.max(vm.shared_word(FREE, line)?, BLOCKS)
+    if offset + size > SHARED_LIMIT { fail Issue { line, message: "The worker threads share more than 256 MiB" } }
+    vm.shared_put(FREE, offset + (size + 7) / 8 * 8 + 8, line)?
+    let bytes = vm.buffers[value.index].clone()
+    vm.shared_write(offset, bytes.view_of(), line)?
+    vm.shared_keep(value.index, offset, move bytes)
+    // A waitAsync from before now waits for notifications from everywhere.
+    let waiting: Vec<u64> = []
+    for i in 0..vm.bun.events.timers.len() {
+        let timer = vm.bun.events.timers[i]
+        if timer.callback.text != "promise.atomicWait" || timer.callback.index != 0 || vm.views[timer.args[1].index].buffer != value.index { continue }
+        let j = waiting.len()
+        waiting.push(i)
+        while j > 0 && vm.bun.events.timers[waiting[j - 1]].id > timer.id { waiting.swap(j - 1, j); j -= 1 }
+    }
+    for i in waiting {
+        let slot = vm.shared_enlist(offset + vm.bun.events.timers[i].args[2].number.to_u64(), line)?
+        vm.bun.events.timers[i].callback.index = slot + 1
+    }
+    offset
+}
+
+priv fn Machine.shared_keep(mut vm: Machine, buffer: u64, offset: u64, move twin: Vec<u8>) {
+    vm.shared.known.insert(buffer, vm.shared.blocks.len())
+    vm.shared.blocks.push(SharedBlock { buffer, offset, twin })
+    // The rollback after a test must not reuse the index of the buffer.
+    vm.escaped = true
+}
+
+// A SharedArrayBuffer for a place that another process published.
+fn Machine.shared_adopt(mut vm: Machine, offset: u64, size: u64, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    vm.shared_open(line)?
+    vm.identity += 1
+    for block in vm.shared.blocks {
+        if block.offset == offset { return Value { kind: Kind.Buffer, index: block.buffer, scope: vm.identity } }
+    }
+    let store = vm.new_bytes("ArrayBuffer", [number(size.to_f64())], line)?
+    store.scope = vm.identity
+    vm.charge(size + 64, line)?
+    vm.shared_lock(line)?
+    defer vm.shared_unlock()
+    vm.shared_sync(line)?
+    let bytes = vm.shared_read(offset, size, line)?
+    vm.buffers[store.index] = bytes.clone()
+    vm.shared_keep(store.index, offset, move bytes)
+    store
+}
+
+// Atomics on a published buffer. All conversions are done and nothing in here
+// runs JavaScript. count belongs to notify, timeout to the two waits.
+fn Machine.shared_atomic(mut vm: Machine, op: str, array: Value, index: u64, operand: Value, bits: u64, replacement: u64, limit: f64, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    let view = vm.views[array.index]
+    let width = array.kind.element_width()
+    let offset = view.start + index * width
+    let place = vm.shared.blocks[vm.shared.known.lookup(view.buffer) ?? fail shared_problem(line)].offset + offset
+    let mask = std.u64.MAX >> (64 - width * 8)
+    let slot = std.u64.MAX
+    {
+        vm.shared_lock(line)?
+        defer vm.shared_unlock()
+        vm.shared_sync(line)?
+        if op == "notify" { return vm.shared_notify(place, limit, line)? }
+        let old = vm.store_bits(view.buffer, array.kind, offset)
+        if op == "load" { return element_value(array.kind, old) }
+        if !(op is "wait" | "waitAsync") {
+            vm.write_store(view.buffer, offset, width, if op == "store" { bits } else { atomic_update(op, old, bits, mask, replacement) })
+            vm.shared_sync(line)?
+            return if op == "store" { operand } else { element_value(array.kind, old) }
+        }
+        let status = if old != (bits & mask) { "not-equal" } else if limit <= 0.0 { "timed-out" } else { "" }
+        if !status.is_empty() {
+            if op == "wait" { return string(status) }
+            return vm.wait_record(false, string(status), line)?
+        }
+        slot = vm.shared_enlist(place, line)?
+    }
+    if op == "waitAsync" {
+        let promise = try { vm.atomic_waiter(array, index, limit, line)? } catch { e => {
+            let _ = vm.shared_leave(slot, line)?
+            fail e
+        } }
+        let last = vm.bun.events.timers.len() - 1
+        vm.bun.events.timers[last].callback.index = slot + 1
+        return vm.wait_record(true, promise, line)?
+    }
+    let ended = try { vm.shared_wait(slot, limit, line)? }
+    // A notification that counted this waiter came before the time was up.
+    let notified = vm.shared_leave(slot, line)?
+    ended?
+    vm.shared_exchange(line)?
+    string(if notified { "ok" } else { "timed-out" })
+}
+
+fn Machine.wait_record(mut vm: Machine, asynchronous: bool, value: Value, line: u64) -> Value fails { Issue } {
+    vm.record(Kind.Object, Record { ordinary: true, properties: [
+        Property { name: "async", value: boolean(asynchronous) }, Property { name: "value", value: value.clone() },
+    ] }, line)?
+}
+
+// Take a waiter slot. The caller holds the lock.
+priv fn Machine.shared_enlist(mut vm: Machine, place: u64, line: u64) -> u64 needs { std.sys.Fs } fails { Issue } {
+    let used = vm.shared_word(WAITERS_USED, line)?
+    let slots = vm.shared_read(WAITERS, used * 32, line)?
+    let slot = for i in 0..used { if std.bytes.load_u64_le(slots.view_of(), i * 32) == 0 { break i } } else { used }
+    if slot == WAITER_LIMIT { fail Issue { line, message: "Too many atomic waits" } }
+    if slot == used { vm.shared_put(WAITERS_USED, used + 1, line)? }
+    let order = vm.shared_word(WAIT_ORDER, line)?
+    vm.shared_put(WAIT_ORDER, order + 1, line)?
+    let data = std.bytes.Bytes.new()
+    for word in [WAITING, vm.shared.name, place, order] { data.push_u64_le(word) }
+    vm.shared_write(WAITERS + slot * 32, data.view_of(), line)?
+    slot
+}
+
+// Give a slot back. True if a notification had reached it.
+fn Machine.shared_leave(mut vm: Machine, slot: u64, line: u64) -> bool needs { std.sys.Fs } fails { Issue } {
+    vm.shared_lock(line)?
+    defer vm.shared_unlock()
+    let state = vm.shared_word(WAITERS + slot * 32, line)?
+    vm.shared_put(WAITERS + slot * 32, 0, line)?
+    state == NOTIFIED
+}
+
+// Wake the oldest waiters first. The caller holds the lock.
+priv fn Machine.shared_notify(mut vm: Machine, place: u64, count: f64, line: u64) -> Value needs { std.sys.Fs } fails { Issue } {
+    let used = vm.shared_word(WAITERS_USED, line)?
+    let slots = vm.shared_read(WAITERS, used * 32, line)?
+    let woken = 0u64
+    while woken.to_f64() < count {
+        vm.spend_steps(1 + used / 8, line)?
+        let best = std.u64.MAX
+        let order = std.u64.MAX
+        for i in 0..used {
+            if std.bytes.load_u64_le(slots.view_of(), i * 32) != WAITING || std.bytes.load_u64_le(slots.view_of(), i * 32 + 16) != place { continue }
+            let own = std.bytes.load_u64_le(slots.view_of(), i * 32 + 24)
+            if own < order { best = i; order = own }
+        }
+        if best == std.u64.MAX { break }
+        slots[best * 32] = 0
+        // The waiter of a dead process frees its slot and does not count.
+        let alive = vm.shared_wake(std.bytes.load_u64_le(slots.view_of(), best * 32 + 8))
+        vm.shared_put(WAITERS + best * 32, if alive { NOTIFIED } else { 0u64 }, line)?
+        if alive { woken += 1 }
+    }
+    number(woken.to_f64())
+}
+
+// False if nobody has that name any more.
+fn Machine.shared_wake(mut vm: Machine, name: u64) -> bool needs { std.sys.Fs } {
+    if name == vm.shared.name { vm.shared.stirred = true; return true }
+    let path = "${vm.temp_base()}/wake-$name"
+    try { let _ = host_text("wake", [path])?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn Machine.shared_drain(mut vm: Machine) needs { std.sys.Fs } {
+    let data = std.bytes.Bytes.new()
+    host("read", ["${vm.shared.wake}", "-1", "4096"], mut data) ?? return
+    vm.shared.stirred = true
+}
+
+// Whether another process could still notify or send something.
+fn Machine.shared_company(vm: Machine) -> bool {
+    if vm.children.forked { return true }
+    for child in vm.children.list { if child.pid != 0 && !child.exited { return true } }
+    false
+}
+
+// Block until a notification or the end of the time. The limits of the test
+// apply. The parent of a worker ends it, so it may wait as long as it likes.
+priv fn Machine.shared_wait(mut vm: Machine, slot: u64, timeout: f64, line: u64) needs { std.sys.Fs } fails { Issue } {
+    vm.start_host_jobs()
+    let started = std.perf.now_ns()
+    let until = if !timeout.is_finite() || timeout > 9000000000000.0 { std.u64.MAX } else { started + (timeout * 1000000.0).ceil().to_u64() }
+    let nested = vm.shared.blocked
+    vm.shared.blocked = true
+    defer { vm.shared.blocked = nested }
+    vm.shared.lost = ""
+    vm.children.idle = 0
+    loop {
+        if vm.shared_word(WAITERS + slot * 32, line)? == NOTIFIED || std.perf.now_ns() >= until { return }
+        if vm.shared.lost.starts_with("engine ") { fail Issue { line, message: "Worker thread: ${vm.shared.lost["engine ".len()..]}" } }
+        if until == std.u64.MAX && !vm.shared_company() {
+            // The end of the last worker can follow its notification.
+            if vm.shared_word(WAITERS + slot * 32, line)? == NOTIFIED { return }
+            let reason = if vm.shared.lost.is_empty() { "" } else { ": ${vm.shared.lost["error ".len()..]}" }
+            fail Issue { line, message: "Atomics.wait has no timeout and no worker thread is left to end it$reason" }
+        }
+        if vm.children.worker.is_empty() { vm.check_child_wait(started, line, true)? }
+        vm.await_children(until)?
+    }
+}
+
+// Turn notified waitAsync calls into settlements.
+fn Machine.shared_settle(mut vm: Machine, line: u64) needs { std.sys.Fs } fails { Issue } {
+    let settled = false
+    for i in 0..vm.bun.events.timers.len() {
+        if vm.bun.events.timers[i].callback.text != "promise.atomicWait" || vm.bun.events.timers[i].callback.index == 0 { continue }
+        let slot = vm.bun.events.timers[i].callback.index - 1
+        if vm.shared_word(WAITERS + slot * 32, line)? != NOTIFIED { continue }
+        let _ = vm.shared_leave(slot, line)?
+        vm.bun.events.timers[i].callback = builtin("promise.atomicWake")
+        vm.bun.events.timers[i].at = SETTLED
+        settled = true
+    }
+    // As after a wait that blocks: the code that goes on sees what was written before notify().
+    if settled { vm.shared_exchange(line)? }
+}
+
+// A process is gone. Its waits and ports end with it.
+fn Machine.shared_bury(mut vm: Machine, name: u64, line: u64) needs { std.sys.Fs } fails { Issue } {
+    if vm.shared.fd < 0 { return }
+    let path = "${vm.temp_base()}/lost-$name"
+    let reason = std.sys.Fs.read_text(path) ?? ""
+    if !reason.is_empty() { vm.shared.lost = reason }
+    let bereaved: Vec<u64> = []
+    {
+        vm.shared_lock(line)?
+        defer vm.shared_unlock()
+        let used = vm.shared_word(WAITERS_USED, line)?
+        let slots = vm.shared_read(WAITERS, used * 32, line)?
+        for i in 0..used { if std.bytes.load_u64_le(slots.view_of(), i * 32 + 8) == name { vm.shared_put(WAITERS + i * 32, 0, line)? } }
+        let ports = vm.shared_word(NEXT_PORT, line)?
+        let owners = vm.shared_read(PORTS, ports * 16, line)?
+        for i in 0..ports * 2 {
+            if std.bytes.load_u64_le(owners.view_of(), i * 8) != name { continue }
+            vm.shared_put(PORTS + i * 8, PORT_CLOSED, line)?
+            bereaved.push(std.bytes.load_u64_le(owners.view_of(), (i ^ 1) * 8))
+        }
+    }
+    vm.shared.stirred = true
+    for other in bereaved { if other != 0 && other != PORT_CLOSED && other != name { let _ = vm.shared_wake(other) } }
+}
+
+// Two owner words for a new pair of ports. The caller owns both.
+fn Machine.port_pair(mut vm: Machine, line: u64) -> u64 needs { std.sys.Fs } fails { Issue } {
+    vm.shared_open(line)?
+    vm.shared_lock(line)?
+    defer vm.shared_unlock()
+    let id = vm.shared_word(NEXT_PORT, line)?
+    if id == PORT_LIMIT { fail Issue { line, message: "Too many message ports for worker threads" } }
+    vm.shared_put(NEXT_PORT, id + 1, line)?
+    for side in 0..2u64 { vm.shared_put(port_owner(id, side), vm.shared.name, line)? }
+    id
+}
+
+fn port_owner(id: u64, side: u64) -> u64 { PORTS + id * 16 + side * 8 }
+
+test "changed_range finds the outermost differences" {
+    let a: Vec<u8> = []
+    a.resize_u8(40, 7)
+    let b = a.clone()
+    assert changed_range(a.view_of(), b.view_of()) == (40, 40)
+    b[3] = 1
+    b[33] = 1
+    assert changed_range(a.view_of(), b.view_of()) == (3, 34)
+    b[3] = 7
+    assert changed_range(a.view_of(), b.view_of()) == (33, 34)
+}

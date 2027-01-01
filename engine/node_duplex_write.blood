@@ -6,27 +6,28 @@ namespace bloodjs
 fn Machine.duplex_done(mut vm: Machine, p: Program, token: u64, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if vm.heap[token].items.len() != 2 { fail Issue { line, message: "Multiple Duplex hook callbacks" } }
     let stream = vm.heap[token].items[0].clone()
-    let output = vm.heap[token].items[1].truth()
+    let hook = vm.heap[token].items[1].text.clone()
+    let output = hook is "_transform" | "_flush"
     let error = if args.is_empty() { Value {} } else { args[0].clone() }
     vm.heap[token].items.push(error.clone())
     if error.nullish() && output && args.len() > 1 && !args[1].nullish() {
         let s = vm.duplex_state(stream, line)?
         let _ = vm.duplex_push(p, stream, s, args[1], Value {}, line)?
     }
+    if error.nullish() && hook is "_final" | "_flush" { vm.duplex_ended(p, stream, hook, line)? }
     Value {}
 }
 
 priv fn Machine.duplex_hook(mut vm: Machine, p: Program, stream: Value, name: str, move args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let hook = vm.read_member(p, stream, name, line)?
     if hook.kind == Kind.Undefined {
-        if name is "_flush" | "_final" { return Value {} }
+        if name is "_flush" | "_final" { vm.duplex_ended(p, stream, name, line)?; return Value {} }
         fail vm.node_error(line, "ERR_METHOD_NOT_IMPLEMENTED", "The $name() method is not implemented", "Error")?
     }
     if vm.depth >= vm.depth_limit(128) { fail Issue { line, message: "BloodJS recursion limit exceeded" } }
     vm.depth += 1
     defer { vm.depth -= 1 }
-    let output = name is "_transform" | "_flush"
-    let token = vm.record(Kind.Object, Record { items: [stream.clone(), boolean(output)] }, line)?
+    let token = vm.record(Kind.Object, Record { items: [stream.clone(), string(name)] }, line)?
     vm.charge(192, line)?
     args.push(Value { kind: Kind.Builtin, text: "node.duplex.done", index: token.index })
     let result = vm.call(p, hook, args, line, false, stream)?
@@ -39,18 +40,35 @@ priv fn Machine.duplex_hook(mut vm: Machine, p: Program, stream: Value, name: st
 priv fn Machine.duplex_finish(mut vm: Machine, p: Program, stream: Value, s: u64, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     if vm.heap[s].duplex_field("finishing").truth() { return }
     vm.heap[s].set_field("finishing", boolean(true))
-    let callback = vm.heap[s].duplex_field("endCallback")
-    let error = vm.duplex_hook(p, stream, "_final", [], line)?
-    if error.nullish() && vm.heap[s].duplex_field("transform").truth() {
-        error = vm.duplex_hook(p, stream, "_flush", [], line)?
-        if error.nullish() { let _ = vm.duplex_push(p, stream, s, Value { kind: Kind.Null }, Value {}, line)? }
+    vm.duplex_last(p, stream, "_final", line)?
+    // Like Node, end() hears of an error that a closing hook has left.
+    let error = vm.heap[stream.index].duplex_field("errored")
+    if !error.nullish() || (vm.heap[stream.index].duplex_field("destroyed").truth() && !vm.heap[s].duplex_field("finalized").truth()) {
+        let callback = vm.heap[s].duplex_field("endCallback")
+        vm.heap[s].set_field("endCallback", Value {})
+        if !callback.nullish() && !error.nullish() { vm.duplex_defer(stream, "callback", line, callback, error)? }
     }
-    if !error.nullish() {
-        if !callback.nullish() { vm.duplex_defer(stream, "callback", line, callback, error)? }
-        return vm.duplex_destroy(stream, error, line)?
-    }
+}
+
+// Run one of the two closing hooks. A callback without an error goes on
+// through duplex_ended.
+priv fn Machine.duplex_last(mut vm: Machine, p: Program, stream: Value, hook: str, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let error = vm.duplex_hook(p, stream, hook, [], line)?
+    if !error.nullish() { vm.duplex_destroy(stream, error, line)? }
+}
+
+// The callback of a closing hook. As in Node, a stream that is destroyed by
+// now never finishes, and one that is destroyed later still does.
+priv fn Machine.duplex_ended(mut vm: Machine, p: Program, stream: Value, hook: str, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.heap[stream.index].duplex_field("destroyed").truth() { return }
+    let s = vm.duplex_state(stream, line)?
+    let transform = vm.heap[s].duplex_field("transform").truth()
+    if transform && hook == "_final" { return vm.duplex_last(p, stream, "_flush", line)? }
+    if transform { let _ = vm.duplex_push(p, stream, s, Value { kind: Kind.Null }, Value {}, line)? }
+    let final = transform || vm.read_member(p, stream, "_final", line)?.kind != Kind.Undefined
+    vm.heap[s].set_field("finalized", boolean(final))
     let _ = vm.emit_event(p, stream, "prefinish", [], line)?
-    vm.duplex_defer(stream, "finish", line, callback)?
+    vm.duplex_defer(stream, "finish", line)?
 }
 
 // A transform can retain the current write until a reader makes room.
@@ -206,8 +224,12 @@ fn Machine.duplex_write(mut vm: Machine, p: Program, stream: Value, s: u64, end:
         vm.heap[id].set_field("writableEnded", boolean(true))
         vm.heap[id].set_field("writableNeedDrain", boolean(false))
         if sink {
-            if !callback.nullish() { vm.charge(72, line)?; vm.heap[s].items.push(callback) }
             vm.writable_finish(p, stream, s, line)?
+            // Like Node, end() hears of an error that _final has left.
+            let error = vm.heap[id].duplex_field("errored")
+            if callback.nullish() { return stream.clone() }
+            if !error.nullish() { vm.duplex_defer(stream, "callback", line, callback, error)? }
+            else { vm.charge(72, line)?; vm.heap[s].items.push(callback) }
             return stream.clone()
         }
         vm.heap[s].set_field("endCallback", callback)

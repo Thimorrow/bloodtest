@@ -145,6 +145,7 @@ class VitestConfig(unittest.TestCase):
         )
         reports = [json.loads(line) for line in proc.stdout.splitlines()]
         self.assertEqual([self.logs(r) for r in reports], [[self.ORDER]] * 2, proc)
+        self.assertEqual(proc.returncode, 0, proc)
 
     def test_every_file_gets_its_own_setup(self):
         self.write("vitest.config.mjs", 'export default { test: { setupFiles: "./setup.js" } }')
@@ -468,7 +469,7 @@ class VitestConfig(unittest.TestCase):
         config("lib1.ts", "setup1.ts")
         run("1,1,")
         proc = subprocess.run([BIN, "--native", "--json"], cwd=self.root, env=self.env(), capture_output=True, text=True, timeout=20, check=False)
-        self.assertEqual(json.loads(proc.stdout)["failed"], 1, proc)
+        self.assertEqual((json.loads(proc.stdout)["failed"], proc.returncode), (1, 1), proc)
 
     def test_tsconfig_paths_need_the_plugin(self):
         self.write("tsconfig.json", '{"compilerOptions": {"paths": {"~/*": ["./src/*"]}}}')

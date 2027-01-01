@@ -212,6 +212,16 @@ class NodeUtilities(unittest.TestCase):
     def test_structures(self):
         self.run_js(STRUCTURES, 3)
 
+    def test_format_number_directives(self):
+        self.run_js(HEADER + '''
+test("number directives convert like Node", () => {
+    const inputs = [undefined, null, {}, [], true, "2", "5px", 1.5, {valueOf: () => 3, toString: () => "4.5"}, 1n, Symbol("s"), /1/g];
+    assert.deepEqual(inputs.map(value => util.format("%d %i %f", value, value, value)), [
+        "NaN NaN NaN", "0 NaN NaN", "NaN NaN NaN", "0 NaN NaN", "1 NaN NaN", "2 2 2", "NaN 5 5", "1.5 1 1.5", "3 4 4.5", "1n 1n 1", "NaN NaN NaN", "NaN NaN NaN",
+    ]);
+});
+''', 1)
+
     def test_util_type_checks_and_shared_bindings(self):
         self.run_js(HEADER + """
             import types, {isDate} from "node:util/types";
@@ -314,8 +324,8 @@ class NodeUtilities(unittest.TestCase):
             ('createHash("sha256").update("ff", "hex");', "UTF-8"),
             ('equal({get x() { return 1; }}, {x:1});', "Unsupported getter"),
             ('equal(createHash("sha256"), createHash("sha256"));', "opaque Node objects"),
-            ('equal(new Uint8Array(2000001), new Uint8Array(2000001));', "Comparison limit"),
-            ('timingSafeEqual(new Uint8Array(2000001), new Uint8Array(2000001));', "execution limit"),
+            ('const a = new Uint8Array(250000000), b = new Uint8Array(250000000); equal(a, b); equal(a, b);', "Comparison limit"),
+            ('const a = new Uint8Array(250000000), b = a.slice(); timingSafeEqual(a, b); timingSafeEqual(a, b);', "execution limit"),
         ):
             with self.subTest(body=body):
                 errors = self.run_js(HEADER + 'test("unsupported", () => { try { ' + body +

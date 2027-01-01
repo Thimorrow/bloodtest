@@ -755,7 +755,7 @@ var batch bundleBatch
 func bt_expect(entry *C.char, n C.size_t) {
 	path := C.GoStringN(entry, C.int(n))
 	batch.files++
-	if c := vitest.Load(); c != nil && (c.hooks != nil || c.Lingui || c.KitRuntime != "" || c.moduleEntries[path]) {
+	if c := vitest.Load(); c != nil && (c.volatile() || c.moduleEntries[path]) {
 		return
 	}
 	batch.entries = append(batch.entries, path)

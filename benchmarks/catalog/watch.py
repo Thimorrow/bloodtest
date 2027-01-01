@@ -17,6 +17,7 @@ from compare import CONDITION, FAULTS, HERE, PREAMBLE, prepare, summarize
 
 MODES = {
     "bloodtest": "JavaScriptCore, fresh JS environment per run",
+    "bloodtest-blood": "BloodJS, fresh JS environment per run",
     "bloodtest-hot": "JavaScriptCore, reused JS environment per file",
     "bun": "Bun test, default watch isolation",
 }
@@ -44,7 +45,7 @@ def receive(pipe, bun, timeout=30):
             return data
 
 
-def verify(data, bun, nonce):
+def verify(data, bun, nonce, *, engine="blood"):
     failures = FAULTS if nonce == 1 else []
     passed, failed = 80 - len(failures), len(failures)
     marker = f"BLOODTEST_CATALOG {nonce} {passed} {failed} [{'|'.join(failures)}]"
@@ -59,7 +60,7 @@ def verify(data, bun, nonce):
     else:
         report = json.loads(data)
         keys = ("engine", "files", "passed", "failed", "skipped")
-        if tuple(report.get(k) for k in keys) != ("blood", 1, passed, failed, 0):
+        if tuple(report.get(k) for k in keys) != (engine, 1, passed, failed, 0):
             raise RuntimeError("Unexpected native watch engine or counts")
         output = "\n".join(report.get("logs", []))
     if re.findall(r"BLOODTEST_CATALOG [^\r\n]*", output) != [marker]:
@@ -70,6 +71,8 @@ def measure(name, folder, runs):
     bun = name == "bun"
     command, version = prepare("bun" if bun else "bloodtest", folder)
     command.insert(-1, "--watch")
+    if name == "bloodtest-blood":
+        command[command.index("--native")] = "--blood"
     if name == "bloodtest-hot":
         command.insert(-1, "--hot")
 
@@ -115,7 +118,7 @@ def measure(name, folder, runs):
                 data = receive(proc.stdout, bun)
                 elapsed = (time.perf_counter_ns() - start) / 1e6
                 try:
-                    verify(data, bun, nonce)
+                    verify(data, bun, nonce, engine="bloodjs" if name == "bloodtest-blood" else "blood")
                 except (ValueError, RuntimeError) as error:
                     raise RuntimeError(f"Edit {nonce}: {error}") from error
                 if nonce >= 3:

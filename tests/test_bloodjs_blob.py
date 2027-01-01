@@ -232,12 +232,13 @@ class BlobTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 1, proc)
             self.assertIn("read callback failed", proc.stderr)
 
-    def test_resource_limits_and_unsupported_stream_are_final(self):
+    def test_resource_limits_are_final(self):
         for expr, error in (("new Blob([new ArrayBuffer(2100000)])", "execution limit"),
-                            ("const o = {get type(){return new Blob([], this);}}; new Blob([], o)", "recursion limit"),
-                            ("const b = new Blob(); b.slice({valueOf(){return b.slice(this);}})", "recursion limit"),
-                            ("new Blob().stream()", "Unsupported Blob method")):
-            proc = subprocess.run([ROOT / "bloodjs", "-e", "try { " + expr + "; } catch (e) {}"],
+                            ("const o = {get type(){return new Blob([], this);}}; new Blob([], o)", "Maximum call stack size exceeded"),
+                            ("const b = new Blob(); b.slice({valueOf(){return b.slice(this);}})", "Maximum call stack size exceeded")):
+            # Only a recursion error may be caught, so any other limit must not reach the catch block.
+            rethrow = "if (e instanceof RangeError) throw e;" if "call stack" in error else ""
+            proc = subprocess.run([ROOT / "bloodjs", "-e", "try { " + expr + "; } catch (e) {" + rethrow + "}"],
                                   cwd=self.root, env=self.env, capture_output=True, text=True, timeout=10)
             self.assertEqual(proc.returncode, 1, proc)
             self.assertIn(error, proc.stderr)

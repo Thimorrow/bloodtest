@@ -15,7 +15,9 @@ class CommonJS(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name).resolve()
+        # The folder above the project belongs to the test as well.
+        self.root = Path(tmp.name).resolve() / "project"
+        self.root.mkdir()
 
     def write(self, name, source):
         path = self.root / name
@@ -70,7 +72,7 @@ class CommonJS(unittest.TestCase):
                 expect(dep.late).toBeUndefined();
                 expect(typeof module).toBe("undefined");
                 expect(typeof exports).toBe("undefined");
-                expect(typeof require).toBe("undefined");
+                expect(typeof require).toBe("function");
             });
         """)
 
@@ -239,8 +241,8 @@ class CommonJS(unittest.TestCase):
         self.write("node_modules/cluster/index.js", 'throw Error("shadowed");')
         self.write("dep.cjs", 'module.exports = require("child_process");')
         self.check('import cp from "node:child_process"; import cjs from "./dep.cjs"; test("same", () => expect(cjs).toBe(cp));')
-        self.write("dep.cjs", 'require("child_process").execSync("echo blocked");')
-        self.check('import "./dep.cjs";', passed=0, error="Child processes are unsupported in BloodJS")
+        self.write("dep.cjs", 'module.exports = String(require("child_process").execSync("echo started"));')
+        self.check('import out from "./dep.cjs"; test("real", () => expect(out).toBe("started\\n"));')
         self.write("dep.cjs", 'require("cluster");')
         self.check('import "./dep.cjs";', passed=0, error="require('cluster')")
 
@@ -306,9 +308,12 @@ class CommonJS(unittest.TestCase):
             import api from "./dep.cjs";
             console.log(api.fs === fs, api.proc === process, api.read());
         """, "true true payload\n")
-        self.write("dep.cjs", 'require("node:fs").writeFileSync("not-allowed", "bad");')
+        self.write("dep.cjs", 'require("node:fs").writeFileSync("../not-allowed", "bad");')
         self.check('import "./dep.cjs"; test("not reached", () => {});', passed=0, error="EACCES")
-        self.assertFalse((self.root / "not-allowed").exists())
+        self.assertFalse((self.root.parent / "not-allowed").exists())
+        self.write("dep.cjs", 'require("node:fs").writeFileSync("allowed", "good");')
+        self.check('import "./dep.cjs"; test("reached", () => {});')
+        self.assertEqual((self.root / "allowed").read_text(), "good")
 
     def test_optional_eval_path_executes_strings_in_its_own_scope(self):
         self.write("dep.cjs", """
@@ -380,12 +385,39 @@ class CommonJS(unittest.TestCase):
             console.log(a.b === b, b.first, b.saved.phase, b.current() === a, a.phase);
         """, "true early late true final\n")
 
+    def test_require_marks_an_es_module_with_a_default_export(self):
+        for name, source in (
+            ("marked", "export default 1; export let n = 1; export const Up = () => { n++; };"),
+            ("plain", "export const a = 1;"),
+            ("own", "export default 1; export const __esModule = false;"),
+        ):
+            self.write(f"node_modules/{name}/package.json", '{"type":"module","exports":"./index.js"}')
+            self.write(f"node_modules/{name}/index.js", source)
+        self.write("load.cjs", """
+            const a = require("marked");
+            a.Up();
+            module.exports = [Object.keys(a).join(), a.__esModule, a.default, a.n, a === require("marked"),
+                "__esModule" in require("plain"), require("own").__esModule];
+        """)
+        self.compare('import seen from "./load.cjs"; console.log(...seen);',
+                     "Up,__esModule,default,n true 1 2 true false false\n")
+        # Both ways to load the module share one instance.
+        entry = self.write("shared.test.mjs", """
+            import seen from "./load.cjs";
+            import * as marked from "marked";
+            import {test} from "node:test";
+            import assert from "node:assert";
+            test("shared", () => assert.deepEqual([seen[3], marked.n, "__esModule" in marked], [2, 2, false]));
+        """)
+        report = json.loads(self.cli(ROOT / "bloodjs", "--test", "--json", entry).stdout)
+        self.assertEqual([report[k] for k in ("engine", "passed", "failed", "skipped")], ["bloodjs", 1, 0, 0], report)
+        self.cli(NODE, entry)
+
     def test_unsupported_requires_and_thrown_errors_propagate(self):
         self.write("other.cjs", "module.exports = 1;")
         self.write("loop.cjs", 'require("./dep.cjs");')
         self.write("esm.mjs", "export default 1;")
         for body, error in (
-            ('const path = "./other.cjs"; require(path);', "local string literal"),
             ('require("node:inspector");', "require('node:inspector')"),
             ('require("another-pkg");', "require('another-pkg')"),
             ('require("./esm.mjs");', "require('./esm.mjs')"),

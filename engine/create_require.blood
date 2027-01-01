@@ -37,23 +37,193 @@ fn Machine.created_require(mut vm: Machine, p: Program, target: Value, args: Vec
     let spec = args[0].text
     if spec.is_empty() { fail vm.node_error(line, "ERR_INVALID_ARG_VALUE", "The argument 'id' must be a non-empty string")? }
     let resolve = target.text == "node.require.resolve"
-    if args.len() != 1 || spec.contains("\0") || spec.len() > 4096 {
+    if (args.len() != 1 && target.text == "node.require") || spec.contains("\0") || spec.len() > 4096 {
         fail Issue { line, message: "Unsupported createRequire arguments" }
     }
     vm.spend_steps(spec.len(), line)?
+    let own = target.text == "commonjs.require"
+    if core_require(spec) && !resolve && vm.jest_replaced(p, node_canonical(spec), line)? is .Some(value) { return value }
+    if vm.bun_host && spec == "bun:sqlite" { return if resolve { string(spec) } else { vm.sqlite_module(p, line)? } }
+    if own && vm.require_host(spec, line)? is .Some(module) { return module }
     // Only expose the same built-in adapters as a default ESM import.
     // A test registrar is not a CommonJS module object.
-    if !offline_module(spec).is_empty() {
+    if !own && !offline_module(spec).is_empty() {
         return if resolve { string(spec) } else { vm.offline_import(spec, "default", line)? }
     }
-    if !(spec is "node:test" | "node:child_process" | "child_process") && node_binding(spec, "default") is .Some(name) {
+    if !own && spec != "node:test" && node_binding(spec, "default") is .Some(name) {
         return if resolve { string(spec) } else { vm.require_builtin(name, line)? }
     }
-    let dir = vm.heap[target.index].items[0].text
-    spend_steps(mut vm.steps, dir.len(), line)?
+    // The require of a CommonJS file names its body, a created one its directory.
+    let owner = if own { vm.body_path(p, target) } else { "" }
+    let dir = if owner.is_empty() { vm.heap[target.index].items[0].text.clone() } else { std.path.parent(owner) ?? "/" }
+    vm.spend_steps(dir.len(), line)?
+    if resolve && vm.resolve_paths(p, std.path.join(dir, "noop.js"), spec, args.get_cloned(1) ?? Value {}, line)? is .Some(found) { return found }
+    let parent = if own { vm.requiring_module(p, target.scope, target.index, line)? } else { Value {} }
     if p.commonjs.created.get_view("$dir\0$spec") is .Some(entry) {
         if resolve { return string(entry.path) }
-        if entry.body != std.u64.MAX { return vm.run_commonjs(p, entry.body, line)? }
+        if vm.jest_replaced(p, entry.path, line)? is .Some(value) { return value }
+        if entry.body != std.u64.MAX { return vm.run_commonjs(p, entry.body, line, parent)? }
     }
-    fail Issue { line, message: "Missing or unsupported createRequire request '$spec'" }
+    vm.request_file(p, dir, spec, resolve, owner, parent, line)?
+}
+
+fn Machine.body_path(vm: Machine, p: Program, require: Value) -> str {
+    vm.with_program(p, require.scope) { code => code.nodes[require.index].text.clone() }
+}
+
+// Code that starts later resolves packages like the test file.
+fn Machine.package_config(vm: Machine, p: Program) -> ViteConfig {
+    vm.with_program(p, 0) { root => ViteConfig { jest_conditions: root.jest_conditions.clone(), haste: root.haste.clone(), babel: root.babel.clone() } }
+}
+
+// What a require finds on disk, before anything checks if it can run.
+enum RequireFile { Found(str), Missing, Unsupported(str) }
+
+// Only a request with nothing behind it is missing, so that an optional
+// dependency can fall back. A file or package that exists but cannot be
+// used stays unsupported. Paths must remain inside root.
+fn find_required(dir: str, spec: str, root: str, config: ViteConfig) -> RequireFile needs { std.sys.Fs } {
+    if !(spec is "." | ".." || spec.starts_with("/") || spec.starts_with("./") || spec.starts_with("../")) {
+        if core_require(spec) || spec.contains(":") { return .Unsupported("") }
+        let lookup = if spec.ends_with("/") && !spec.ends_with("//") { spec[0..spec.len() - 1].clone() } else { spec.clone() }
+        return try { .Found(resolve_package(std.path.join(dir, "package.json"), lookup, config, true)?) } catch {
+            Issue { missing_package: true, .. } => .Missing,
+            Issue { message, .. } => .Unsupported(": $message"),
+        }
+    }
+    let base = std.path.normalize(if spec.starts_with("/") { spec.clone() } else { std.path.join(dir, spec) })
+    if spec.contains("?") || spec.contains("#") || spec.contains("\\") { return .Unsupported("") }
+    let directory = spec.ends_with("/") || spec is "." | ".." || spec.ends_with("/.") || spec.ends_with("/..")
+    for ext in ["", ".js", ".json", ".node"] {
+        if directory { break }
+        if (source_file("$base$ext") ?? .None) is .Some(path) {
+            return if require_inside(root, path) { .Found(path) } else { .Unsupported("") }
+        }
+    }
+    if (try { std.sys.Fs.stat(std.sys.Fs.resolve(base)?)?.kind == .Dir } catch { std.sys.IoError { .. } => false }) {
+        let path = commonjs_directory(std.sys.Fs.resolve(base) ?? base, spec) ?? return .Missing
+        return if require_inside(root, path) { .Found(path) } else { .Unsupported("") }
+    }
+    try { let _ = std.sys.Fs.stat(base)?; .Unsupported("") } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .Missing,
+        std.sys.IoError { .. } => .Unsupported(""),
+    }
+}
+
+// Node can require an ES module.
+priv fn required_module(path: str) -> bool needs { std.sys.Fs } fails { Issue } {
+    path.ends_with(".mjs") || ts_extension(path) || (path.ends_with(".js") && js_package_type(path)? == "module")
+}
+
+// A literal require without a linked target: an addon, which is no program, or
+// a missing file or package. Only report what is certain.
+fn Machine.unlinked_require(mut vm: Machine, p: Program, owner: str, spec: str, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    match find_required(std.path.parent(owner) ?? ".", spec, "", vm.package_config(p)) {
+        .Missing => fail vm.node_error(line, "MODULE_NOT_FOUND", "Cannot find module '$spec' in require('$spec')", "Error")?,
+        .Found(path) if path.ends_with(".node") => return if vm.jest_replaced(p, path, line)? is .Some(value) { value } else { vm.load_addon(p, path, line)? },
+        // Test runners transform the files of the project themselves, and
+        // Jest refuses an ES module.
+        .Found(path) if !vm.testing || (!p.jest_globals && path.contains("/node_modules/")) => {
+            if required_module(path)? { return vm.require_module(p, path, line)? }
+        },
+        _ => {},
+    }
+    fail Issue { line, message: "Missing or unsupported CommonJS require('$spec') from $owner" }
+}
+
+// Packages, JSON and computed names that the loader could not link ahead.
+fn Machine.request_file(mut vm: Machine, p: Program, base: str, spec: str, resolve: bool, owner: str, parent: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let dir = std.sys.Fs.resolve(base) ?? base.clone()
+    if owner.is_empty() {
+        // Node reads the manifest of the requiring file first.
+        try { let _ = package_scope(dir, spec)? } catch {
+            Issue { message, .. } if message.starts_with("Invalid package.json") || message.starts_with("Expected package.json object") =>
+                fail vm.node_error(line, "ERR_INVALID_PACKAGE_CONFIG", message, "Error")?,
+            _ => ?,
+        }
+    }
+    // An absolute path in the project or below tmpdir() belongs to its own package.
+    if spec.starts_with("/") && (within_project_root(posix_absolute(".", line)?, std.path.normalize(spec)) || vm.in_temp(std.path.normalize(spec), line)?) {
+        dir = std.path.parent(std.path.normalize(spec)) ?? dir
+    }
+    let entry = std.path.parent(p.entry_path) ?? ""
+    let root = if !owner.is_empty() { "" } else if package_root(dir) is .Some(scope) { scope }
+        else if !entry.is_empty() && require_inside(entry, dir) { entry } else { dir.clone() }
+    let unsupported = if owner.is_empty() { "Missing or unsupported createRequire request '$spec'" } else { "Missing or unsupported CommonJS require('$spec') from $owner" }
+    let path = match find_required(dir, spec, root, vm.package_config(p)) {
+        .Found(path) => path,
+        .Missing => {
+            let place = if owner.is_empty() { " in a createRequire request" } else { "\nRequire stack:\n- $owner" }
+            fail vm.node_error(line, "MODULE_NOT_FOUND", "Cannot find module '$spec'$place", "Error")?
+        },
+        .Unsupported(reason) => fail Issue { line, message: "$unsupported$reason" },
+    }
+    if resolve { return string(path) }
+    if vm.jest_replaced(p, path, line)? is .Some(value) { return value }
+    if path.ends_with(".node") { return vm.load_addon(p, path, line)? }
+    if vm.required_owner(p, path) is .Some((prog, target)) { return vm.required_value(p, prog, target, line, parent)? }
+    if required_module(path)? {
+        return vm.require_module(p, path, line)?
+    }
+    if !(path.ends_with(".js") || path.ends_with(".cjs") || path.ends_with(".json")) { fail Issue { line, message: unsupported } }
+    // A package brings its own dependencies. A path stays inside root.
+    let local = spec.starts_with(".") || spec.starts_with("/")
+    let (prog, target) = vm.link_required(p, path, if local { root } else { "" }, line, unsupported)?
+    if vm.dyn_programs[prog - 1].uses_wasm { vm.wasm_global(p, line)? }
+    vm.required_value(p, prog, target, line, parent)?
+}
+
+// Links a file as a further program of this VM.
+fn Machine.link_required(mut vm: Machine, p: Program, path: str, root: str, line: u64, unsupported: str = "") -> (u64, CommonJSTarget) needs { std.sys.Fs } fails { Issue } {
+    // Functions compiled at run time have limits of their own.
+    if vm.require_state.linked >= 1024 { fail Issue { line, message: "Dynamic import limit exceeded" } }
+    vm.require_state.linked += 1
+    let loader = Loader { config: vm.package_config(p) }
+    loader.configure_limits(vm.large, vm.stack_units > stack_units(POOL_STACK_BYTES))
+    // Parsing a package again for each of its plugins would hold it many times.
+    for prog in 0..vm.dyn_programs.len() + 1 {
+        vm.with_program(p, prog) { code => code.commonjs.bodies.for_each { file, _ => let _ = loader.owned.insert(file.clone()) } }
+    }
+    // A reload replaces the file itself.
+    let _ = loader.owned.remove(path)
+    let .Some(target) = loader.require_body(path, 1, root, .Package)? else {
+        fail Issue { line, message: if unsupported.is_empty() { "Unsupported CommonJS module $path" } else { unsupported.clone() } }
+    }
+    vm.charge(loader.bytes, line)?
+    loader.program.entry_path = p.entry_path.clone()
+    // The instance stays cached for later tests of this VM.
+    vm.escaped = true
+    (vm.add_program(p, std.mem.replace(mut loader.program, Program {})), target)
+}
+
+fn CommonJSGraph.file(graph: CommonJSGraph, path: str) -> Option<CommonJSTarget> {
+    if graph.bodies.lookup(path) is .Some(id) { return .Some(.Body(id)) }
+    if graph.json_sources.lookup(path) is .Some(id) { return .Some(.Json(id)) }
+    .None
+}
+
+// A file has one instance per VM. The first program that linked it owns it,
+// or the one that reloaded it.
+fn Machine.required_owner(vm: Machine, p: Program, path: str) -> Option<(u64, CommonJSTarget)> {
+    if vm.require_state.reloaded.lookup(path) is .Some(prog) && vm.with_program(p, prog, { code => code.commonjs.file(path) }) is .Some(target) { return .Some((prog, target)) }
+    if vm.with_program(p, 0, { root => root.commonjs.file(path) }) is .Some(target) { return .Some((0, target)) }
+    for i in 0..vm.dyn_programs.len() {
+        if vm.with_program(p, i + 1, { code => code.commonjs.file(path) }) is .Some(target) { return .Some((i + 1, target)) }
+    }
+    .None
+}
+
+fn Machine.required_value(mut vm: Machine, p: Program, prog: u64, target: CommonJSTarget, line: u64, parent: Value = Value {}) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if prog != vm.dyn_active {
+        let lease = vm.enter_program(prog, line)?
+        let result = lease.code.with({ owner => try { vm.required_value(owner, prog, target, line, parent)? } })
+        vm.exit_program(move lease)
+        return result?
+    }
+    match target {
+        .Body(id) => vm.run_commonjs(p, id, line, parent)?,
+        .Json(id) => vm.json_export(p, id, line)?,
+        .Invalid(id) => fail Issue { line, message: "Unsupported createRequire request: ${p.commonjs.diagnostics[id]}" },
+        _ => fail Issue { line, message: "Unsupported createRequire target" },
+    }
 }

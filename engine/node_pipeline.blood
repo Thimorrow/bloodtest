@@ -1,8 +1,89 @@
 namespace bloodjs
 
+// Streams that a program feeds, such as the output of a child process, move
+// through pipe(). A failure of one stream destroys all of them. closing tells
+// which streams close themselves at their end. Only then they are done.
+priv const PIPELINE_JS: str = r#"
+return (streams, closing, options) => new Promise((resolve, reject) => {
+  const last = streams.length - 1;
+  const end = options?.end !== false && !streams[last]._isStdio;
+  const listeners = [];
+  let settled = false;
+  const listen = (stream, name, listener) => { listeners.push([stream, name, listener]); stream.on(name, listener); };
+  const settle = action => value => {
+    if (settled) return;
+    settled = true;
+    for (const [stream, name, listener] of listeners.splice(0)) stream.off(name, listener);
+    signal?.removeEventListener('abort', abort);
+    action(value);
+  };
+  const succeed = settle(resolve);
+  const fail = settle(error => {
+    for (const stream of streams) if (!stream._isStdio) { stream.on('error', () => {}); stream.destroy(); }
+    reject(error);
+  });
+  const signal = options?.signal;
+  const abort = () => fail(Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR', cause: signal.reason }));
+  let open = end ? last + 1 : last;
+  const finished = () => { if (--open === 0) succeed(); };
+  // What a stream went through before this call sends no event again.
+  const fault = (code, message) => Object.assign(new Error(message), { code });
+  if (streams[0].errored) return fail(streams[0].errored);
+  for (const [at, stream] of streams.entries()) {
+    if (at > 0 && (stream.closed || stream.writableFinished)) return fail(fault('ERR_STREAM_UNABLE_TO_PIPE', 'Cannot pipe to a closed or destroyed stream'));
+    if (at === 0 ? stream.closed && !stream.readableEnded : stream.writableEnded) return fail(stream.errored ?? fault('ERR_STREAM_PREMATURE_CLOSE', 'Premature close'));
+  }
+  streams.forEach((stream, at) => {
+    const counts = end || at < last;
+    listen(stream, 'error', fail);
+    listen(stream, 'close', () => {
+      if (at < last ? stream.readableEnded : stream.writableFinished) { if (counts && closing[at]) finished(); return; }
+      fail(fault('ERR_STREAM_PREMATURE_CLOSE', 'Premature close'));
+    });
+    if (at === 0 && stream.readableEnded && (stream.closed || !closing[at])) { finished(); if (at + 1 < last || end) streams[at + 1].end(); return; }
+    if (counts && !closing[at]) listen(stream, at < last ? 'end' : 'finish', finished);
+    if (at < last) stream.pipe(streams[at + 1], { end: end || at + 1 < last });
+  });
+  if (signal) signal.aborted ? abort() : signal.addEventListener('abort', abort, { once: true });
+});
+"#
+
+priv fn Machine.live_pipeline(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let streams = args.clone()
+    let options = Value {}
+    if streams.len() > 2 && !vm.event_stream(streams[streams.len() - 1]) { options = streams.pop() ?? options }
+    if streams.len() < 2 { return .None }
+    for stream in streams { if !vm.event_stream(stream) { return .None } }
+    let start = vm.offline.modules.get_cloned("node.stream.pump") ?? Value {}
+    if start.kind == Kind.Undefined {
+        let factory = vm.engine_script(p, "node:stream", "", PIPELINE_JS, line)?
+        start = vm.call(p, factory, [], line)?
+        vm.offline.modules.insert("node.stream.pump", start.clone())
+        vm.escaped = true
+    }
+    let closing: Vec<Value> = []
+    for stream in streams { closing.push(boolean(vm.closes_itself(stream, line)?)) }
+    let list = vm.record(Kind.Array, Record { items: streams }, line)?
+    .Some(vm.call(p, start, [list, vm.record(Kind.Array, Record { items: closing }, line)?, options], line)?)
+}
+
+// Both sides of a duplex have to end, so Node does not wait for its close.
+priv fn Machine.closes_itself(vm: Machine, stream: Value, line: u64) -> bool fails { Issue } {
+    if stream.text == "node.WriteStream" { return true }
+    if vm.private_slot(stream, "node.duplex").is_none() { return false }
+    let state = vm.heap[vm.duplex_state(stream, line)?]
+    (state.duplex_field("source").truth() || state.duplex_field("sink").truth()) && state.duplex_field("autoDestroy").truth() && state.duplex_field("emitClose").truth()
+}
+
+priv fn Machine.event_stream(vm: Machine, value: Value) -> bool {
+    value.kind == Kind.Object && (vm.heap[value.index].property("_isStdio").is_some() || value.text == "node.WriteStream" ||
+        vm.private_slot(value, "node.duplex").is_some())
+}
+
 // The output promise keeps the iterator and writer alive. Pull only after
 // the previous write callback so even a one-byte highWaterMark is respected.
 fn Machine.pipeline(mut vm: Machine, p: Program, args: Vec<Value>, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.live_pipeline(p, args, line)? is .Some(done) { return done }
     if args.len() != 2 || args[1].kind != Kind.Object || args[1].text != "node.WriteStream" {
         fail Issue { line, message: "Expected pipeline(source, WriteStream)" }
     }
@@ -90,12 +171,11 @@ fn Machine.callback_pipeline(mut vm: Machine, p: Program, args: Vec<Value>, line
     }
     let streams = if args.len() == 2 && args[0].kind == Kind.Array { vm.heap[args[0].index].items.clone() }
         else { args.slice(0, args.len() - 1) }
-    if streams.len() != 2 { fail Issue { line, message: "Expected a source and a destination" } }
     let output = vm.pipeline(p, streams, line)?
     let callback = vm.record(Kind.Object, Record { items: [args[args.len() - 1].clone()] }, line)?
     let job = Value { kind: Kind.Builtin, text: "promise.pipelineCallback", scope: output.index, index: callback.index, number: vm.async_context.to_f64() }
     vm.bun_subscribe(p, output.index, move job, line)?
-    streams[1].clone()
+    streams[streams.len() - 1].clone()
 }
 
 fn Machine.pipeline_callback_job(mut vm: Machine, p: Program, job: Value, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {

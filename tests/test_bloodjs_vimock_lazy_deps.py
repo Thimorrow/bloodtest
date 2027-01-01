@@ -198,7 +198,7 @@ class BloodLazyViMockDeps(unittest.TestCase):
             """,
         )
         data = self.run_bloodjs("used-param-bad.test.ts", (0, 1, 0))
-        self.assertIn("statically known", data["errors"][0])
+        self.assertIn("cannot resolve './nonexistent-native.node'", data["errors"][0])
 
     def test_pure_mock_skips_oversized_source_and_bare_native_package(self):
         self.write("huge.ts", "export const h = '" + ("a" * 2_200_000) + "';\n")

@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -275,9 +276,8 @@ class EventLoop(unittest.TestCase):
         """
         for _ in self.every(source, 2):
             pass
-        # The Bun adapter keeps requiring done() from a synchronous callback.
-        report = self.adapter("bun", 'run("sync", () => { setTimeout(() => {}, 1); });', 0, 1)
-        self.assertIn("pending Bun timer", report["errors"][0])
+        # Bun does not wait for a timer that a synchronous callback leaves.
+        self.adapter("bun", 'run("sync", () => { setTimeout(() => {}, 1); });', 1)
 
     def test_process_lifetime_follows_the_framework(self):
         source = 'run("ends first", () => { setTimeout(() => { throw new Error("after file"); }, 2); });'
@@ -333,7 +333,7 @@ class EventLoop(unittest.TestCase):
         """)
         proc = self.spawn(ROOT / "bloodtest", "--blood", "--json", self.root / "mock.test.js")
         report = json.loads(proc.stdout)
-        self.assertEqual((report["passed"], report["failed"]), (1, 1), report)
+        self.assertEqual((report["passed"], report["failed"], proc.returncode), (1, 1, 1), report)
         self.assertIn("wrong", report["errors"][0])
 
     def test_ava_async_assertions(self):
@@ -350,7 +350,7 @@ class EventLoop(unittest.TestCase):
         """)
         proc = self.spawn(ROOT / "bloodjs", "--test", "--json", path)
         report = json.loads(proc.stdout)
-        self.assertEqual((report["passed"], report["failed"]), (1, 2), report)
+        self.assertEqual((report["passed"], report["failed"], proc.returncode), (1, 2, 1), report)
         self.assertIn("resolved to fine", report["errors"][0])
         self.assertIn("rejected with", report["errors"][1])
 
@@ -389,7 +389,29 @@ class EventLoop(unittest.TestCase):
         """)
         proc = self.spawn(ROOT / "bloodtest", "--blood", "--json", path)
         report = json.loads(proc.stdout)
-        self.assertEqual((report["passed"], report["failed"]), (2, 0), report)
+        self.assertEqual((report["passed"], report["failed"], proc.returncode), (2, 0, 0), report)
+
+    def test_timers_end_on_time(self):
+        """macOS stretches a plain sleep of 10 ms to 15 ms, in a CI job to 100 ms."""
+        path = self.root / "timers.js"
+        path.write_text("""
+            const wait = () => new Promise(done => { const at = performance.now(); setTimeout(() => done(performance.now() - at), 10); });
+            (async () => {
+                const took = [];
+                for (let i = 0; i < 21; i++) took.push(await wait());
+                console.log(JSON.stringify(took.sort((a, b) => a - b)));
+            })();
+        """, encoding="utf-8")
+        # A busy machine can delay any timer, so one calm round is enough.
+        # Plain sleeps are late in every round.
+        end = time.monotonic() + 60
+        while time.monotonic() < end:
+            took = json.loads(subprocess.run([ROOT / "bloodjs", path], capture_output=True, text=True, timeout=20, check=True).stdout)
+            self.assertGreater(took[0], 9.9)
+            if took[10] < 13:
+                return
+            time.sleep(1)
+        self.fail(f"late timers: {took}")
 
 
 if __name__ == "__main__":

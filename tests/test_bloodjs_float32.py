@@ -233,13 +233,15 @@ class Float32Arrays(unittest.TestCase):
             ("new Float32Array(4194304)", "allocation limit"),
             ("new Float32Array({length:9007199254740991})", "allocation limit"),
             ("const a=new Float32Array(510000);a.set(a)", "execution limit"),
-            ("const a={get length(){return new Float32Array(a)}};new Float32Array(a)", "recursion limit"),
-            ("const a=new Float32Array(1);const b={get length(){a.set(b);return 1}};a.set(b)", "recursion limit"),
-            ("const a=new Uint8Array(1);const v={valueOf(){a.set([v]);return 0}};a.set([v])", "recursion limit"),
-            ("const v={valueOf(){return new Float32Array([v])}};new Float32Array([v])", "recursion limit"),
+            ("const a={get length(){return new Float32Array(a)}};new Float32Array(a)", "Maximum call stack size exceeded"),
+            ("const a=new Float32Array(1);const b={get length(){a.set(b);return 1}};a.set(b)", "Maximum call stack size exceeded"),
+            ("const a=new Uint8Array(1);const v={valueOf(){a.set([v]);return 0}};a.set([v])", "Maximum call stack size exceeded"),
+            ("const v={valueOf(){return new Float32Array([v])}};new Float32Array([v])", "Maximum call stack size exceeded"),
         ):
             with self.subTest(code=code):
-                self.entry.write_text("try {" + code + ";} catch(e) {}")
+                # Only a recursion error may be caught, so any other limit must not reach the catch block.
+                rethrow = "if (e instanceof RangeError) throw e;" if "call stack" in error else ""
+                self.entry.write_text("try {" + code + ";} catch(e) {" + rethrow + "}")
                 for tool in ("bloodjs", "bloodrun"):
                     self.assertIn(error, self.cli(tool, status=1).stderr)
 

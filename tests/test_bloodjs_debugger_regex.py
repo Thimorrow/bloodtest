@@ -207,8 +207,8 @@ class DebuggerAndRegexBudget(unittest.TestCase):
         test_file.write_text(
             'import { test, expect } from "vitest";\n'
             'test("default limit", () => {\n'
-            '  const re = /a{4096}b{4096}/;\n'
-            '  expect(re.test("a".repeat(4096) + "b".repeat(4096))).toBe(true);\n'
+            '  const re = new RegExp("a{4096}b{4096}".repeat(16));\n'
+            '  expect(re.test(("a".repeat(4096) + "b".repeat(4096)).repeat(16))).toBe(true);\n'
             '});\n'
         )
         for tool, mode in (("bloodjs", "--test"), ("bloodtest", "--blood")):

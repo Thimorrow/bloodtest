@@ -1,17 +1,5 @@
 namespace bloodjs
 
-// Only modules importing bun:test or opting in with --framework bun see
-// the Bun bindings. Locals win.
-fn Machine.bun_environment(mut vm: Machine, m: Module, parent: u64) -> u64 fails { Issue } {
-    if !vm.bun.explicit {
-        let used = for imp in m.imports { if imp.source == "bun:test" { break true } } else { false }
-        if !used { return parent }
-    }
-    let scope = vm.enter(parent, 0)?
-    vm.define(scope, "Bun", Slot { value: builtin("bun.Bun") })?
-    scope
-}
-
 fn Machine.bun_enqueue_microtask(mut vm: Machine, move job: Value, line: u64) fails { Issue } {
     vm.start_host_jobs()
     if vm.bun.events.timers.len() >= 4096 { fail Issue { line, message: "Too many pending timers" } }
@@ -26,7 +14,7 @@ fn Machine.bun_enqueue_microtask(mut vm: Machine, move job: Value, line: u64) fa
 
 fn Machine.bun_timer(mut vm: Machine, name: str, args: Vec<Value>, line: u64) -> Value fails { Issue } {
     if name is "bun.clearTimeout" | "bun.clearImmediate" | "bun.clearInterval" {
-        if args.is_empty() || args[0].kind != Kind.Number { return Value {} }
+        if args.is_empty() || (args[0].kind != Kind.Number && args[0].text != "node.timer") { return Value {} }
         vm.spend_steps(vm.bun.events.timers.len(), line)?
         for i in 0..vm.bun.events.timers.len() {
             if vm.bun.events.timers[i].at >= MACROTASK && !(vm.bun.events.timers[i].callback.text is "node.callback" | "promise.timeout" | "promise.atomicWait") &&
@@ -70,14 +58,25 @@ fn Machine.bun_timer(mut vm: Machine, name: str, args: Vec<Value>, line: u64) ->
     vm.charge(192 + 72 * (args.len() - first), line)?
     let callback = args[0].clone()
     if interval {
-        let state = vm.record(Kind.Object, Record { items: [callback, number(wait.to_f64()), boolean(true), number(0.0)] }, line)?
+        let state = vm.record(Kind.Object, Record { items: [callback, number(wait.to_f64()), boolean(true), boolean(false)] }, line)?
         callback = Value { kind: Kind.Builtin, text: "promise.interval", index: state.index, scope: vm.async_context, number: id.to_f64() }
     } else if host || callback.callable() {
         let captured = vm.record(Kind.Object, Record { items: [callback.clone()] }, line)?
         callback = Value { kind: Kind.Builtin, text: if host { "node.callback" } else { "promise.callback" }, index: captured.index, scope: vm.async_context }
     }
     vm.bun.events.timers.push(MochaTimer { id, at, callback, args: args.slice(first, args.len()) })
-    if micro || tick { Value {} } else { number(id.to_f64()) }
+    if micro || tick { return Value {} }
+    if vm.node_frame.token != 0 && !host && (timer || name == "bun.setImmediate") {
+        let handle = vm.record(Kind.Object, Record {}, line)?
+        handle.text = "node.timer"
+        handle.number = id.to_f64()
+        for key in ["ref", "unref", "hasRef"] {
+            vm.charge(96, line)?
+            vm.heap[handle.index].append_field(key, Value { kind: Kind.Builtin, text: "nodeTimer.$key", index: id, scope: handle.index })
+        }
+        return handle
+    }
+    number(id.to_f64())
 }
 
 // The code awaiting a different promise at dispatch cannot catch this.
@@ -85,8 +84,8 @@ priv fn Machine.run_job(mut vm: Machine, p: Program, context: u64, callback: Val
     try { let _ = vm.in_context(p, context, callback, args, line)? } catch {
         Issue { thrown: true, message, value, .. } => {
             let text = "Uncaught async callback exception: $message"
-            vm.bun.uncaught = .Some(Issue { line, message: text.clone(), thrown: true, value })
-            fail Issue { line, message: text }
+            vm.bun.uncaught = .Some(Issue { line, message: text.clone(), thrown: true, value: value.clone() })
+            fail Issue { line, message: text, value }
         },
         _ => ?,
     }
@@ -103,13 +102,14 @@ fn Machine.bun_dispatch(mut vm: Machine, p: Program, index: u64, line: u64) need
     if job.callback.kind == Kind.Builtin {
         // An await that failed or timed out leaves its token unclaimed.
         if job.callback.text == "promise.shadowImport" { return vm.shadow_import_job(p, job.callback, job.args, line)? }
-        if job.callback.text is "promise.module" | "promise.moduleDone" | "promise.namespace" {
+        if job.callback.text is "promise.module" | "promise.moduleDone" | "promise.namespace" | "promise.isolated" {
             return vm.module_reaction(p, job.callback, line)?
         }
         if job.callback.text == "promise.import" { return vm.import_job(p, job.callback, job.args[0], line)? }
         if job.callback.text == "bun.resume" { let _ = vm.bun.continued.insert(job.callback.index); return }
         if job.callback.text == "node.fscb.dispatch" { return vm.fs_callback_job(p, job.callback, job.args)? }
         if job.callback.text.starts_with("promise.web.") { return vm.web_job(p, job.callback, line)? }
+        if job.callback.text == "node.child.event" { return vm.run_job(p, job.callback.scope, job.args[0], job.args.slice(1, 4), job.callback.index)? }
         if job.callback.text == "node.duplex.job" { return vm.duplex_job(p, job.callback, job.args)? }
         if job.callback.text == "node.reader.job" { return vm.reader_job(p, job.callback, job.args[0])? }
         if job.callback.text == "node.writer.flush" {
@@ -117,7 +117,8 @@ fn Machine.bun_dispatch(mut vm: Machine, p: Program, index: u64, line: u64) need
         }
         if job.callback.text == "promise.timeout" { return vm.signal_timeout(p, job.callback, line)? }
         if job.callback.text is "promise.atomicWait" | "promise.atomicWake" {
-            let status = if job.callback.text == "promise.atomicWake" { "ok" } else { "timed-out" }
+            let notified = job.callback.index != 0 && vm.agents.is_none() && vm.shared_leave(job.callback.index - 1, line)?
+            let status = if notified || job.callback.text == "promise.atomicWake" { "ok" } else { "timed-out" }
             return vm.bun_settle(p, job.args[0].index, string(status), false, line)?
         }
         if job.callback.text.starts_with("promise.codec.") { return vm.codec_job(p, job.callback, line)? }
@@ -134,7 +135,10 @@ fn Machine.bun_dispatch(mut vm: Machine, p: Program, index: u64, line: u64) need
         if job.callback.text == "promise.pipeline" { return vm.pipeline_step(p, job.callback, [], line)? }
         if job.callback.text == "promise.iterator" { return vm.iterator_reaction(p, job.callback, line)? }
         if job.callback.text.starts_with("promise.blob.") { return vm.blob_job(p, job.callback, line)? }
+        if job.callback.text == "promise.bunModule" { return vm.bun_module_ready(p, job.callback.index, line)? }
         if job.callback.text == "promise.ava" { return vm.ava_reaction(p, job.callback)? }
+        if job.callback.text == "promise.readline" { return vm.readline_reaction(p, job.callback, line)? }
+        if job.callback.text == "promise.readlineEvent" { return vm.readline_event(p, job.callback, line)? }
         if job.callback.text == "promise.assert" { return vm.assert_reaction(p, job.callback)? }
         if job.callback.text.starts_with("promise.readable.") { return vm.readable_reaction(p, job.callback, line)? }
         if job.callback.text is "promise.continue" | "promise.generator" { return vm.async_resume(p, job.callback, line)? }
@@ -146,18 +150,17 @@ fn Machine.bun_dispatch(mut vm: Machine, p: Program, index: u64, line: u64) need
         if job.callback.text == "promise.interval" {
             let state = job.callback.index
             if !vm.heap[state].items[2].truth() { return }
-            let fired = vm.heap[state].items[3].number.to_u64() + 1
-            if fired > 4096 { fail Issue { line, message: "Too many pending timers: an interval ran 4096 times" } }
-            vm.heap[state].items[3] = number(fired.to_f64())
             let running = std.mem.replace(mut vm.bun.interval, job.callback.clone())
             defer { vm.bun.interval = running }
+            // The callback can change unref() while the timer is not queued.
+            vm.heap[state].items[3] = boolean(job.unref)
             let cb = vm.heap[state].items[0].clone()
             vm.run_job(p, job.callback.scope, cb, job.args, line)?
             // Like Node, measure the next period from the end of the callback.
             if vm.heap[state].items[2].truth() {
                 let wait = vm.heap[state].items[1].number.to_u64()
                 let next_at = std.perf.now_ns() + wait * 1000000
-                vm.bun.events.timers.push(MochaTimer { id: job.id, at: next_at, callback: job.callback.clone(), args: job.args.clone() })
+                vm.bun.events.timers.push(MochaTimer { id: job.id, unref: vm.heap[state].items[3].truth(), at: next_at, callback: job.callback.clone(), args: job.args.clone() })
             }
             return
         }

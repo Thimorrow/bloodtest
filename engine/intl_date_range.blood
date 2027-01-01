@@ -27,78 +27,330 @@ fn Machine.intl_date_argument(mut vm: Machine, p: Program, value: Value, line: u
     time_clip(vm.array_number(raw, line)?)
 }
 
-priv fn DateParts.section(mut result: DateParts, input: DateParts, start: u64, end: u64, source: str) {
-    for i in start..end {
-        result.fields.push(input.fields[i].clone())
-        result.sources.push(source.clone())
+// Interval patterns follow ICU's DateIntervalFormat. Each largest differing
+// field has a pattern for both endpoints, split where a field repeats.
+struct RangeField { first: str = "", second: str = "", later: bool = false }
+struct DateRange {
+    fields: Vec<RangeField> = Vec.filled<RangeField>(7, RangeField {}),
+    full: str = "", date: str = "", time: str = "", fallback: str = "", medium: str = "",
+}
+
+priv const RANGE_FIELDS: str = "GyMdahm"
+
+priv fn range_field(letter: str) -> u64 { RANGE_FIELDS.find(letter) ?? 7 }
+
+priv fn letter_widths(skeleton: str) -> Vec<i64> {
+    let widths = Vec.filled<i64>(128, 0)
+    for i in 0..skeleton.len() { widths[skeleton.byte(i).to_u64()] += 1 }
+    widths
+}
+
+// Returns the skeleton and the match quality: 0 exact, 1 other widths,
+// 2 other letters and -1 different fields.
+priv fn DatePatterns.interval_skeleton(d: DatePatterns, requested: str) -> (str, i64) {
+    let skeleton = ""
+    let replaced = false
+    for i in 0..requested.len() {
+        match requested.byte(i) {
+            'z' => { skeleton.push("v"); replaced = true },
+            'k' => { skeleton.push("H"); replaced = true },
+            'K' => { skeleton.push("h"); replaced = true },
+            'a' | 'b' => replaced = true,
+            _ => skeleton.push(requested[i..i + 1]),
+        }
     }
-}
-
-priv fn DateParts.find_field(parts: DateParts, key: str) -> u64 {
-    for i in 0..parts.fields.len() { if parts.fields[i].0 == key { return i } }
-    parts.fields.len()
-}
-
-priv fn DateParts.clock_start(parts: DateParts) -> u64 {
-    for i in 0..parts.fields.len() {
-        if parts.fields[i].0 is "hour" | "minute" | "second" | "fractionalSecond" | "dayPeriod" { return i }
+    let wanted = letter_widths(skeleton)
+    let best = std.i64.MAX
+    let name = ""
+    let quality = 0i64
+    for (candidate, _) in d.intervals {
+        let widths = letter_widths(candidate)
+        let distance = 0i64
+        let difference = 1i64
+        for c in 0..128 {
+            let x = wanted[c]
+            let y = widths[c]
+            if x == y { continue }
+            if x == 0 || y == 0 { difference = -1; distance += 0x1000 }
+            else if c == 77 && (x <= 2) != (y <= 2) { distance += 0x100 }
+            else { distance += (x - y).abs() }
+        }
+        if distance < best { best = distance; name = candidate.clone(); quality = difference }
+        if distance == 0 { quality = 0; break }
     }
-    parts.fields.len()
+    if replaced && quality != -1 { quality = 2 }
+    (name, quality)
 }
 
-// Partition the common date prefix and suffix before labelling the two
-// intervals. Numeric dates repeat both endpoints, even within a month.
+priv fn DatePatterns.interval(d: DatePatterns, skeleton: str, field: str) -> str {
+    for (name, patterns) in d.intervals {
+        if name != skeleton { continue }
+        for (f, pattern) in patterns { if f == field { return pattern.clone() } }
+    }
+    ""
+}
+
+// Resolve the hour of a skeleton to the letters the locale actually uses.
+priv fn DatePatterns.hour_skeleton(d: DatePatterns, s: str) -> str {
+    let hour = s.len()
+    let hours = 0u64
+    let period = s.len()
+    let periods = 0u64
+    let mark = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c is 'h' | 'H' | 'k' | 'K' { if hour == s.len() { hour = i }; hours += 1 }
+        else if c is 'a' | 'b' | 'B' { if period == s.len() { period = i; mark = s[i..i + 1].clone() }; periods += 1 }
+        else if hour < s.len() && period < s.len() { break }
+    }
+    if hour == s.len() { return s.clone() }
+    let letters = ""
+    for item in pattern_items(d.best(s[hour..hour + 1], true)) { if is_date_field(item) { letters.push(item) } }
+    let cycle = if letters.contains("h") { "h" } else if letters.contains("K") { "K" } else if letters.contains("k") { "k" } else { "H" }
+    if letters.contains("b") { mark = "b" } else if letters.contains("B") { mark = "B" } else if mark.is_empty() { mark = "a" }
+    let clock = cycle.clone()
+    if cycle is "h" | "K" { clock.push(std.text.repeat(mark, if periods >= 5 || hours >= 5 { 5 } else if periods >= 3 || hours >= 3 { 3 } else { 1 })) }
+    let out = "${s[0..hour]}$clock${s[hour + hours..]}"
+    if period == s.len() { return out }
+    let at = if period > hour { period + clock.len() - hours } else { period }
+    "${out[0..at]}${out[at + periods..]}"
+}
+
+struct SkeletonParts { date: str = "", date_key: str = "", time: str = "", time_key: str = "" }
+
+// Interval skeletons use normalized widths and separate date and time.
+priv fn skeleton_parts(skeleton: str) -> SkeletonParts {
+    let out = SkeletonParts {}
+    let count = letter_widths(skeleton)
+    let hour = ""
+    for i in 0..skeleton.len() {
+        let c = skeleton.byte(i)
+        let text = skeleton[i..i + 1].clone()
+        if c is 'E' | 'd' | 'M' | 'y' | 'G' | 'Y' | 'u' | 'L' | 'e' | 'c' | 'U' | 'r' {
+            out.date.push(text)
+            if !(c is 'E' | 'd' | 'M' | 'y') { out.date_key.push(text) }
+        } else if c != 'O' {
+            // ICU leaves localized offsets out of ranges.
+            out.time.push(text)
+            if c is 'h' | 'H' | 'k' | 'K' { if hour.is_empty() { hour = text } }
+            else if !(c is 'm' | 'z' | 'v') { out.time_key.push(text) }
+        }
+    }
+    out.date_key.push(std.text.repeat("y", count[121].to_u64()))
+    if count[77] > 0 { out.date_key.push(std.text.repeat("M", if count[77] < 3 { 1 } else { std.num.min(count[77], 5).to_u64() })) }
+    if count[69] > 0 { out.date_key.push(std.text.repeat("E", if count[69] <= 3 { 1 } else { std.num.min(count[69], 5).to_u64() })) }
+    if count[100] > 0 { out.date_key.push("d") }
+    out.time_key.push(hour)
+    if count[109] > 0 { out.time_key.push("m") }
+    if count[122] > 0 { out.time_key.push("z") }
+    if count[118] > 0 { out.time_key.push("v") }
+    out
+}
+
+priv fn replace_letter(pattern: str, from: str, to: str) -> str {
+    let out = ""
+    for item in pattern_items(pattern) { out.push(if is_date_field(item) { item.replace(from, to) } else { item }) }
+    out
+}
+
+priv fn widen_interval(skeleton: str, found: str, source: str, quality: i64) -> str {
+    let pattern = source.clone()
+    if quality == 2 {
+        for (from, to) in [("v", "z"), ("h", "K"), ("H", "k"), ("a", "b")] {
+            if skeleton.contains(to) { pattern = replace_letter(pattern, from, to) }
+        }
+    }
+    let wanted = letter_widths(skeleton)
+    let widths = letter_widths(found)
+    for (c, letter) in [(97u64, "a"), (98, "b")] { if pattern.contains(letter) && widths[c] == 0 { widths[c] = 1 } }
+    let out = ""
+    for item in pattern_items(pattern) {
+        out.push(item)
+        if !is_date_field(item) { continue }
+        let c = if item.byte(0) == 'L' { 'M' } else { item.byte(0) }
+        let known = widths[c.to_u64()]
+        let width = wanted[c.to_u64()]
+        if known == item.len().to_i64() && width > known { out.push(std.text.repeat(item[0..1].clone(), (width - known).to_u64())) }
+    }
+    out
+}
+
+priv fn pattern_halves(pattern: str) -> (str, str) {
+    let seen: Set<str> = Set.new()
+    let at = 0u64
+    for item in pattern_items(pattern) {
+        if is_date_field(item) && !seen.insert(item[0..1].clone()) { return (pattern[0..at].clone(), pattern[at..].clone()) }
+        at += item.len()
+    }
+    (pattern.clone(), "")
+}
+
+// Whether a pattern shows no field as fine as the differing one.
+priv fn field_hidden(pattern: str, field: u64) -> bool {
+    let level = [0i64, 10, 20, 30, 40, 50, 60, 70, 80][field]
+    for item in pattern_items(pattern) {
+        if !is_date_field(item) { continue }
+        let shown: i64 = match item.byte(0) {
+            'G' | 'z' | 'v' => 0, 'y' | 'Y' | 'u' | 'r' | 'U' => 10, 'M' | 'L' => 20, 'd' | 'E' | 'e' | 'c' => 30, 'a' => 40,
+            'h' | 'H' | 'k' | 'K' => 50, 'm' => 60, 's' => 70, 'S' => 80, _ => -1,
+        }
+        if shown >= level { return false }
+    }
+    true
+}
+
+priv fn DateRange.set(mut r: DateRange, field: str, source: str) {
+    let pattern = source.clone()
+    let later = pattern.starts_with("latestFirst:")
+    if later { pattern = pattern[12..].clone() }
+    else if pattern.starts_with("earliestFirst:") { pattern = pattern[14..].clone() }
+    let (first, second) = pattern_halves(pattern)
+    r.fields[range_field(field)] = RangeField { first, second, later }
+}
+
+fn DatePatterns.range(source: DatePatterns, single: str, cycle: str) -> DateRange {
+    // The formatter's hour cycle becomes the locale default for its ranges.
+    let d = source.clone()
+    if !cycle.is_empty() { d.hour = hour_letter(cycle) }
+    let skeleton = static_skeleton(single)
+    let parts = skeleton_parts(d.hour_skeleton(skeleton))
+    let r = DateRange { full: d.best(skeleton, true), fallback: d.fallback.clone(), medium: d.medium.clone() }
+    let clock = !parts.time_key.is_empty()
+    let key = if clock { parts.time_key.clone() } else { parts.date_key.clone() }
+    let (found, quality) = d.interval_skeleton(key)
+    let usable = !found.is_empty() && quality != -1
+    if !found.is_empty() {
+        if !parts.date_key.is_empty() { r.date = d.best(parts.date_key, true) }
+        if clock { r.time = d.best(parts.time_key, true) }
+    }
+    if usable {
+        for field in (if clock { "m h a" } else { "d M y G" }).split(" ") {
+            let pattern = d.interval(found, field)
+            let name = found.clone()
+            let match_quality = quality
+            let extended = ""
+            if pattern.is_empty() {
+                if field_hidden(found, range_field(field)) { continue }
+                if field == "a" {
+                    pattern = d.interval(found, "h")
+                    if !pattern.is_empty() { r.set(field, widen_interval(key, found, pattern, quality)) }
+                    continue
+                }
+                if !clock {
+                    extended = "$field$found"
+                    pattern = d.interval(extended, field)
+                    if pattern.is_empty() && quality == 0 {
+                        let (other, other_quality) = d.interval_skeleton(extended)
+                        if !other.is_empty() && other_quality != -1 { pattern = d.interval(other, field); name = other }
+                        match_quality = other_quality
+                    }
+                }
+            }
+            if pattern.is_empty() { continue }
+            r.set(field, if match_quality == 0 { pattern } else { widen_interval(key, name, pattern, match_quality) })
+            if field == "M" && !extended.is_empty() { key = "$field$key"; found = extended }
+        }
+    }
+    if clock && parts.date.is_empty() {
+        let second = d.best("yMd${parts.time}", true)
+        for field in ["d", "M", "y"] { r.fields[range_field(field)].second = second.clone() }
+        r.fields[0].second = d.best("GyMd${parts.time}", true)
+    } else if usable && clock {
+        let extended = skeleton.clone()
+        for field in ["d", "M", "y", "G"] {
+            if parts.date.contains(field) { continue }
+            extended = "$field$extended"
+            r.fields[range_field(field)].second = d.best(extended, true)
+        }
+        let date = d.best(parts.date, true)
+        for field in 4..7 {
+            let entry = r.fields[field]
+            if entry.first.is_empty() { continue }
+            let (first, second) = pattern_halves(fill_pattern(d.medium, ["${entry.first}${entry.second}", date.clone()]))
+            r.fields[field] = RangeField { first, second, later: entry.later }
+        }
+    }
+    r
+}
+
+// Two dates in the order of a pattern such as "{0} – {1}".
+priv fn DateParts.pair(mut parts: DateParts, pattern: str, first: DateParts, second: DateParts) {
+    let zero = pattern.find("{0}") ?? 0
+    let one = pattern.find("{1}") ?? 0
+    let (a, b) = if zero < one { (zero, one) } else { (one, zero) }
+    parts.literal(pattern[0..a].clone().replace("''", "'"))
+    parts.append(if zero < one { first } else { second })
+    parts.literal(pattern[a + 3..b].clone().replace("''", "'"))
+    parts.append(if zero < one { second } else { first })
+    parts.literal(pattern[b + 3..].clone().replace("''", "'"))
+}
+
+// The spans of both endpoints cover every field that occurs twice.
+priv fn DateParts.label_sources(mut parts: DateParts, later: bool) -> bool {
+    let size = parts.fields.len()
+    let spans = [(size, 0u64), (size, 0u64)]
+    for i in 0..size {
+        if parts.letters[i] == 0 { continue }
+        for j in i + 1..size {
+            if parts.letters[i] != parts.letters[j] { continue }
+            spans[0] = (std.num.min(spans[0].0, i), std.num.max(spans[0].1, i + 1))
+            spans[1] = (std.num.min(spans[1].0, j), std.num.max(spans[1].1, j + 1))
+            break
+        }
+    }
+    if spans[0].0 == size { return false }
+    for i in 0..size {
+        let source = if i >= spans[0].0 && i < spans[0].1 { if later { "endRange" } else { "startRange" } }
+            else if i >= spans[1].0 && i < spans[1].1 { if later { "startRange" } else { "endRange" } }
+            else { "shared" }
+        parts.sources.push(source)
+    }
+    true
+}
+
 fn Machine.date_range(mut vm: Machine, options: Record, start: f64, end: f64, split: bool, line: u64) -> Value fails { Issue } {
-    let left = date_partition(options, start, line)?
-    let right = date_partition(options, end, line)?
-    let clock = left.clock_start()
-    // A time-only range crossing midnight needs dates for disambiguation.
-    if clock == 0 && left.day != right.day {
-        let expanded = options.clone()
-        expanded.append_field("year", string("numeric"))
-        let width = if options.intl_text("calendar") == "iso8601" { "2-digit" } else { "numeric" }
-        expanded.append_field("month", string(width))
-        expanded.append_field("day", string(width))
-        left = date_partition(expanded, start, line)?
-        right = date_partition(expanded, end, line)?
-        clock = left.clock_start()
+    let style = date_style(options)
+    let a = vm.date_fields(style, start, line)?
+    let b = vm.date_fields(style, end, line)?
+    let name = vm.cldr.load_patterns(style.locale, style.calendar, style.system)
+    let key = "$name/${style.cycle}/${style.pattern}"
+    if !vm.cldr.ranges.contains(key) {
+        if vm.cldr.ranges.len() >= 256 { vm.cldr.ranges = Map.new() }
+        let .Some(patterns) = vm.cldr.patterns.get_view(name) else { fail Issue { line, message: "Missing Intl date patterns" } }
+        let range = patterns.range(style.pattern, style.cycle)
+        vm.cldr.ranges.insert(key.clone(), range)
     }
-    let size = left.fields.len()
-    let result = DateParts {}
-    let precision = if options.property("fractionalSecondDigits").is_some() { 1u64 }
-        else if left.find_field("second") < size { 1000u64 }
-        else if left.find_field("minute") < size { 60000u64 }
-        else if left.find_field("hour") < size { 3600000u64 } else { 86400000u64 }
-    if left.fields == right.fields && (clock == size || (left.day == right.day && left.rest / precision == right.rest / precision)) {
-        result.section(left, 0, size, "shared")
-        return vm.date_output(result, split, line)?
-    }
-    let prefix = 0u64
-    let suffix = size
-    if left.day == right.day && clock < size {
-        prefix = clock
-        for key in ["timeZoneName", "dayPeriod"] {
-            if key == "dayPeriod" && left.find_field("second") < size { continue }
-            let at = left.find_field(key)
-            if at > clock && at < suffix && left.fields[at] == right.fields[at] { suffix = at - 1 }
-        }
-    } else if clock == size && size == right.fields.len() {
-        let a = std.time.civil_from_days(left.day)
-        let b = std.time.civil_from_days(right.day)
-        let month = left.find_field("month")
-        let year = left.find_field("year")
-        let day = left.find_field("day")
-        let named = (options.intl_text("month") is "short" | "long") || (options.intl_text("dateStyle") is "medium" | "long" | "full")
-        if named && a.year == b.year && month < year && (options.intl_text("calendar") is "gregory" | "iso8601") {
-            if year < size { suffix = year - 1 }
-            if month == 0 && day < size && a.month == b.month { prefix = day }
+    let r = vm.cldr.ranges.lookup(key) ?? DateRange {}
+    let parts = DateParts {}
+    let field = a.difference(b)
+    let later = false
+    // Only a single date keeps the numbering that belongs to a date style.
+    let plain = style.clone()
+    plain.override = ""
+    if field < 9 {
+        let entry = if field < 7 { r.fields[field].clone() } else { RangeField {} }
+        if !entry.first.is_empty() {
+            later = entry.later
+            parts = vm.render_date(plain, entry.first, if later { b } else { a }, line)?
+            if !entry.second.is_empty() { parts.append(vm.render_date(plain, entry.second, if later { a } else { b }, line)?) }
+        } else if !entry.second.is_empty() || !field_hidden(r.full, field) {
+            let clock = field >= 4 && !r.date.is_empty() && !r.time.is_empty()
+            let single = if clock { r.time.clone() } else if entry.second.is_empty() { r.full.clone() } else { entry.second.clone() }
+            let left = vm.render_date(plain, single, a, line)?
+            let right = vm.render_date(plain, single, b, line)?
+            parts.pair(r.fallback, left, right)
+            if clock {
+                let both = DateParts {}
+                let date = vm.render_date(plain, r.date, a, line)?
+                both.pair(r.medium, parts, date)
+                parts = both
+            }
         }
     }
-    result.section(left, 0, prefix, "shared")
-    result.section(left, prefix, suffix, "startRange")
-    result.fields.push(("literal", " – "))
-    result.sources.push("shared")
-    result.section(right, prefix, right.fields.len() - (size - suffix), "endRange")
-    result.section(left, suffix, size, "shared")
-    vm.date_output(result, split, line)?
+    // V8 formats the first date when nothing in the result repeats.
+    if !parts.label_sources(later) {
+        parts = vm.render_date(style, style.pattern, a, line)?
+        for _ in 0..parts.fields.len() { parts.sources.push("shared") }
+    }
+    vm.date_output(parts, split, line)?
 }

@@ -179,7 +179,8 @@ class NodeReadStream(unittest.TestCase):
         self.assertFalse((self.root / "missing").exists())
 
     def test_unsupported_options_temp_namespace_and_limits(self):
-        (self.root / "large").write_bytes(bytes(2097153))
+        with open(self.root / "large", "wb") as large:
+            large.truncate(268435457)
         for call, reason in (
             ('createReadStream("simple",{flags:"w"})', "option 'flags'"),
             ('new ReadStream("simple",{flags:"r+"})', "option 'flags'"),
@@ -187,8 +188,8 @@ class NodeReadStream(unittest.TestCase):
             ('createReadStream("simple",{fs:{}})', "option 'fs'"),
             ('createReadStream("simple",{autoClose:false})', "option 'autoClose'"),
             ('createReadStream("simple",{encoding:"hex"})', "option 'encoding'"),
-            ('new ReadStream("/tmp/bloodjs/virtual")', "Streams from temporary files"),
-            ('createReadStream("large",{start:1,end:2}).on("error",()=>{})', "2 MiB"),
+            (f'new ReadStream({json.dumps(str(self.root / "absent" / "virtual"))})', "ENOENT"),
+            ('createReadStream("large",{start:1,end:2}).on("error",()=>{})', "256 MiB maximum"),
             ('new ReadStream("missing")', "ENOENT"),
             ('createReadStream("simple").on("data",()=>{throw new Error("listener-fault")})', "listener-fault"),
         ):

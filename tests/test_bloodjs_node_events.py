@@ -239,6 +239,26 @@ class NodeEvents(unittest.TestCase):
         if NODE and self.cli(NODE, "--version").startswith("v24."):
             self.cli(NODE, path)
 
+    def test_waiting_for_an_event(self):
+        self.compare("""
+            const {once} = events, log = [];
+            const later = work => setTimeout(work, 1);
+            const inner = new EventEmitter();
+            const wrapper = { on: (...a) => inner.on(...a), once: (...a) => inner.once(...a) };
+            later(() => inner.emit("exit", 3));
+            log.push(await once(wrapper, "exit"));
+            const e = new EventEmitter();
+            later(() => e.emit("error", new Error("bad")));
+            log.push(await once(e, "exit").catch(x => x.message), e.listenerCount("exit"), e.listenerCount("error"));
+            const c = new AbortController();
+            later(() => c.abort());
+            log.push(await once(e, "exit", { signal: c.signal }).catch(x => x.name), e.listenerCount("exit"), e.listenerCount("error"));
+            const t = new EventTarget();
+            later(() => t.dispatchEvent(new Event("go")));
+            log.push((await once(t, "go"))[0].type);
+            console.log(JSON.stringify(log));
+        """, [[3], "bad", 0, 0, "AbortError", 0, 0, "go"])
+
     def test_errors_are_catchable_and_keep_identity(self):
         self.compare("""
             const e = new EventEmitter();
@@ -312,14 +332,14 @@ class NodeEvents(unittest.TestCase):
                 bus.on("x", () => { throw new Error("failed callback"); });
                 bus.emit("x");
             });
-            test("unsupported options", () => {
-                expect(() => new EventEmitter({captureRejections: true})).toThrow();
+            test("invalid options", () => {
+                expect(() => new EventEmitter({captureRejections: 1})).toThrow("must be of type boolean");
             });
             test("no recursion bypass", () => {
                 const bus = new EventEmitter();
                 bus.on("x", () => bus.emit("x"));
-                expect(() => bus.emit("x")).toThrow();
+                bus.emit("x");
             });
             test("control", () => expect(new EventEmitter().emit("x")).toBe(false));
         """)
-        self.check(entry, passed=1, errors=("lost event", "failed callback", "Unsupported EventEmitter options", "recursion limit"))
+        self.check(entry, passed=2, errors=("lost event", "failed callback", "recursion limit"))
