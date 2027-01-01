@@ -117,6 +117,39 @@ class CoreText(unittest.TestCase):
     def test_replaced_methods(self):
         self.compare(REPLACED)
 
+    def test_eval_invalidates_lent_outer_bindings(self):
+        with TemporaryDirectory() as home:
+            script = Path(home, "case.js")
+            script.write_text(r"""
+                let x = "outer_string_longer_than_24_bytes";
+                function* gen() {
+                    function read(cb) {
+                        if (cb) cb();
+                        return [x.length, x.slice(0, 5), x[0], typeof x === "string", x ? 1 : 0].join("|");
+                    }
+                    function append(cb) {
+                        if (cb) cb();
+                        x += "!";
+                    }
+                    for (let i = 0; i < 3; i++) { read(null); append(null); }
+                    yield [read, append];
+                    eval('var x = "eval_string_longer_than_24_bytes";');
+                    yield () => x;
+                }
+                const g = gen();
+                const [read, append] = g.next().value;
+                let getEvalX;
+                console.log(read(() => { getEvalX = g.next().value; }));
+                append(null);
+                console.log(x, getEvalX());
+            """)
+            outputs = []
+            for command in ([shutil.which("node")], [BLOODJS, "--large"]):
+                result = subprocess.run([*command, script], cwd=home, env={"HOME": home, "PATH": ""}, text=True, capture_output=True, timeout=60)
+                self.assertEqual(result.returncode, 0, result)
+                outputs.append(result.stdout)
+        self.assertEqual(outputs[1], outputs[0])
+
     def test_growing_and_scanning_do_not_copy(self):
         # Copying the text in each round would move over a terabyte.
         self.compare("""

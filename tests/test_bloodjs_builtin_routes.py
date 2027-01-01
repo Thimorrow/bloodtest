@@ -82,6 +82,56 @@ class BuiltinRoutes(unittest.TestCase):
         """, ["a true", "keys,proto,define b one,two 1,2 true", '5 5 false ["1970-01-01T00:00:00.005Z"] true', "true true 0,1",
               "0  16 7 1,2 3 1.5", "TypeError", "TypeError", "TypeError", "SyntaxError"])
 
+    def test_custom_and_object_prototypes_on_native_receivers(self):
+        self.parity("""
+            const arrProto = Object.create(Array.prototype);
+            arrProto.map = () => "arr-proto";
+            const mapProto = Object.create(Map.prototype);
+            mapProto.get = k => "map-proto:" + k;
+            const setProto = Object.create(Set.prototype);
+            setProto.has = k => "set-proto:" + k;
+            const arr = Object.setPrototypeOf([1, 2], arrProto);
+            const map = Object.setPrototypeOf(new Map([["a", 1]]), mapProto);
+            const set = Object.setPrototypeOf(new Set([1]), setProto);
+            const nullArr = Object.setPrototypeOf([1], null);
+            const nullMap = Object.setPrototypeOf(new Map([["a", 1]]), null);
+            const nullSet = Object.setPrototypeOf(new Set([1]), null);
+            const plainMap = new Map([["a", 1]]), plainSet = new Set([1]);
+            const wm = new WeakMap(), ws = new WeakSet();
+            function run() {
+                const errs = [() => nullArr.push(1), () => nullMap.get("a"), () => nullSet.has(1),
+                    () => [1].missing(), () => plainMap.missing(), () => wm.clear(), () => ws.clear()]
+                    .map(fn => { try { fn(); return "ok"; } catch (e) { return e.name; } });
+                return [
+                    arr.map(x => x), map.get("a"), map.size, set.has(1), set.size,
+                    plainMap.toString(), plainSet.toString(), wm.toString(), ws.toString(),
+                    plainMap.valueOf() === plainMap, plainMap.hasOwnProperty("a"),
+                    errs.join(","),
+                ].join("|");
+            }
+            for (let i = 0; i < 4; i++) console.log(run());
+            Object.prototype.custom = function () { return "obj:" + typeof this; };
+            const saved = [Object.prototype.hasOwnProperty, Object.prototype.valueOf, Array.prototype.slice, String.prototype.slice];
+            Object.prototype.hasOwnProperty = () => "obj-hop";
+            Object.prototype.valueOf = () => "obj-val";
+            Object.prototype.slice = () => "obj-slice";
+            delete Array.prototype.slice;
+            delete String.prototype.slice;
+            function checkObjProto(a, m, s, text) {
+                return [a.custom(), m.custom(), s.custom(), text.custom(),
+                    a.hasOwnProperty("length"), text.hasOwnProperty("length"), a.valueOf(),
+                    a.slice(0), text.slice(0)].join("|");
+            }
+            for (let i = 0; i < 4; i++) console.log(checkObjProto([1, 2], plainMap, plainSet, "a".repeat(30)));
+            [Object.prototype.hasOwnProperty, Object.prototype.valueOf, Array.prototype.slice, String.prototype.slice] = saved;
+            delete Object.prototype.custom;
+            delete Object.prototype.slice;
+        """, [
+            "arr-proto|map-proto:a|1|set-proto:1|1|[object Map]|[object Set]|[object WeakMap]|[object WeakSet]|true|false|TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError",
+        ] * 4 + [
+            "obj:object|obj:object|obj:object|obj:string|obj-hop|obj-hop|obj-val|obj-slice|obj-slice",
+        ] * 4)
+
 
 if __name__ == "__main__":
     unittest.main()
