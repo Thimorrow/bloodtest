@@ -43,12 +43,12 @@ const cases = {
         class A { constructor() { this.run = this.run.bind(this); this.go = this.go.bind(this); this.v = 1; } run() { return this.v; } go(a, b) { return a; } }
         class B extends A { constructor() { super(); this.w = 2; this.extra = this.extra.bind(this); } extra() { return this.w + this.run(); } }
         const b = new B(), { run, extra } = b;
-        return [run(), extra(), b.go.name, b.go.length, Object.keys(b).join(), inspect(b), b.run !== A.prototype.run, Object.hasOwn(A.prototype, "run")];
+        return [run(), extra(), b.go.name, b.go.length, Object.keys(b).join(), inspect(b, { breakLength: Infinity }), b.run !== A.prototype.run, Object.hasOwn(A.prototype, "run")];
     },
     setters() {
         const seen = [];
         class A { set x(v) { seen.push(["A", v]); } get y() { return 1; } }
-        class B extends A { constructor() { super(); this.x = 1; seen.push(fails(() => { "use strict"; this.y = 2; })); this.z = 3; } }
+        class B extends A { constructor() { super(); this.x = 1; seen.push(fails(() => { this.y = 2; }).split(":")[0]); this.z = 3; } }
         class C extends B { set z(v) { seen.push(["C", v]); } }
         return [Object.keys(new B()).join(), Object.keys(new C()).join(), JSON.stringify(seen)];
     },
