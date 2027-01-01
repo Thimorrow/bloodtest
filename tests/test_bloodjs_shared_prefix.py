@@ -92,7 +92,9 @@ class SharedPrefix(unittest.TestCase):
     def run_files(self, *args):
         proc = subprocess.run([BLOODTEST, "--blood", "--json", "--test-ids", *args], cwd=self.root,
                               capture_output=True, text=True, timeout=60)
-        return json.loads(proc.stdout)
+        data = json.loads(proc.stdout)
+        self.assertEqual(proc.returncode, 1 if data["failed"] else 0, data)
+        return data
 
     def test_batches_report_what_single_files_report(self):
         self.compare()

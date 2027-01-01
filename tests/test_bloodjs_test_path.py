@@ -151,6 +151,8 @@ class TestPath(unittest.TestCase):
         # One tool prints the file as given, the other its full path.
         errors = [[e[e.index("case.test.js"):] for e in data["errors"]] for data in results]
         self.assertEqual(errors[0], errors[1])
+        counts = [[data[key] for key in ("passed", "failed", "skipped")] for data in results]
+        self.assertEqual(counts[0], counts[1])
         return results[0]
 
     def test_callbacks_that_can_see_the_context_get_it(self):

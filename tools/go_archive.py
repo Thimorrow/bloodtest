@@ -11,9 +11,9 @@ WAIT = "_cgo_wait_runtime_init_done"
 archive = Path(sys.argv[1]).resolve()
 # Each exported function first waits for the runtime. Find the object that
 # contains them, not the one that defines the wait.
-callers = [row.split("[", 1)[1].split("]", 1)[0]
+callers = [row.rsplit("]: ", 1)[0].rsplit("[", 1)[1]
            for row in subprocess.check_output(["nm", "-A", "-P", archive], text=True).splitlines()
-           if row.split()[1:3] == [WAIT, "U"]]
+           if row.rsplit("]: ", 1)[-1].split()[:2] == [WAIT, "U"]]
 if len(callers) != 1:
     raise ValueError(f"Expected one object with the Go exports: {callers}")
 with TemporaryDirectory() as folder:

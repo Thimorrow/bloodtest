@@ -167,7 +167,8 @@ class SimdTextParity(unittest.TestCase):
             # Block comment with CRLF straddling every alignment modulo 16
             lines.append(f"{spaces}/* {'*' * pad}\r\n{'a' * pad}\u2028{'b' * pad}\u2029{'—' * pad}\r*/")
             # Line comment with em-dash (starts with 0xe2, not a newline!) then real code
-            lines.append(f"{spaces}// {'c' * pad} — not-eol {'d' * pad}\u2028const {ident} = {'"' + ('s' * pad) + 'é' + ('t' * pad) + '"'};")
+            text = '"' + "s" * pad + "é" + "t" * pad + '"'
+            lines.append(f"{spaces}// {'c' * pad} — not-eol {'d' * pad}\u2028const {ident} = {text};")
             lines.append(f"{spaces}const t_{pad} = `{'u' * pad}\r\n${{{ident}}}${'v' * pad}\r{'w' * pad}`;")
             lines.append(f"{spaces}out.push([{ident}.length, t_{pad}.length, (new Error()).stack.split('\\n')[1].match(/:(\\d+):(\\d+)/)?.slice(1)]);")
         lines.append("console.log(JSON.stringify(out));")
