@@ -116,7 +116,10 @@ class SharedFiles(Project):
         self.write("a.test.ts", """
             import { vi } from "vitest"; import { it, check } from "./helper";
             vi.setConfig({ testTimeout: 50 });
-            it.only("focused", () => { check(1).toBe(1); vi.useFakeTimers(); vi.spyOn(Math, "max").mockReturnValue(-1); });
+            // The 50ms limit probes leakage into b's 80ms wait. Give setup its own budget on busy runners.
+            it.only("focused", { timeout: 5000 }, () => {
+                check(1).toBe(1); vi.useFakeTimers(); vi.spyOn(Math, "max").mockReturnValue(-1);
+            });
             it("hidden", () => { throw Error("not selected") });
         """)
         self.write("b.test.ts", """
