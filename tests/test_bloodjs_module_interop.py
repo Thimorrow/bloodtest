@@ -60,6 +60,33 @@ class ModuleInterop(unittest.TestCase):
             "node_modules/star/inner.js": "exports.format = () => 'inner'; exports.default = 1;",
         })
 
+    def test_parallel_imports_keep_separate_state_and_source_spans(self):
+        # Different entry sizes rebase the same dependency to different node indices.
+        files = [f"{i}.test.ts" for i in range(8)]
+        shared = ("// shared dependency\n" * 1000 +
+                  "let n = 0; export function next(): number { return ++n; }\n")
+        self.write({"shared.ts": shared})
+        self.write({name: "import { test, expect } from 'vitest';\n"
+                          "import { next } from './shared';\n" +
+                          "void (() => 0);\n" * i + """
+                          test("fresh", () => {
+                            expect(next()).toBe(1);
+                            expect(next.toString()).toContain("++n");
+                          });
+                      """ for i, name in enumerate(files)})
+        for broken in (False, True):
+            if broken:
+                self.write({"shared.ts": shared + "const x = ;"})
+            proc = subprocess.run([ROOT / "bloodtest", "--blood", "--json", *files], cwd=self.root,
+                                  capture_output=True, text=True, timeout=20)
+            data = json.loads(proc.stdout)
+            self.assertEqual((proc.returncode, data["passed"], data["failed"]),
+                             (1, 0, len(files)) if broken else (0, len(files), 0), data)
+            if broken:
+                self.assertEqual(len(data["errors"]), len(files))
+                for error in data["errors"]:
+                    self.assertIn("shared.ts:1002: SyntaxError: Expected identifier or expression, got ';'", error)
+
     def test_names_of_a_computed_commonjs_export(self):
         self.package()
         self.write({

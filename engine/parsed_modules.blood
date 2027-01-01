@@ -9,6 +9,7 @@ struct ParsedModule { source: str, program: Program, empty_export: bool }
 
 pub linear struct ParsedModules {
     slots: Map<str, u64>,
+    pending: Vec<(str, std.sync.Shared<std.sync.Latch>)>,
     entries: Vec<std.sync.Shared<ParsedModule>>,
     nodes: u64,
     program_bytes: u64,
@@ -26,7 +27,8 @@ priv const PARSED_BYTES: u64 = 33554432
 priv const SHARED_BYTES: u64 = 16777216
 
 fn ParsedModules.new() -> ParsedModules {
-    ParsedModules { slots: Map.new<str, u64>(), entries: Vec.new_linear<std.sync.Shared<ParsedModule>>(), nodes: 0, program_bytes: 0,
+    ParsedModules { pending: Vec.new_linear<(str, std.sync.Shared<std.sync.Latch>)>(),
+        slots: Map.new<str, u64>(), entries: Vec.new_linear<std.sync.Shared<ParsedModule>>(), nodes: 0, program_bytes: 0,
         sources: Map.new<str, SourceText>(), bytes: 0, babel: Map.new<str, BabelFiles>(), babel_turn: std.sync.Shared.new_mutex(true) }
 }
 
@@ -37,7 +39,8 @@ pub fn release_modules(move shared: std.sync.Shared<std.sync.Mutex<ParsedModules
 }
 
 fn ParsedModules.release(move parsed: ParsedModules) {
-    let ParsedModules { entries, babel_turn, .. } = move parsed
+    let ParsedModules { entries, pending, babel_turn, .. } = move parsed
+    Vec.drain_with(move pending) { move item => std.sync.Shared.release(move item.1) }
     std.sync.Shared.release_mutex(move babel_turn)
     Vec.drain_with(move entries) { move entry => std.sync.Shared.release(move entry) }
 }
@@ -45,6 +48,26 @@ fn ParsedModules.release(move parsed: ParsedModules) {
 priv fn ParsedModules.find(parsed: ParsedModules, key: str) -> Option<std.sync.Shared<ParsedModule>> {
     let slot = parsed.slots.lookup(key) ?? return .None
     .Some(parsed.entries[slot].share())
+}
+
+// Keep only in-flight keys, at most one per worker. Parsing never follows
+// imports, so a worker can wait for the same key without a dependency cycle.
+priv fn ParsedModules.begin(mut parsed: ParsedModules, key: str) -> Option<std.sync.Shared<std.sync.Latch>> {
+    for item in parsed.pending {
+        if item.0 == key { return .Some(item.1.share()) }
+    }
+    parsed.pending.push_linear((key.clone(), std.sync.Shared.new(std.sync.Latch.new(1))))
+    .None
+}
+
+priv fn ParsedModules.finish(mut parsed: ParsedModules, key: str) {
+    for i in 0..parsed.pending.len() {
+        if parsed.pending[i].0 != key { continue }
+        let item = parsed.pending.swap_remove(i) ?? return
+        item.1.with { latch => latch.count_down() }
+        std.sync.Shared.release(move item.1)
+        return
+    }
 }
 
 // The text one entry retains. Each import binding repeats its specifier.
@@ -140,6 +163,37 @@ fn Loader.parse_package_module(loader: Loader, path: str, source: str, typed: bo
     parsed
 }
 
+priv fn Loader.parse_key(loader: Loader, path: str, typed: bool, candidate: bool) -> str {
+    let jsx = loader.config.jsx
+    "$path\0$typed$candidate${loader.large}${loader.bun}${loader.jest}${loader.config.root.is_empty()}${loader.config.drop_type_fields}\0${jsx.factory}\0${jsx.fragment}\0${jsx.source}"
+}
+
+// Plain ES dependencies need no edits before relocation. Copy their nodes
+// straight into the private graph instead of constructing a second arena.
+fn Loader.append_cached(mut loader: Loader, path: str, source: str, typed: bool) -> Option<(Module, u64)> {
+    let .Some(shared) = loader.parsed else { return .None }
+    if source.len() < 16384 || path == loader.test_entry || !loader.config.root.is_empty() ||
+        loader.test262 || !loader.dynamic_root.is_empty() || path.ends_with(".cjs") { return .None }
+    let candidate = loader.active.len() > 1 && (path.ends_with(".js") || extensionless_dependency(path))
+    let key = loader.parse_key(path, typed, candidate)
+    let .Some(entry) = shared.with_mutex({ parsed => parsed.find(key) }) else { return .None }
+    defer std.sync.Shared.release(move entry)
+    let first = loader.program.nodes.len()
+    let budget = loader.node_budget()
+    entry.with { cached =>
+        let file = cached.program
+        let m = file.modules[0]
+        if cached.source != source || m.sloppy_syntax || (m.imports.is_empty() && m.exports.is_empty()) ||
+            first + file.nodes.len() > budget { .None }
+        else {
+            let span = loader.program.sources.append(file.sources.clone(), path)
+            loader.program.nodes.reserve(file.nodes.len() + file.nodes.len() / 4)
+            loader.program.nodes.append_cloned(file.nodes)
+            .Some((m.clone(), span))
+        }
+    }
+}
+
 fn Loader.parse_module(loader: Loader, path: str, source: str, typed: bool) -> (Program, bool) needs { std.sys.Fs } fails { Issue } {
     let dynamic_module = !loader.dynamic_root.is_empty() && (path.ends_with(".js") || path.ends_with(".mjs"))
     if (loader.test262 && path != "<test262>") || dynamic_module {
@@ -150,9 +204,20 @@ fn Loader.parse_module(loader: Loader, path: str, source: str, typed: bool) -> (
     let .Some(shared) = loader.parsed else { return loader.parse_source(path, source, typed, candidate)? }
     // Other files never import a test entry.
     if path == loader.test_entry { return loader.parse_source(path, source, typed, candidate)? }
-    let jsx = loader.config.jsx
-    let key = "$path\0$typed$candidate${loader.large}${loader.bun}${loader.jest}${loader.config.root.is_empty()}${loader.config.drop_type_fields}\0${jsx.factory}\0${jsx.fragment}\0${jsx.source}"
+    let key = loader.parse_key(path, typed, candidate)
     if cached_tree(shared, key, source) is .Some(found) { return found }
+    // Avoid lexing and building several copies of a large dependency on a
+    // cold miss. Wait outside the cache lock and always recheck the text.
+    let owner = false
+    if source.len() >= 16384 {
+        let pending = shared.with_mutex { mut parsed => parsed.begin(key) }
+        if move pending is .Some(done) {
+            done.with { latch => latch.wait() }
+            std.sync.Shared.release(move done)
+        } else { owner = true }
+    }
+    defer { if owner { shared.with_mutex { mut parsed => parsed.finish(key) } } }
+    if source.len() >= 16384 && cached_tree(shared, key, source) is .Some(found) { return found }
     let result = loader.parse_source(path, source, typed, candidate)?
     shared.with_mutex { mut parsed => parsed.add(key, source, result.0, result.1) }
     result
