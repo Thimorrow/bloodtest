@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- BloodJS translates functions that are called again or contain loops to register instructions instead of walking their syntax tree. Calls of frequent built-in functions find their implementation with one lookup, and loops that build or scan long texts no longer copy them. With `--blood` on macOS ARM64 (Apple M5, a new process per run, isolated files), the retired instructions fell by 54% for javascript-algorithms and 27% for Zod 3.23.8, and the peak memory from 252 to 68 MB and from 145 to 106 MB. Test outcomes stayed the same.
+- BloodJS translates functions that are called again or contain loops to register instructions instead of walking their syntax tree. Calls of frequent built-in functions find their implementation with one lookup, and loops that build or scan long texts no longer copy them. With `--blood` on macOS ARM64 (Apple M5, a new process per run, isolated files), javascript-algorithms takes 366 instead of 888 ms and Zod 3.23.8 41 instead of 64 ms. The retired instructions fell by 60% and 51%, and the peak memory from 295 to 73 MB and from 155 to 105 MB. Test outcomes stayed the same.
 - BloodJS parses a dependency that several test files share once, also when the files start at the same time.
 - BloodJS collects garbage earlier and stores values, properties and objects in less memory.
 - BloodJS reads source files and searches, compares and trims text in blocks of 16 or 32 bytes. Large sources load with about 30% fewer instructions.
