@@ -1543,7 +1543,7 @@ priv fn CoreBuilder.function(mut b: CoreBuilder, vm: Machine, p: Program, id: u6
 // Execution.
 
 @inline(always)
-priv fn Core.set_number(mut c: Core, at: u64, x: f64) {
+fn Core.set_number(mut c: Core, at: u64, x: f64) {
     if c.regs[at].kind == Kind.Number { c.regs[at].number = x } else { c.regs[at] = number(x) }
 }
 
@@ -1672,6 +1672,96 @@ fn Machine.core_call(mut vm: Machine, p: Program, target: Value, args: Vec<Value
         vm.core_unwind(p, bottom, tries, error)?
     }
     .None
+}
+
+// A function that a native loop calls once per element. If core_callback finds
+// its registers, the loop puts the arguments there from at on, without a list
+// in between, and continues with core_run. Otherwise it uses call_listed.
+@derive(Copy)
+struct CoreCallback { unit: u64 = std.u64.MAX, at: u64 = 0, given: u64 = 0, kernel: bool = false }
+
+@inline(always)
+fn CoreCallback.ready(c: CoreCallback) -> bool { c.unit != std.u64.MAX }
+
+// Look again before every element. The first call of a function still takes the
+// long way, and a callback may evaluate code that the core leaves alone.
+@inline(always)
+fn Machine.core_callback(mut vm: Machine, p: Program, target: Value, count: u64) -> CoreCallback {
+    if target.kind != Kind.Function || target.realm != vm.realm || !(target.text.is_empty() || target.text.starts_with("name:")) ||
+        vm.dynamic.extended || vm.node_vm.active || vm.experimental || vm.deno.frame.returned != std.u64.MAX { return CoreCallback {} }
+    let owner = vm.scopes[target.scope]
+    if owner.prog != vm.dyn_active || owner.with_scope != std.u64.MAX { return CoreCallback {} }
+    // A numeric function may still become a kernel, which is faster yet.
+    let hops = vm.addresses[target.index].hops
+    if hops != KERNEL_NEVER {
+        if hops >= KERNEL_CALLS { return CoreCallback { kernel: hops > KERNEL_CALLS } }
+        vm.addresses[target.index].hops = hops + 1
+    }
+    let u = vm.core_unit(p, target.index)
+    if u == std.u64.MAX { return CoreCallback {} }
+    let unit = vm.core.units[u]
+    let base = vm.core.top()
+    let given = if unit.rest { count } else { std.num.min(count, unit.params) }
+    vm.core.reserve(base + std.num.max(unit.regs, 3) + given)
+    CoreCallback { unit: u, at: base + 2, given }
+}
+
+fn Machine.call_listed(mut vm: Machine, p: Program, c: CoreCallback, target: Value, args: Vec<Value>, line: u64, receiver: Value) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if c.kernel { if vm.kernel_call(p, target, args, line)? is .Some(value) { return value } }
+    vm.call(p, target, args, line, false, receiver)?
+}
+
+// For loops that have their arguments in a list anyway.
+fn Machine.call_back(mut vm: Machine, p: Program, target: Value, args: Vec<Value>, line: u64, receiver: Value) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    let c = vm.core_callback(p, target, args.len())
+    if !c.ready() { return vm.call_listed(p, c, target, args, line, receiver)? }
+    for i in 0..c.given { vm.core.regs[c.at + i] = args[i].clone() }
+    vm.core_run(p, c, target, receiver, line)?
+}
+
+// Runs a callback whose arguments are in place.
+@inline(never)
+fn Machine.core_run(mut vm: Machine, p: Program, c: CoreCallback, target: Value, receiver: Value, line: u64) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if vm.depth >= vm.depth_limit(160) { fail vm.catchable(Issue { line, message: "BloodJS recursion limit exceeded" })? }
+    vm.depth += 1
+    defer { vm.depth -= 1 }
+    let nesting = vm.expr_depth
+    let bottom = vm.core.frames.len()
+    let tries = vm.core.tries.len()
+    let unit = vm.core.units[c.unit]
+    let base = c.at - 2
+    vm.core.regs[base] = target.clone()
+    vm.core.regs[base + 1] = receiver.clone()
+    let span = vm.gc_span()
+    let entered = false
+    while true {
+        let error = try {
+            if !entered {
+                entered = true
+                if unit.scoped || unit.rest || (unit.own_this && !vm.scopes[target.scope].strict) {
+                    let start = CoreStart {
+                        unit: c.unit, base, given: c.given, closure: target.scope, line,
+                        name: target.call_name(p.nodes[target.index]), identity: target.number.to_u64(),
+                    }
+                    vm.core_enter(p, start)?
+                } else {
+                    vm.frames.push(CallFrame {
+                        name: target.call_name(p.nodes[target.index]), node: unit.node, scope: target.scope, line, column: vm.column_at(line),
+                        identity: target.number.to_u64(), regs: base,
+                    })
+                    vm.core.frames.push(CoreFrame { pc: unit.start, base, scope: target.scope, unit: c.unit, out: 0, scopes: vm.core.scopes.len(), tries })
+                    for i in c.given..unit.params { vm.core.regs[c.at + i] = Value {} }
+                    vm.core_spend(p, unit.cost, unit.node)?
+                }
+            }
+            let result = vm.core_loop(p, bottom, mut span)?
+            vm.gc_poll_exit(mut span, target.scope, result)
+            return result
+        } catch { e => e.clone() }
+        vm.expr_depth = nesting
+        vm.core_unwind(p, bottom, tries, error)?
+    }
+    Value {}
 }
 
 @inline(always)
