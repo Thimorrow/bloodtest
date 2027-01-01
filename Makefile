@@ -53,9 +53,12 @@ bloodrun: $(ENGINE_SOURCES)
 bloodpack: $(ENGINE_SOURCES)
 	blood build standalone.pack.main --slot $@ --release $(RELEASE) -o $@
 
-build/libtransform.a: Makefile $(wildcard compiler/*.js) $(filter-out %_test.go,$(wildcard compiler/*.go)) compiler/go.mod compiler/go.sum
+build/libtransform.a: Makefile tools/go_archive.py $(wildcard compiler/*.js) $(filter-out %_test.go,$(wildcard compiler/*.go)) compiler/go.mod compiler/go.sum
 	mkdir -p build
 	cd compiler && $(CGO_ENV) go build -trimpath -buildvcs=false -buildmode=c-archive -o ../build/libtransform.a .
+ifeq ($(PLATFORM),Linux)
+	python3 tools/go_archive.py build/libtransform.a || { rm build/libtransform.a; exit 1; }
+endif
 
 node_modules/.bloodtest: package.json package-lock.json
 	npm ci --ignore-scripts --no-audit --no-fund

@@ -11,6 +11,7 @@
 #include <mach-o/dyld.h>
 #endif
 #include <pthread.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -75,6 +76,76 @@ static inline const struct JSApi *jsc_api(void) {
   pthread_once(&once, load_jsc);
   return &api;
 }
+#endif
+
+#ifdef __linux__
+// Starting Go costs as much as a small test file, and BloodJS rarely calls it.
+// tools/go_archive.py takes the constructor out of the archive and sends every
+// Go export through bt_go_ready.
+void _rt0_amd64_linux_lib(int, char **, char **);
+size_t _cgo_wait_runtime_init_done(void);
+static int go_argc;
+static char **go_argv, **go_envp;
+static bool go_running;
+static pthread_once_t go_once = PTHREAD_ONCE_INIT;
+
+static void start_go(void) {
+  // Go installs its handlers over those of Blood, which used to come second.
+  static const int crashes[] = {SIGSEGV, SIGBUS, SIGFPE};
+  struct sigaction own[3];
+  for (size_t i = 0; i < 3; i++)
+    sigaction(crashes[i], NULL, &own[i]);
+  _rt0_amd64_linux_lib(go_argc, go_argv, go_envp);
+  for (size_t i = 0; i < 3; i++)
+    if (own[i].sa_handler != SIG_DFL)
+      sigaction(crashes[i], &own[i], NULL);
+  __atomic_store_n(&go_running, true, __ATOMIC_RELEASE);
+}
+
+void bt_start_go(void) { pthread_once(&go_once, start_go); }
+
+size_t bt_go_ready(void) {
+  bt_start_go();
+  return _cgo_wait_runtime_init_done();
+}
+
+// A caller can have a cheaper way to do without Go.
+int32_t bt_go_running(void) { return __atomic_load_n(&go_running, __ATOMIC_ACQUIRE); }
+
+static void ignore_signal(int number) {}
+
+// Go reads the environment behind the arguments, as the system laid them out.
+__attribute__((constructor)) static void prepare_go(int argc, char **argv, char **envp) {
+  go_argc = argc;
+  go_argv = argv;
+  go_envp = envp;
+  bool blood = false, calls = false;
+  for (int i = 1; i < argc && strcmp(argv[i], "--"); i++) {
+    // These call Go before or between the tests.
+    static const char *const callers[] = {"-w", "--watch", "--stdin", "--changed",
+                                          "--last-failed", "--fail-fast"};
+    for (size_t j = 0; j < sizeof callers / sizeof *callers; j++)
+      calls |= !strcmp(argv[i], callers[j]);
+    calls |= !strncmp(argv[i], "--related", 9);
+    blood |= !strcmp(argv[i], "--blood");
+  }
+  // Every other mode needs Go. Start it while Blood initializes.
+  if (!blood || calls) {
+    bt_start_go();
+    return;
+  }
+  // A child process inherits an ignored signal, but not one with a handler.
+  // Go has one for SIGPIPE, so tests must not see the difference.
+  struct sigaction action;
+  if (!sigaction(SIGPIPE, NULL, &action) && action.sa_handler == SIG_IGN) {
+    action.sa_handler = ignore_signal;
+    action.sa_flags = SA_RESTART | SA_ONSTACK;
+    sigaction(SIGPIPE, &action, NULL);
+  }
+}
+#else
+void bt_start_go(void) {}
+int32_t bt_go_running(void) { return 1; }
 #endif
 
 // Persistent C-only thread pool for JavaScriptCore. JSC can suspend and scan
