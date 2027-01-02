@@ -1,0 +1,341 @@
+namespace bloodtest
+
+// The structured part of the JSON report, and GitHub annotations.
+// docs/json-report.md describes the format.
+
+const SCHEMA_VERSION: u64 = 1
+const MAX_ANNOTATIONS: u64 = 50
+const HOOKS: [str; 8] = ["beforeAll: ", "afterAll: ", "(beforeEach): ", "(afterEach): ", "(before) ", "(after) ", "(beforeEach) ", "(afterEach) "]
+
+@derive(std.Json)
+struct Location {
+    file: str,
+    line: u64,
+    @std.Json(omit_empty)
+    column: Option<u64> = .None,
+}
+
+@derive(std.Json)
+struct Frame {
+    file: str,
+    line: u64,
+    @std.Json(omit_empty)
+    column: Option<u64> = .None,
+    @std.Json(omit_empty)
+    function: str = "",
+}
+
+@derive(std.Json)
+struct Failure {
+    @std.Json(omit_empty)
+    id: str = "",
+    file: str = "",
+    @std.Json(omit_empty)
+    project: str = "",
+    titles: Vec<str> = [],
+    message: str = "",
+    @std.Json(omit_empty)
+    location: Option<Location> = .None,
+    stack: Vec<Frame> = [],
+    @std.Json(omit_empty)
+    engine: str = "",
+}
+
+// What is known about the error at an index of Summary.errors.
+@derive(std.Json)
+struct Origin {
+    at: u64 = 0,
+    file: str = "",
+    project: str = "",
+    titles: Vec<str> = [],
+    engine: str = "",
+    // A line number without a file refers to the test file.
+    own_lines: bool = false,
+}
+
+// The compact report of a plain BloodJS run.
+@derive(std.Json)
+struct CompactReport {
+    engine: str,
+    passed: u64,
+    failed: u64,
+    skipped: u64,
+    files: u64,
+    errors: Vec<str>,
+    logs: Vec<str>,
+    schema_version: u64 = SCHEMA_VERSION,
+    @std.Json(omit_empty)
+    failures: Vec<Failure> = [],
+}
+
+// Record the origin of the next error.
+fn Summary.from(mut total: Summary, move origin: Origin) {
+    origin.at = total.errors.len()
+    total.origins.push(origin)
+}
+
+// The name of a test in this report, before repeated names get a number.
+fn test_name(file: str, project: str, titles: Vec<str>) -> str {
+    let id = if project.is_empty() { file.clone() } else { "[$project] $file" }
+    // Vitest 1 reports an unnamed root suite as the first title.
+    for i in 0..titles.len() { if i > 0 || !titles[i].is_empty() || titles.len() == 1 { id.push(" > "); id.push(titles[i]) } }
+    id
+}
+
+// Give every test an ID and return the IDs of the failed ones by name.
+fn identify(mut tests: Vec<TestResult>) -> Map<str, Vec<str>> {
+    let counts = Map.new<str, u64>()
+    let used = Set.new<str>()
+    let failed = Map.new<str, Vec<str>>()
+    for i in 0..tests.len() {
+        let name = test_name(tests[i].file, tests[i].project, tests[i].titles)
+        let count = (counts.lookup(name) ?? 0) + 1
+        let id = if count == 1 { name.clone() } else { "$name #$count" }
+        // Another title can already end with the same number.
+        while !used.insert(id.clone()) { count += 1; id = "$name #$count" }
+        counts.insert(name.clone(), count)
+        if tests[i].status == "failed" {
+            let ids = failed.lookup(name) ?? []
+            ids.push(id.clone())
+            failed.insert(name, ids)
+        }
+        tests[i].id = id
+    }
+    failed
+}
+
+// One failure for each error, in the same order.
+fn failures(errors: Vec<str>, origins: Vec<Origin>, failed: Map<str, Vec<str>>) -> Vec<Failure> {
+    let out: Vec<Failure> = []
+    let next = 0u64
+    let counts = Map.new<str, u64>()
+    let names: Vec<str> = []
+    for i in 0..errors.len() {
+        let origin = Origin {}
+        if next < origins.len() && origins[next].at == i { origin = origins[next].clone(); next += 1 }
+        let name = if origin.titles.is_empty() { "" } else { test_name(origin.file, origin.project, origin.titles) }
+        if !name.is_empty() { counts.insert(name.clone(), (counts.lookup(name) ?? 0) + 1) }
+        names.push(name)
+        out.push(parse_failure(errors[i], origin))
+    }
+    // A repeated name only identifies its test if each one failed once.
+    let seen = Map.new<str, u64>()
+    for i in 0..out.len() {
+        if names[i].is_empty() { continue }
+        let .Some(ids) = failed.lookup(names[i]) else { continue }
+        let at = seen.lookup(names[i]) ?? 0
+        seen.insert(names[i].clone(), at + 1)
+        if ids.len() == 1 { out[i].id = ids[0].clone() }
+        else if ids.len() == (counts.lookup(names[i]) ?? 0) { out[i].id = ids[at].clone() }
+    }
+    out
+}
+
+// Take the structure out of an error: its place, its titles and the stack.
+fn parse_failure(error: str, origin: Origin) -> Failure {
+    let text = error.clone()
+    if !origin.file.is_empty() {
+        let place = if origin.project.is_empty() { "${origin.file} > " } else { "[${origin.project}] ${origin.file} > " }
+        if text.starts_with(place) { text = text[place.len()..text.len()].clone() }
+    }
+    if !origin.titles.is_empty() {
+        let path = std.text.join(origin.titles, " > ")
+        // See test_name.
+        if origin.titles[0].is_empty() && path.starts_with(" > ") { path = path[3..path.len()].clone() }
+        if text.starts_with(path) {
+            let rest = text[path.len()..text.len()]
+            if rest.starts_with(": ") { text = rest[2..rest.len()].clone() }
+            else if rest.starts_with(" > ") { text = rest[3..rest.len()].clone() }
+            else if rest.starts_with(" (") { text = rest[1..rest.len()].clone() }
+        }
+    }
+    let lines = text.split("\n")
+    let end = lines.len()
+    let stack: Vec<Frame> = []
+    while end > 1 {
+        let (known, frame) = stack_line(lines[end - 1])
+        if !known { break }
+        if frame is .Some(f) { stack.push(f) }
+        end -= 1
+    }
+    stack.reverse()
+    // Keep everything if the stack is all there is.
+    let location: Option<Location> = for f in stack {
+        if !f.file.contains("/node_modules/") { break .Some(Location { file: f.file.clone(), line: f.line, column: f.column }) }
+    } else { .None }
+    let message = std.text.join(lines.slice(0, end), "\n")
+    if location.is_none() {
+        // BloodJS names a failed hook before the line.
+        let phase = for hook in HOOKS { if message.starts_with(hook) { break hook.clone() } } else { "" }
+        let (place, rest) = leading_place(message[phase.len()..message.len()].clone(), origin)
+        if place.is_some() { location = place; message = "$phase$rest" }
+        else { location = compiler_place(message) }
+    }
+    Failure { file: origin.file.clone(), project: origin.project.clone(), titles: origin.titles.clone(), message, location, stack, engine: origin.engine.clone() }
+}
+
+// Whether a line belongs to a stack, and the place it names. Frames of the
+// host have none.
+priv fn stack_line(line: str) -> (bool, Option<Frame>) {
+    let text = line.trim().clone()
+    if text.starts_with("at ") && line.starts_with(" ") {
+        let inner = text[3..text.len()].clone()
+        let function = ""
+        if inner.ends_with(")") && inner.contains(" (") {
+            let open = inner.find(" (") ?? 0
+            function = inner[0..open].clone()
+            inner = inner[open + 2..inner.len() - 1].clone()
+            if inner is "<anonymous>" | "native" | "[native code]" { return (true, .None) }
+        }
+        let frame = place(inner, true)
+        if frame is .Some(f) { f.function = function; return (true, .Some(f)) }
+        return (false, .None)
+    }
+    if text.contains("@") {
+        let at = text.find("@") ?? 0
+        let inner = text[at + 1..text.len()].clone()
+        if inner == "[native code]" || (inner.is_empty() && !text.contains(" ")) { return (true, .None) }
+        if place(inner, false) is .Some(f) { f.function = text[0..at].clone(); return (true, .Some(f)) }
+    }
+    if text == "[native code]" { return (true, .None) }
+    // JavaScriptCore omits the @ of an anonymous function.
+    if place(text, false) is .Some(f) { return (f.column.is_some(), if f.column.is_some() { .Some(f) } else { .None }) }
+    (false, .None)
+}
+
+// Split a trailing :NUMBER.
+priv fn trailing_number(text: str) -> Option<(str, u64)> {
+    let start = text.len()
+    while start > 0 && text.byte(start - 1) >= '0' && text.byte(start - 1) <= '9' { start -= 1 }
+    if start == text.len() || start < 2 || text.byte(start - 1) != ':' { return .None }
+    let value = std.num.parse_u64(text[start..text.len()].clone()) ?? return .None
+    .Some((text[0..start - 1].clone(), value))
+}
+
+// FILE:LINE:COLUMN or FILE:LINE.
+priv fn place(text: str, relative: bool) -> Option<Frame> {
+    let .Some((file, line)) = trailing_number(text) else { return .None }
+    let column: Option<u64> = .None
+    if trailing_number(file) is .Some((shorter, number)) {
+        column = .Some(line)
+        line = number
+        file = shorter
+    }
+    if file.starts_with("file://") { file = file["file://".len()..file.len()].clone() }
+    if line == 0 || (!file.starts_with("/") && (!relative || file.contains(":") || file.starts_with("<"))) { return .None }
+    .Some(Frame { file, line, column })
+}
+
+// A message can start with its place instead: "line 3: " from BloodJS,
+// "3:5: " from a type check, or "/a.ts:3:5: " from the compiler.
+priv fn leading_place(message: str, origin: Origin) -> (Option<Location>, str) {
+    let end = message.find(": ") ?? return (.None, "")
+    let head = message[0..end].clone()
+    let rest = message[end + 2..message.len()].clone()
+    if head.starts_with("/") && !head.contains("\n") && place(head, false) is .Some(f) {
+        return (.Some(Location { file: f.file.clone(), line: f.line, column: f.column }), rest)
+    }
+    if !origin.own_lines { return (.None, "") }
+    let column: Option<u64> = .None
+    let number = if head.starts_with("line ") { head["line ".len()..head.len()].clone() } else {
+        let .Some((line, at)) = trailing_number(head) else { return (.None, "") }
+        column = .Some(at)
+        line
+    }
+    let line = std.num.parse_u64(number) ?? return (.None, "")
+    (.Some(Location { file: origin.file.clone(), line, column }), rest)
+}
+
+// esbuild prints "FILE:LINE:COLUMN:" below its message and counts columns from 0.
+priv fn compiler_place(message: str) -> Option<Location> {
+    if !message.starts_with("✘ [ERROR] ") { return .None }
+    for line in message.split("\n") {
+        let text = line.trim().clone()
+        if !line.starts_with("    ") || !text.ends_with(":") { continue }
+        if place(text[0..text.len() - 1].clone(), false) is .Some(f) && f.column is .Some(column) {
+            return .Some(Location { file: f.file.clone(), line: f.line, column: .Some(column + 1) })
+        }
+    }
+    .None
+}
+
+// GitHub reads one command per line, and properties up to the next comma.
+priv fn annotation_text(text: str, property: bool) -> str {
+    let out = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    if property { out.replace(":", "%3A").replace(",", "%2C") } else { out }
+}
+
+fn annotates() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("GITHUB_ACTIONS") is .Some("true") && !(std.sys.Env.var("BLOODTEST_ANNOTATIONS") is .Some("0"))
+}
+
+fn annotations(list: Vec<Failure>, workspace: str) -> str {
+    let out = ""
+    let root = if workspace.is_empty() || workspace.ends_with("/") { workspace.clone() } else { "$workspace/" }
+    for i in 0..list.len() {
+        if i == MAX_ANNOTATIONS {
+            out.push("::notice title=bloodtest::${list.len() - i} more failures are only in the log\n")
+            break
+        }
+        let f = list[i]
+        let properties: Vec<str> = []
+        let file = if f.location is .Some(at) { at.file.clone() } else { f.file.clone() }
+        if !root.is_empty() && file.starts_with(root) { file = file[root.len()..file.len()].clone() }
+        if !file.is_empty() { properties.push("file=${annotation_text(file, true)}") }
+        if f.location is .Some(at) {
+            properties.push("line=${at.line}")
+            if at.column is .Some(column) { properties.push("col=$column") }
+        }
+        let title = if f.titles.is_empty() { "bloodtest" } else { std.text.join(f.titles, " > ") }
+        properties.push("title=${annotation_text(title, true)}")
+        out.push("::error ${std.text.join(properties, ",")}::${annotation_text(f.message, false)}\n")
+    }
+    out
+}
+
+test "failures take the place and the stack out of an error" {
+    let origin = Origin { file: "/p/a.test.ts", titles: ["outer", "adds > up"] }
+    let f = parse_failure("/p/a.test.ts > outer > adds > up: Error: expected 1\n- 2\n+ 1\n    at check (/p/lib (1)/h.ts:3:9)\n    at new Promise (<anonymous>)\n    at /p/a.test.ts:7", origin)
+    assert f.message == "Error: expected 1\n- 2\n+ 1"
+    assert f.stack.len() == 2 && f.stack[0].function == "check" && f.stack[0].file == "/p/lib (1)/h.ts"
+    assert f.stack[1].line == 7 && f.stack[1].column.is_none() && f.stack[1].function.is_empty()
+    assert f.location is .Some(at) && at.line == 3 && at.column is .Some(9)
+    let old = parse_failure("/p/a.test.ts > outer > adds > up (afterEach): Error: x\nfail@/p/node_modules/@a/b.js:1:2\nrun@[native code]\n@/p/a.test.ts:4:5\ninvoke@\n/p/a.test.ts:9:1\n@", origin)
+    assert old.message == "(afterEach): Error: x" && old.stack.len() == 3
+    assert old.location is .Some(at) && at.line == 4
+}
+
+test "a line without a file needs a known owner" {
+    let origin = Origin { file: "/p/a.test.ts", titles: ["t"], own_lines: true }
+    let f = parse_failure("/p/a.test.ts > t: line 12: AssertionError: no", origin)
+    assert f.message == "AssertionError: no" && f.location is .Some(at) && at.line == 12 && at.file == "/p/a.test.ts"
+    f = parse_failure("/p/a.test.ts > t (beforeEach): line 3: Error: no", origin)
+    assert f.message == "(beforeEach): Error: no" && f.location is .Some(at) && at.line == 3
+    origin.own_lines = false
+    f = parse_failure("/p/a.test.ts > t: line 12: AssertionError: no", origin)
+    assert f.message == "line 12: AssertionError: no" && f.location.is_none()
+    f = parse_failure("/p/a.test.ts > /p/b.ts:2:4: Expected \";\"", Origin { file: "/p/a.test.ts" })
+    assert f.message == "Expected \";\"" && f.location is .Some(at) && at.file == "/p/b.ts" && at.column is .Some(4)
+    f = parse_failure("/p/a.test.ts > ✘ [ERROR] Unexpected \";\"\n\n    /p/b.ts:1:17:\n      1 │ x", Origin { file: "/p/a.test.ts" })
+    assert f.location is .Some(at) && at.file == "/p/b.ts" && at.line == 1 && at.column is .Some(18)
+    f = parse_failure("Cannot read at home: mail me@example.com", Origin {})
+    assert f.message == "Cannot read at home: mail me@example.com" && f.stack.is_empty() && f.location.is_none()
+}
+
+test "repeated names get a number and annotations are escaped" {
+    let tests: Vec<TestResult> = []
+    for title in ["a", "a #2", "a"] { tests.push(TestResult { file: "/f", project: "p", titles: [title.clone()], status: "failed" }) }
+    let failed = identify(mut tests)
+    assert tests[0].id == "[p] /f > a" && tests[1].id == "[p] /f > a #2" && tests[2].id == "[p] /f > a #3"
+    let origins: Vec<Origin> = []
+    for at in 0..2 { origins.push(Origin { at, file: "/f", project: "p", titles: ["a"] }) }
+    let list = failures(["[p] /f > a: x", "[p] /f > a: y"], origins, failed)
+    assert list[0].id == "[p] /f > a" && list[1].id == "[p] /f > a #3"
+    assert failures(["[p] /f > a: x"], [origins[0].clone()], failed)[0].id.is_empty()
+    let f = Failure { file: "/w/a,b.ts", titles: ["50%: x"], message: "one\r\ntwo: 5%", location: .Some(Location { file: "/w/a,b.ts", line: 3 }) }
+    assert annotations([f], "/w") == "::error file=a%2Cb.ts,line=3,title=50%25%3A x::one%0D%0Atwo: 5%25\n"
+    let many: Vec<Failure> = []
+    for _ in 0..52 { many.push(Failure { message: "m" }) }
+    let text = annotations(many, "")
+    assert text.split("\n").len() == 52 && text.contains("2 more failures")
+}

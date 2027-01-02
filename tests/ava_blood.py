@@ -42,7 +42,8 @@ class BloodAVA(unittest.TestCase):
         first = self.check_cli([case], counts, "--blood", *options)
         if not options:
             standalone = self.check_cli([case], counts, "--test")
-            self.assertEqual(standalone, first)
+            # Only bloodtest has the versioned fields of docs/json-report.md.
+            self.assertEqual(standalone, {k: v for k, v in first.items() if k not in ("schema_version", "failures")})
         if full:
             native = self.check_cli([case], counts, "--native", *options)
             self.assertEqual(native["logs"], first["logs"])

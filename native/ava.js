@@ -941,7 +941,7 @@ function createAva(api, equal, host) {
       if (!result.passed) {
         report.failed++;
         if (!task.hook) outcomes?.set(task, "failed");
-        diagnostic(result.title, result.error);
+        diagnostic(result.title, result.error, [result.title]);
       } else if (!task.hook) {
         report.passed++;
         outcomes?.set(task, "passed");

@@ -406,7 +406,7 @@ function createRstest(host) {
         }
         if (result.status === "failed") {
           for (const { phase, error } of errors)
-            diagnostic(phase ? item.name + " (" + phase + ")" : item.name, error);
+            diagnostic(phase ? item.name + " (" + phase + ")" : item.name, error, item.names);
           break;
         }
       }
@@ -427,7 +427,7 @@ function createRstest(host) {
             const cleanup = await timed(() => fn(context), limit, "beforeAll hook");
             if (typeof cleanup === "function") cleanups.push({ fn: cleanup, limit });
           } catch (error) {
-            diagnostic(group.names.concat("beforeAll").join(" > "), error);
+            diagnostic(group.names.concat("beforeAll").join(" > "), error, group.names);
             blocked = true;
             break;
           }
@@ -445,7 +445,7 @@ function createRstest(host) {
           try {
             await timed(() => fn(context), limit, "afterAll hook");
           } catch (error) {
-            diagnostic(group.names.concat("afterAll").join(" > "), error);
+            diagnostic(group.names.concat("afterAll").join(" > "), error, group.names);
             break;
           }
         }

@@ -35,6 +35,8 @@ else
 PROFDATA ?= $(shell xcrun -f llvm-profdata)
 endif
 endif
+# The tests compare the output of the CLI, also inside GitHub Actions.
+export BLOODTEST_ANNOTATIONS = 0
 .PHONY: all test check install tools
 ENGINE_SOURCES = workspace.blood $(wildcard engine/*.blood standalone/*.blood) engine/native/napi.c
 TOOLS = bloodjs bloodrun bloodpack

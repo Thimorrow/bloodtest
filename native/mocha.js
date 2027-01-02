@@ -374,8 +374,9 @@ function createMocha({
         const entry = entries?.get(origin);
         if (entry) entry.status = "failed";
       }
-      const name = (test || item).titlePath().join(" > ");
-      diagnostic(phase ? name + " (" + phase + ")" : name, error);
+      const titles = (test || item).titlePath();
+      const name = titles.join(" > ");
+      diagnostic(phase ? name + " (" + phase + ")" : name, error, titles);
     }
 
     // Only the active runnable owns a timer and a host exception handler.

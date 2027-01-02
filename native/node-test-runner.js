@@ -582,7 +582,13 @@ function createNodeRunner(host, assert, errors) {
     row.failed = true;
     row.passed = false;
     if ((!row.skip && !row.todo) || row.violation)
-      diagnostic(row.fullName + (phase ? " (" + phase + ")" : ""), error);
+      diagnostic(row.fullName + (phase ? " (" + phase + ")" : ""), error, titlesOf(row));
+  }
+  function titlesOf(row) {
+    const names = [];
+    for (let at = row; at && at !== root; at = at.parent)
+      names.push(at.name);
+    return names.reverse();
   }
   async function hooks(owner, target, kind) {
     for (const entry of owner.hooks[kind]) {
@@ -784,12 +790,6 @@ function createNodeRunner(host, assert, errors) {
       collecting = undefined;
       await executeSuite(root);
       if (recordCase) {
-        const titlesOf = (row) => {
-          const names = [];
-          for (let at = row; at && at !== root; at = at.parent)
-            names.push(at.name);
-          return names.reverse();
-        };
         const emit = (node) => {
           for (const child of node.children) {
             if (child.outcome) recordCase(titlesOf(child), child.outcome);

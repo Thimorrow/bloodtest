@@ -1316,12 +1316,13 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   }
   function add(name, fn, skip) {
     checkCallback(fn, 0, skip);
+    const title = name;
     name = current.name + name;
     if (skip || current.skip || (filter && !name.includes(filter))) {
       current.skipped++;
       return;
     }
-    current.items.push({ name, fn });
+    current.items.push({ name, fn, title });
     current.runnable++;
   }
   function test(name, fn) {
@@ -1336,6 +1337,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     checkCallback(fn);
     const parent = current;
     const child = suite(parent.name + name + " > ", parent.skip || skip);
+    child.title = name;
     child.parent = parent;
     parent.items.push(child);
     if (testIds) {
@@ -2550,8 +2552,11 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     if (bunModules) bunModules.loaded(index, module.exports);
     return module.exports;
   }
-  let lastFailure;
-  function diagnostic(name, error) {
+  let lastFailure, activeItem;
+  const titlesOf = (chain) => chain.slice(1).map((s) => s.title);
+  // The titles name the test or suite that failed. By default that is the
+  // running test, if there is one.
+  function diagnostic(name, error, titles = activeItem ? [...titlesOf(activeChain), activeItem.title] : []) {
     lastFailure = error;
     vitest?.failed(error);
     let text = "Unprintable thrown value";
@@ -2563,6 +2568,12 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     } catch {
       // A broken toString or stack getter must not abort the remaining tests.
     }
+    // Retries remove errors again. Their owners end here at the latest.
+    const owners = (report.owners ??= []);
+    while (owners.length < report.errors.length) owners.push("[]");
+    owners.length = report.errors.length;
+    // Without colons, see reportWithIds.
+    owners.push(JSON.stringify(titles.map(title)).replaceAll(":", "\\u003a"));
     report.errors.push(name + ": " + text);
   }
   // Each hook receives a function that runs everything inside it. Failures in
@@ -2593,7 +2604,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         return runSuite(s, parents);
       });
     } catch (e) {
-      diagnostic(s.name + "aroundAll", e);
+      diagnostic(s.name + "aroundAll", e, titlesOf(parents.concat(s)));
       if (!started) report.failed += s.runnable;
       else if (report.failed === failedBefore) report.failed++;
     }
@@ -2708,7 +2719,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           const cleanup = await invokeHook(f);
           if (typeof cleanup === "function") suiteCleanups.push(cleanup);
         } catch (e) {
-          diagnostic(s.name + "beforeAll", e);
+          diagnostic(s.name + "beforeAll", e, titlesOf(chain));
           report.failed += s.runnable;
           return;
         }
@@ -2722,6 +2733,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         const previous = report.errors.length;
         activeName = item.name.slice(s.name.length);
         activeChain = chain;
+        activeItem = item;
         jestAdapter?.begin(item.name, item.fn);
         const plan = vitest?.plan(item.fn);
         const skipped = plan && (plan.retry || plan.repeats || plan.fails)
@@ -2731,7 +2743,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           try { jestAdapter.end(); }
           catch (e) { diagnostic(item.name, e); }
         }
-        activeName = undefined;
+        activeName = activeItem = undefined;
         if (previous !== report.errors.length) report.failed++;
         else if (skipped) {
           report.skipped++;
@@ -2748,7 +2760,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         try {
           await invokeHook(f);
         } catch (e) {
-          diagnostic(s.name + "afterAll", e);
+          diagnostic(s.name + "afterAll", e, titlesOf(chain));
           // A suite-only failure still needs a nonzero exit status.
           if (report.failed === failedBefore) report.failed++;
         }

@@ -118,6 +118,8 @@ struct Options {
     why: bool = false,
     fail_fast: bool = false,
     json: bool = false,
+    // Keep the titles of failed tests for the report or the annotations.
+    details: bool = false,
     help: bool = false,
     version: bool = false,
     error: str = "",
@@ -467,6 +469,8 @@ struct Report {
     // Parallel lists in registration order, only sent for --test-ids.
     titles: Vec<Vec<str>> = [],
     statuses: Vec<str> = [],
+    // The titles for each error as JSON, see diagnostic in native/runtime.js.
+    owners: Vec<str> = [],
     host: HostReport = HostReport {},
 }
 
@@ -775,6 +779,9 @@ struct Work {
     host: str = "",
     framework: str = "",
     test_ids: bool = false,
+    details: bool = false,
+    // See bloodjs.FileReport.
+    own_lines: bool = false,
     // Only link the module graph. Nothing runs and no VM starts.
     graph_only: bool = false,
     fail_fast: bool = false,
@@ -839,7 +846,7 @@ priv fn unresolved(parent: str, name: str) -> str {
 
 priv fn Work.interpretation(work: Work) -> bloodjs.TestOptions {
     bloodjs.TestOptions {
-        report_cases: work.test_ids, bun_test_env: work.bun_test_env,
+        report_cases: work.test_ids || work.details, bun_test_env: work.bun_test_env,
         once: work.mode.once(),
         infer: work.blood && work.framework.is_empty(),
         config: work.vite_config.clone(),
@@ -870,10 +877,15 @@ priv fn interpret(mut work: Work, parsed: Option<view std.sync.Shared<std.sync.M
     work.interpreted = true
     let titles: Vec<Vec<str>> = []
     let statuses: Vec<str> = []
-    for c in r.cases {
-        titles.push(c.titles.clone())
-        statuses.push(c.status.clone())
+    if work.test_ids {
+        for c in r.cases {
+            titles.push(c.titles.clone())
+            statuses.push(c.status.clone())
+        }
     }
+    let owners: Vec<str> = []
+    for list in r.owners { owners.push(std.json.encode(list)) }
+    work.own_lines = r.own_lines
     work.report = Report {
         passed: r.passed,
         failed: r.failed,
@@ -883,6 +895,7 @@ priv fn interpret(mut work: Work, parsed: Option<view std.sync.Shared<std.sync.M
         logs: r.logs.clone(),
         titles,
         statuses,
+        owners,
     }
     work.written = r.written
     if work.fail_fast && work.report.failed > 0 { Engine.stop() }
@@ -1542,11 +1555,16 @@ priv fn share(mut jobs: Vec<Work>, serial: bool, separate: Vec<str>) needs { Eng
 
 @derive(std.Json)
 struct TestResult {
+    // Set when the report is complete, see identify.
+    id: str = "",
     file: str,
     @std.Json(omit_empty)
     project: str = "",
     titles: Vec<str>,
     status: str,
+    // Only set if a run can use both engines.
+    @std.Json(omit_empty)
+    engine: str = "",
 }
 
 // Why a test file was selected. Without a file, it applies to all of them.
@@ -1591,6 +1609,12 @@ struct Summary {
     incomplete: Option<bool> = .None,
     @std.Json(omit_empty)
     not_run_files: Option<u64> = .None,
+    schema_version: u64 = SCHEMA_VERSION,
+    @std.Json(omit_empty)
+    failures: Vec<Failure> = [],
+    // Where the errors come from. report() turns this into failures.
+    @std.Json(omit_empty)
+    origins: Vec<Origin> = [],
 }
 
 priv fn Reason.line(reason: Reason) -> str {
@@ -1600,7 +1624,7 @@ priv fn Reason.line(reason: Reason) -> str {
     "WHY $file: ${reason.message}$chain"
 }
 
-priv fn finish(mut total: Summary, json: bool, start: u64, pending_only: bool = false, compact_blood: bool = false) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn finish(mut total: Summary, json: bool, start: u64, pending_only: bool = false, compact_blood: bool = false) -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     if total.passed + total.failed == 0 && !(pending_only && total.skipped > 0) {
         total.errors.push("No runnable tests matched")
         total.failed = 1
@@ -1608,10 +1632,21 @@ priv fn finish(mut total: Summary, json: bool, start: u64, pending_only: bool = 
     report(mut total, json, start, compact_blood)?
 }
 
-priv fn report(mut total: Summary, json: bool, start: u64, compact_blood: bool = false) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn report(mut total: Summary, json: bool, start: u64, compact_blood: bool = false) -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     total.elapsed_us = (std.perf.now_ns() - start) / 1000
+    let annotate = !json && annotates()
+    let origins = std.mem.take(mut total.origins)
+    if json || annotate {
+        let failed = Map.new<str, Vec<str>>()
+        if total.tests is .Some(_) {
+            let tests = std.mem.take(mut total.tests) ?? []
+            failed = identify(mut tests)
+            total.tests = .Some(tests)
+        }
+        total.failures = failures(total.errors, origins, failed)
+    }
     if json && compact_blood {
-        let out = bloodjs.Results {
+        let out = CompactReport {
             engine: total.engine.clone(),
             passed: total.passed,
             failed: total.failed,
@@ -1619,6 +1654,7 @@ priv fn report(mut total: Summary, json: bool, start: u64, compact_blood: bool =
             files: total.files,
             errors: total.errors.clone(),
             logs: total.logs.clone(),
+            failures: total.failures.clone(),
         }
         std.sys.Stdio.write_out("${std.json.encode(out)}\n")?
     } else if json {
@@ -1633,6 +1669,7 @@ priv fn report(mut total: Summary, json: bool, start: u64, compact_blood: bool =
         for path in total.jsc_files { std.sys.Stdio.write_out("JavaScriptCore  $path\n")? }
         std.sys.Stdio.write_out("${total.engine} · ${total.passed} passed, ${total.failed} failed, ${total.skipped} skipped | ${total.files} files, ${total.unchanged_files} unchanged, ${total.rebuilt} rebuilt | ${total.elapsed_us} µs\n")?
     }
+    if annotate { std.sys.Stdio.write_out(annotations(total.failures, std.sys.Env.var("GITHUB_WORKSPACE") ?? ""))? }
     if total.not_run_files is .Some(count) && !json { std.sys.Stdio.eprintln("INCOMPLETE $count selected files did not run after the first failure") }
     if total.failed == 0 && total.incomplete.is_none() { 0 } else { 1 }
 }
@@ -2201,7 +2238,7 @@ priv fn batch(o: Options, mut session: Session, force: bool, wake: Wake) -> u8 n
             }
             let rebuild = modified || !file.valid || (session.echoes.lookup(key) ?? 0u64) >= ECHO_LIMIT
             if rebuild { total.rebuilt += 1 }
-            jobs.push(Work { path: path.clone(), watch: o.watch, blood: o.blood, bun_test_env: o.bun_test_env, hybrid: use_hybrid, allow_bloodjs: session.allow_bloodjs, large: o.large, pngjs: o.pngjs, vite_config: vite_config.clone(), file, rebuild, mode, filter: o.filter.clone(), settings: project.settings.clone(), framework: o.framework.clone(), test_ids: o.test_ids, fail_fast: o.fail_fast })
+            jobs.push(Work { path: path.clone(), watch: o.watch, blood: o.blood, bun_test_env: o.bun_test_env, hybrid: use_hybrid, allow_bloodjs: session.allow_bloodjs, large: o.large, pngjs: o.pngjs, vite_config: vite_config.clone(), file, rebuild, mode, filter: o.filter.clone(), settings: project.settings.clone(), framework: o.framework.clone(), test_ids: o.test_ids, details: o.details, fail_fast: o.fail_fast })
         }
         selections.push(Selection { id, name: project.name, serial: o.serial || project.serial, shared: o.shared || project.shared, separate: project.separate.clone(), first: ready, setup: project.setup, jobs })
     }
@@ -2351,7 +2388,10 @@ priv fn add_types(mut total: Summary, config: bloodjs.ViteConfig, o: Options) ne
             total.failed += r.failed
             total.skipped += r.skipped
             if item.file != "typecheck" { total.files += 1 }
-            for error in r.errors { total.errors.push("$prefix${item.file} > $error") }
+            for i in 0..r.errors.len() {
+                total.from(Origin { file: if item.file == "typecheck" { "" } else { item.file.clone() }, project: cfg.name.clone(), titles: if i < r.owners.len() { r.owners[i].clone() } else { [] }, own_lines: item.file != "typecheck" })
+                total.errors.push("$prefix${item.file} > ${r.errors[i]}")
+            }
             if !o.test_ids { continue }
             let ids = std.mem.take(mut total.tests) ?? []
             for c in r.cases { ids.push(TestResult { file: item.file.clone(), project: cfg.name.clone(), titles: c.titles.clone(), status: c.status.clone() }) }
@@ -2367,7 +2407,10 @@ priv fn setup_context(active: ActiveSetup, own: bool) -> str {
 
 priv fn setup_messages(plan: GlobalSetup, r: Report, mut total: Summary) {
     let prefix = if plan.name.is_empty() { "" } else { "[${plan.name}] " }
-    for line in r.errors { total.errors.push("${prefix}test.globalSetup > $line") }
+    for line in r.errors {
+        total.from(Origin { file: plan.path.clone(), project: plan.name.clone() })
+        total.errors.push("${prefix}test.globalSetup > $line")
+    }
     for line in r.logs { total.logs.push("${prefix}test.globalSetup > $line") }
     total.failed += r.failed
 }
@@ -2453,7 +2496,7 @@ priv fn apply_setups(session: Session, mut selections: Vec<Selection>) {
     }
 }
 
-priv fn add_test_ids(mut total: Summary, mut r: Report, path: str, project: str) {
+priv fn add_test_ids(mut total: Summary, mut r: Report, path: str, project: str, engine: str) {
     let tests = std.mem.take(mut total.tests) ?? []
     let passed = 0u64
     let skipped = 0u64
@@ -2461,7 +2504,7 @@ priv fn add_test_ids(mut total: Summary, mut r: Report, path: str, project: str)
     for i in 0..count {
         if r.statuses[i] == "passed" { passed += 1 }
         if r.statuses[i] == "skipped" { skipped += 1 }
-        tests.push(TestResult { file: path.clone(), project: project.clone(), titles: r.titles[i].clone(), status: r.statuses[i].clone() })
+        tests.push(TestResult { file: path.clone(), project: project.clone(), titles: r.titles[i].clone(), status: r.statuses[i].clone(), engine: engine.clone() })
     }
     total.tests = .Some(tests)
     // A file can fail without a complete list, but never pass without one.
@@ -2569,13 +2612,20 @@ priv fn run_selection(o: Options, mut session: Session, mut total: Summary, move
         }
         if !once { session.record(job.written) }
         let r = move job.report
-        if o.test_ids { add_test_ids(mut total, mut r, path, selection.name) }
+        let engine = if !use_hybrid { "" } else if job.interpreted { "bloodjs" } else { "jsc" }
+        if o.test_ids { add_test_ids(mut total, mut r, path, selection.name, engine) }
         let file_pending = if job.interpreted { r.mocha_pending } else if node_run { r.node_pending } else if vitest_run { r.skipped > 0 } else { r.mocha_pending }
         pending_only = pending_only && file_pending
         total.passed += r.passed
         total.failed += r.failed
         total.skipped += r.skipped
-        for line in r.errors { total.errors.push("$prefix$path > $line") }
+        for i in 0..r.errors.len() {
+            if o.details {
+                let titles = if i < r.owners.len() { try { std.json.decode<Vec<str>>(r.owners[i])? } catch { std.json.Bad { .. } => [] } } else { [] }
+                total.from(Origin { file: path.clone(), project: selection.name.clone(), titles, engine: engine.clone(), own_lines: job.own_lines })
+            }
+            total.errors.push("$prefix$path > ${r.errors[i]}")
+        }
         for line in r.logs { total.logs.push("$prefix$path > $line") }
         total.compiled += job.compiled
         let file = move job.file
@@ -2695,6 +2745,7 @@ priv fn cli() -> u8 needs { Engine, std.sys.Host, std.tasks.Tasks, std.sys.Threa
     if o.error.is_empty() { o.error = test_ids_error(o) }
     if o.error.is_empty() { o.error = selection_error(o) }
     if !o.error.is_empty() { std.sys.Stdio.eprintln(o.error); return 2 }
+    o.details = o.json || annotates()
     if o.version {
         std.sys.Stdio.write_out("bloodtest 0.4.0\n")?
         return 0
