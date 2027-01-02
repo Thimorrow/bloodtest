@@ -1,5 +1,6 @@
 """Exercise the batch CLI in a checkout with no compiled binaries."""
 import json
+import runpy
 from pathlib import Path
 import subprocess
 import sys
@@ -42,3 +43,21 @@ class TestBatch(unittest.TestCase):
         (self.root / "tests/test_real.py").touch()
         self.assertNotEqual(self.invoke("affected", "tests/test_missing.py").returncode, 0)
         self.assertFalse(self.report.exists())
+        result = self.invoke("failed")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("No completed batch", result.stdout)
+
+    def test_shared_helpers_include_transitive_consumers(self):
+        dependents = runpy.run_path(str(TOOL))["dependent_files"]
+        paths = {}
+        for module, content in {
+            "test_base": "import test_child",
+            "test_child": "from tests.test_base import Base",
+            "test_leaf": "import test_child as shared",
+            "test_other": "import test_base_extra",
+        }.items():
+            path = self.root / "tests" / (module + ".py")
+            path.write_text(content)
+            paths[module] = str(path)
+        self.assertEqual(dependents({paths["test_base"]}, set(paths.values())),
+                         sorted(paths[n] for n in ("test_base", "test_child", "test_leaf")))

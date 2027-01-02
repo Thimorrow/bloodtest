@@ -3,6 +3,7 @@ import argparse
 import concurrent.futures
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -19,8 +20,30 @@ CHECKS = {
 }
 
 
+def dependent_files(changed, files):
+    # Test modules double as fixtures. Follow references transitively, including
+    # package-qualified imports and literal module names in dynamic imports.
+    by_module = {Path(name).stem: name for name in files}
+    consumers = {}
+    for name in files:
+        for word in set(re.findall(rb"\w+", Path(name).read_bytes())):
+            source = by_module.get(word.decode("ascii"))
+            if source:
+                consumers.setdefault(source, set()).add(name)
+    selected = set(changed)
+    pending = list(selected)
+    while pending:
+        for name in consumers.get(pending.pop(), ()):
+            if name not in selected:
+                selected.add(name)
+                pending.append(name)
+    return sorted(selected)
+
+
 def select(args, files):
     if args.mode == "failed":
+        if not REPORT.is_file():
+            raise SystemExit("No completed batch. Run test-full first.")
         previous = json.loads(REPORT.read_text())
         names = [name for name, result in previous.items() if result["status"] == "failed"]
         if not names:
@@ -35,7 +58,7 @@ def select(args, files):
         changed = paths("diff", "--name-only", "--no-renames", "-z", args.base, "--")
         changed |= paths("ls-files", "--others", "--exclude-standard", "-z")
         if changed and changed <= files and all(Path(f).name.startswith("test_") for f in changed):
-            return sorted(changed)
+            return dependent_files(changed, files)
         print("No safe narrow selection. Running all checks.", flush=True)
     return list(CHECKS) + sorted(files)
 

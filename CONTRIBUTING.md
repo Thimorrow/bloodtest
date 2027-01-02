@@ -27,7 +27,8 @@ start with one compiler process. Test concurrency is separate.
 
 - `make DEV=1 test-affected TESTS="tests/test_array_api.py tests/test_async_edges.py"`
   selects named files. Without TESTS, only edits confined to existing top-level
-  test_*.py files narrow the run. BASE defaults to HEAD, so specify the base
+  `test_*.py` files narrow the run. The automatic selection includes files
+  referencing those modules, including indirect consumers. BASE defaults to HEAD, so specify the base
   commit when reviewing committed changes. Unknown impact runs all groups.
 - `make DEV=1 test-failed` retries failed groups from the most recent batch in
   this checkout. Each run replaces `build/test-results.json`. A focused pass
