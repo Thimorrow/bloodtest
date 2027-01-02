@@ -181,8 +181,10 @@ class SnapshotUpdate(unittest.TestCase):
                 self.assertEqual(before, ((self.root / SNAP).stat().st_mtime_ns, test.stat().st_mtime_ns))
 
     def test_commonjs_entries(self):
-        source = "const { test, expect } = require('vitest');\ntest('a', () => { expect(1).toMatchInlineSnapshot(%s); });\n"
+        body = "test('a', () => { expect(1).toMatchInlineSnapshot(%s); });\n"
         for engine in ENGINES:
+            # BloodJS has only the globals in a CommonJS entry.
+            source = body if engine == "--blood" else "const { test, expect } = require('vitest');\n" + body
             for old, counts in (("", (1, 0, 0)), ("`0`", (0, 1, 0))):
                 with self.subTest(engine=engine, old=old):
                     self.write("case.test.cjs", source % old)
