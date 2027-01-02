@@ -1,0 +1,44 @@
+"""Exercise the batch CLI in a checkout with no compiled binaries."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+TOOL = Path(__file__).resolve().parents[1] / "tools/test_batch.py"
+
+
+class TestBatch(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "tests").mkdir()
+        self.report = self.root / "build/test-results.json"
+
+    def invoke(self, *args):
+        return subprocess.run([sys.executable, str(TOOL), *args], cwd=self.root,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    def test_batch_continues_and_reruns_only_failures(self):
+        names = ["tests/test_a.py", "tests/test_b.py", "tests/test_c.py"]
+        for name in names:
+            (self.root / name).write_text("raise RuntimeError('probe')\n")
+        (self.root / names[1]).write_text("# no tests\n")
+        result = self.invoke("affected", "--jobs", "1", *names)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        statuses = json.loads(self.report.read_text())
+        self.assertEqual([statuses[n]["status"] for n in names], ["failed", "empty", "failed"])
+        for name in names:
+            (self.root / name).write_text("import unittest\nclass Case(unittest.TestCase):\n"
+                                          "    def test_ok(self): pass\n")
+        result = self.invoke("failed")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(set(json.loads(self.report.read_text())), {names[0], names[2]})
+        self.assertNotEqual(self.invoke("failed").returncode, 0)
+
+    def test_missing_selection_cannot_pass(self):
+        (self.root / "tests/test_real.py").touch()
+        self.assertNotEqual(self.invoke("affected", "tests/test_missing.py").returncode, 0)
+        self.assertFalse(self.report.exists())
