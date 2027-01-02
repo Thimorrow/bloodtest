@@ -1,5 +1,7 @@
 # Checking a Bloodtest release candidate
 
+Before creating a candidate, run `python3 tools/release_version.py X.Y.Z` with the intended version. Review the diff and write the changelog separately. Run `python3 tools/release_version.py --check` to compare the package manifests, platform dependencies and CLI sources without editing them.
+
 Record the candidate with `git rev-parse HEAD` in a clean checkout. Use the [pinned build tools](README.md#run-the-examples). Review the [changelog](CHANGELOG.md), [known engine limits](BLOODJS.md) and [notices](THIRD_PARTY.md) against that commit.
 
 1. Check [Linux CI](.github/workflows/ci.yml) for the exact SHA. Start it manually on the candidate ref to keep the tested Linux packages as the run artifact `bloodtest-linux-x64`. Record the platform, engines, failures and skips. A project runner result only covers that runner.

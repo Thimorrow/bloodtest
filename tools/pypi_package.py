@@ -23,7 +23,7 @@ def build(directory, target, version):
     metadata = f"""Metadata-Version: 2.4
 Name: bloodtest
 Version: {version}
-Summary: Experimental JavaScript and TypeScript test runner built with Blood
+Summary: JavaScript and TypeScript test runner built with Blood
 Requires-Python: >=3.9
 License-Expression: MIT
 License-File: LICENSE

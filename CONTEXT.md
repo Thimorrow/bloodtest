@@ -2,7 +2,15 @@
 
 The explicit `--blood` mode branches after file discovery. It calls [BloodJS](engine/main.blood) directly. The [lexer](engine/lexer.blood), [parser](engine/syntax.blood) and [module loader](engine/modules.blood) build a shared tree for [execution](engine/machine.blood), [JavaScript output](engine/javascript.blood) and [native compilation](engine/aot.blood). The standalone programs use the same package with no host FFI. See [BloodJS](BLOODJS.md) for scope.
 
-In `--hybrid` mode each file worker calls `bloodjs.try_file` before starting JavaScriptCore. Only parsing, dependency resolution and a check for selected host names may decline a file. Evaluation always returns a final report. Parallel runs collect declined files and batch their compilation so shared dependencies can be linked once. Serial runs choose the engine and execute each file in discovery order. Both engines use the same file discovery and final aggregation.
+By default, [main.blood](main.blood) checks for a project runner first. Ordinary isolated built-in runs then use the same routing as explicit `--hybrid`. The latter bypasses project selection. Explicit engine choices, `--hot`, `--no-isolate`, `--parallel` and `--rstest-config` bypass automatic hybrid routing.
+
+Each worker calls `try_file` before starting JavaScriptCore. The loader can decline a graph during parsing, resolution or capability checks. Evaluation always returns a final report. Parallel runs batch the declined files for compilation. Serial runs choose the engine and execute each file in discovery order.
+
+## Inside BloodJS
+
+- [Register instructions](engine/compiled.blood) speed up eligible loops and repeated calls within the interpreter. They share the file's VM and count as BloodJS in reports.
+- [Project configuration](engine/project_config.blood) follows supported Vitest and Jest package commands in a separate BloodJS VM. Explicit config readers have narrower rules. Vitest [type checks](engine/typecheck.blood) use the project's `tsc` or `vue-tsc` and associate diagnostics with test callbacks without executing the type tests.
+- [Snapshot comparison](engine/snapshots.blood) reads existing Jest and Vitest snapshots as literal data. It never evaluates or rewrites a snapshot file.
 
 ## JavaScriptCore and project runners
 

@@ -1,8 +1,12 @@
 # Implementation decisions
 
-## Use JavaScriptCore for native execution
+## Choose the engine before running a file
 
-Blood owns scheduling, file selection and invalidation. JavaScriptCore remains the default native runtime. [BloodJS](BLOODJS.md) is opt-in because it supports a smaller language subset. It interprets a syntax tree directly. BloodPack can also lower numeric functions and assertions to standalone Blood programs. That separate build step belongs in the cost of the first run.
+Blood owns scheduling, file selection and invalidation. After project runner selection, ordinary isolated built-in runs try [BloodJS](BLOODJS.md) first. Its loader may decline a file before evaluation. JavaScriptCore then runs that file in a fresh context. Retrying once evaluation starts could repeat side effects or hide a failure. Use `--native` to require JavaScriptCore and `--blood` to require BloodJS.
+
+BloodJS can lower a function to register instructions within the same VM. BloodPack separately builds standalone Blood programs. Include that build in the cost of the first run.
+
+The Linux startup path depends on Go's `_rt0_amd64_linux_lib` entry point and the [generated JavaScriptCore bindings](tools/jsc_api.py). Check both engines after toolchain upgrades, including a pure BloodJS run and a file that needs JavaScriptCore.
 
 The macOS binary is signed with the `com.apple.security.cs.allow-jit` entitlement. Without it JavaScriptCore silently falls back to its interpreter. JavaScriptCore polls for termination because its default signal-based check never stopped compiled endless loops inside this process.
 
@@ -13,6 +17,8 @@ On macOS, explicit one-shot `--native` runs can prepare their first clean VM dur
 Framework features can require the project's own loader, environment or mocking semantics. Automatic selection happens before execution. An assertion failure never triggers another runner. Reports identify the engine and benchmarks require the requested engine explicitly.
 
 ## Read configurations statically, and run them only if necessary
+
+When BloodJS follows a supported Vitest or Jest package command, [project configuration](engine/project_config.blood) runs in its own BloodJS VM. The following rules describe the JavaScriptCore path.
 
 The static reader needs no VM and settles ordinary Vitest configurations in a few milliseconds, so it always goes first. If it fails, the configuration is bundled with its packages and runs once in a JavaScriptCore VM of its own. Its value returns in the types of the static reader. Both paths therefore share one set of rules, and an option without native support is refused either way. The error names both reasons if neither path succeeds.
 
