@@ -23,6 +23,13 @@ ifeq ($(PLATFORM),Linux)
 export BLOOD_CC ?= $(CURDIR)/tools/linux/clang
 endif
 endif
+# Use DEV=1 consistently for builds and focused test commands.
+ifeq ($(DEV),1)
+ifneq ($(filter 1,$(PGO)),)
+$(error DEV=1 and PGO=1 are mutually exclusive)
+endif
+RELEASE = --opt=1 --lto=off
+endif
 # PGO=1 builds bloodtest twice, the second time with a profile of
 # benchmarks/training.mjs. This needs llvm-profdata and, on Linux, the profile
 # runtime of clang.
@@ -42,6 +49,20 @@ ENGINE_SOURCES = workspace.blood $(wildcard engine/*.blood standalone/*.blood) e
 TOOLS = bloodjs bloodrun bloodpack
 all: bloodtest bloodtest-sharp.so $(TOOLS)
 tools: $(TOOLS)
+
+.PHONY: dev release
+dev:
+	$(MAKE) DEV=1 all
+release:
+	$(MAKE) DEV=0 all
+
+# Only touch the stamp when switching compiler, platform or optimization flags.
+build/compiler.mode: FORCE
+	@mkdir -p build
+	@version=$$(blood --version) && mode="$(PLATFORM) $$version $(RELEASE) $(BLOOD_CC)" && \
+		{ echo "$$mode" | cmp -s - $@ || echo "$$mode" > $@; }
+
+$(TOOLS) bloodtest build/training.profdata: build/compiler.mode
 
 install: all
 	install -d "$(DESTDIR)$(PREFIX)/bin"
@@ -121,16 +142,14 @@ bloodtest-sharp.so: native/sharp/bridge.cc native/sharp/build.sh
 check: all
 	blood test
 
-test: check
-	node benchmarks/catalog/self-test.mjs
-	./bloodtest --native benchmarks/catalog/run.mjs
-	python3 benchmarks/catalog/compare.py --self-test bloodjs
-	python3 benchmarks/numeric.py --self-test
-	./bloodtest --blood examples
-	cd compiler && go test ./...
-	# One process per test file. Exit status 5 means a file without tests.
-	ls tests/*.py | xargs -n 1 basename | xargs -P $(TEST_JOBS) -I{} sh -c \
-		'out=$$(python3 -m unittest discover -s tests -p {} -v 2>&1); s=$$?; printf "%s\n" "$$out"; [ $$s -eq 0 ] || [ $$s -eq 5 ]'
+.PHONY: test-full test-affected test-failed
+test: test-full
+test-full: all
+	python3 tools/test_batch.py full --jobs $(TEST_JOBS)
+test-affected: all
+	python3 tools/test_batch.py affected --jobs $(TEST_JOBS) --base "$(or $(BASE),HEAD)" $(TESTS)
+test-failed: all
+	python3 tools/test_batch.py failed --jobs $(TEST_JOBS)
 
 .PHONY: bench
 bench: bloodtest

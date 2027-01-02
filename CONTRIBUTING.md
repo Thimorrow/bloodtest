@@ -18,3 +18,22 @@ To run the optional integration tests, install the [locked runner packages](benc
 Only submit material you have the right to share. For imported fixtures or code, record the upstream revision, retain license notices and describe changes. Use synthetic data for reproductions.
 
 By contributing, you agree to make your contribution available under the [MIT license](LICENSE).
+
+## Short feedback cycles
+
+Use `make dev` for a lower optimization level without LTO. Keep `DEV=1` on
+subsequent make commands to reuse that build. On memory-constrained workers
+start with one compiler process. Test concurrency is separate.
+
+- `make DEV=1 test-affected TESTS="tests/test_array_api.py tests/test_async_edges.py"`
+  selects named files. Without TESTS, only edits confined to existing top-level
+  `test_*.py` files narrow the run. The automatic selection includes files
+  referencing those modules, including indirect consumers. BASE defaults to HEAD, so specify the base
+  commit when reviewing committed changes. Unknown impact runs all groups.
+- `make DEV=1 test-failed` retries failed groups from the most recent batch in
+  this checkout. Each run replaces `build/test-results.json`. A focused pass
+  does not certify the whole suite.
+- `make test` and `make test-full` run all groups. Use TEST_JOBS to limit
+  concurrent Python processes. Each file has its own process. Empty files
+  are reported separately. Use the normal optimized build for final performance
+  evidence and follow the release instructions for PGO builds.
