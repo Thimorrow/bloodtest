@@ -148,7 +148,11 @@ func sourceLoader(path string) api.Loader {
 	return loader
 }
 
-func transform(path, src string) (transformed result) {
+func transform(path, src string) result {
+	return transformSource(path, src, api.SourceMapNone)
+}
+
+func transformSource(path, src string, mapping api.SourceMap) (transformed result) {
 	if dom, ok := nativeJest.Load().domModule(path); ok {
 		return dom
 	}
@@ -311,6 +315,7 @@ func transform(path, src string) (transformed result) {
 	keepNames := config == nil || !strings.Contains(src, ".toString()") || config.externalDependency(path)
 	if leaf || loader == api.LoaderJSON {
 		r := api.Transform(src, api.TransformOptions{
+			Sourcemap: mapping, SourcesContent: api.SourcesContentExclude,
 			Sourcefile: path, Loader: loader, KeepNames: keepNames, Format: api.FormatCommonJS, Platform: api.PlatformNeutral,
 			Define: define, Supported: jscFeatures, TsconfigRaw: tsconfig, Target: api.ESNext, Charset: api.CharsetUTF8, LegalComments: api.LegalCommentsNone,
 			LogLevel: api.LogLevelSilent, TreeShaking: api.TreeShakingFalse,
@@ -332,6 +337,7 @@ func transform(path, src string) (transformed result) {
 		}
 	}
 	options := api.BuildOptions{
+		Sourcemap: mapping, SourcesContent: api.SourcesContentExclude,
 		Stdin: &api.StdinOptions{Contents: src, Sourcefile: path, Loader: loader},
 		JSX:   api.JSXAutomatic,
 		Write: false, Metafile: true, KeepNames: keepNames, Format: api.FormatCommonJS, Platform: api.PlatformNeutral,
@@ -407,6 +413,11 @@ func buildModule(options api.BuildOptions) result {
 	esModule := markers != nil
 	if json.Unmarshal([]byte(built.Metafile), &meta) != nil || len(built.OutputFiles) != 1 || len(meta.Outputs) != 1 {
 		return result{info: "Invalid compiler output"}
+	}
+	// A diagnostic pass needs the original map comment. The module loader's
+	// later rewrites (notably import()) reprint the AST without comments.
+	if options.Sourcemap == api.SourceMapInline {
+		return module(built.OutputFiles[0].Contents, "[]")
 	}
 	imports := []string{}
 	var asyncHooks, dynamic, bunAPI bool

@@ -95,11 +95,6 @@ class JsonReport(unittest.TestCase):
         self.assertNotIn("owners", report)
         return report
 
-    def assert_line(self, error, location, line):
-        # Frames in the raw form of JavaScriptCore refer to the compiled module.
-        if not re.search(r"(?m)^\S*@/", error):
-            self.assertEqual(location["line"], line)
-
     def test_every_mode_matches_the_schema(self):
         path = self.write("a.test.js", SUITE)
         for mode in MODES:
@@ -115,7 +110,7 @@ class JsonReport(unittest.TestCase):
                     self.assertIn("no each", failures[2]["message"])
                     self.assertIn("beforeAll", failures[3]["message"])
                     self.assertEqual(failures[0]["location"]["file"], path)
-                    self.assert_line(report["errors"][0], failures[0]["location"], 5)
+                    self.assertEqual(failures[0]["location"]["line"], 5)
                     self.assertEqual("engine" in failures[0], mode == "--hybrid")
                     if not ids:
                         self.assertNotIn("tests", report)
@@ -164,9 +159,8 @@ class JsonReport(unittest.TestCase):
                 report = self.report(mode, path)
                 failure, = report["failures"]
                 self.assertIn("deep", failure["message"])
-                if at := failure.get("location"):
-                    self.assertEqual(at["file"], helper)
-                    self.assert_line(report["errors"][0], at, 4)
+                at = failure["location"]
+                self.assertEqual((at["file"], at["line"]), (helper, 4))
 
     def test_every_adapter_reports_titles(self):
         nested = 'describe("a > b", () => { test("c", () => { throw new Error("no"); }); });'

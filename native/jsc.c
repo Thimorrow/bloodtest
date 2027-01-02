@@ -1763,8 +1763,8 @@ static int64_t settle(File *f) {
     // Bound memory in large batches. A single final VM exits with the CLI.
     f->starting = start_task(release, f);
   }
-  if (f->bundled && result && f->text && !strstr(f->text, "\"failed\":0")) {
-    char *url = path_of(f), *text = bt_locate(url, f->text);
+  if (result > 0 && f->text && !strstr(f->text, "\"failed\":0")) {
+    char *url = f->bundled ? path_of(f) : NULL, *text = bt_locate(url, f->text);
     free(url);
     free(f->text);
     f->text = text;

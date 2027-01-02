@@ -1,0 +1,263 @@
+package main
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/evanw/esbuild/pkg/api"
+)
+
+// esbuild's source map uses zero-based UTF-16 columns. JSC and the report
+// count both lines and columns from one.
+type sourcePoint struct {
+	from, source, line, column int
+}
+
+type sourcePositions struct {
+	Sources  []string
+	Mappings string
+	lines    [][]sourcePoint
+	prologue int
+}
+
+// Only the generated column resets at each semicolon. A one-field segment
+// ends the previous mapping, e.g. at a generated helper.
+func decodePositions(data []byte) *sourcePositions {
+	m := &sourcePositions{}
+	if json.Unmarshal(data, m) != nil {
+		return nil
+	}
+	const digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	var fields [5]int
+	for line := range strings.SplitSeq(m.Mappings, ";") {
+		fields[0] = 0
+		var points []sourcePoint
+		for segment := range strings.SplitSeq(line, ",") {
+			n, value, shift := 0, 0, 0
+			for i := 0; i < len(segment); i++ {
+				digit := strings.IndexByte(digits, segment[i])
+				if digit < 0 || n == len(fields) || shift > 30 {
+					return nil
+				}
+				value |= (digit & 31) << shift
+				if digit >= 32 {
+					shift += 5
+					continue
+				}
+				delta := value >> 1
+				if value&1 != 0 {
+					delta = -delta
+				}
+				fields[n] += delta
+				n++
+				value, shift = 0, 0
+			}
+			if n == 1 {
+				points = append(points, sourcePoint{from: fields[0], source: -1})
+			} else if n >= 4 {
+				points = append(points, sourcePoint{fields[0], fields[1], fields[2] + 1, fields[3] + 1})
+			}
+		}
+		m.lines = append(m.lines, points)
+	}
+	m.Mappings = ""
+	return m
+}
+
+func (m *sourcePositions) lookup(line, column int) string {
+	if m == nil || line < 1 || line > len(m.lines) {
+		return ""
+	}
+	if line == 1 {
+		column -= m.prologue
+	}
+	var match *sourcePoint
+	for i, point := range m.lines[line-1] {
+		if point.from >= column {
+			break
+		}
+		match = &m.lines[line-1][i]
+	}
+	if match == nil || match.source < 0 || match.source >= len(m.Sources) {
+		return ""
+	}
+	path := m.Sources[match.source]
+	if path == "" {
+		return ""
+	}
+	return path + ":" + strconv.Itoa(match.line) + ":" + strconv.Itoa(match.column)
+}
+
+// Re-link the same entry (including all selectors of an isolated group)
+// only after a failure. A cache hit and a fresh build follow the same path.
+func (b *bundle) sourceMap() *sourcePositions {
+	features := jscFeatures
+	if b.asyncHooks {
+		features = asyncFeatures
+	}
+	options, _ := bundleOptions([]string{b.entry}, features, denoTSConfig(b.entry))
+	options.Sourcemap = api.SourceMapExternal
+	options.SourcesContent = api.SourcesContentExclude
+	out := api.Build(options)
+	if len(out.Errors) != 0 {
+		return nil
+	}
+	for _, file := range out.OutputFiles {
+		if !strings.HasSuffix(file.Path, ".map") {
+			continue
+		}
+		m := decodePositions(file.Contents)
+		if m == nil {
+			return nil
+		}
+		for i, source := range m.Sources {
+			path := setupSource(filepath.Join(options.Outdir, source))
+			if _, ok := b.Probes[path]; !ok && !slices.Contains(b.sources, strings.TrimPrefix(path, "/")) {
+				path = ""
+			}
+			m.Sources[i] = path
+		}
+		if bytes.HasPrefix(b.code, []byte(strictPrologue)) {
+			m.prologue = len(strictPrologue)
+		}
+		return m
+	}
+	return nil
+}
+
+func (b *bundle) locate(entry, location string) string {
+	path, line, column := splitLocation(location)
+	if path != entry {
+		return ""
+	}
+	if b.positions == nil {
+		b.positions = b.sourceMap()
+	}
+	if c := vitest.Load(); c != nil && c.dom != nil {
+		line -= c.dom.lines
+	}
+	return b.positions.lookup(line, column)
+}
+
+func splitLocation(location string) (string, int, int) {
+	end := strings.LastIndexByte(location, ':')
+	if end < 0 {
+		return "", 0, 0
+	}
+	start := strings.LastIndexByte(location[:end], ':')
+	if start < 0 {
+		return "", 0, 0
+	}
+	line, _ := strconv.Atoi(location[start+1 : end])
+	column, _ := strconv.Atoi(location[end+1:])
+	return location[:start], line - bundleLineOffset + 1, column
+}
+
+// Use the compiler's own input, never open a path supplied by Error.stack.
+func modulePositions(path string) *sourcePositions {
+	compiled.mu.Lock()
+	var src string
+	for key := range compiled.values {
+		if key.path == path {
+			src = key.input
+			break
+		}
+	}
+	compiled.mu.Unlock()
+	if src == "" || usesSvelte(path) {
+		return nil
+	}
+	if c := vitest.Load(); c != nil && c.hooks != nil {
+		return nil
+	}
+	out := transformSource(path, src, api.SourceMapInline)
+	const prefix = "//# sourceMappingURL=data:application/json;base64,"
+	at := strings.LastIndex(out.code, prefix)
+	if !out.ok || at < 0 {
+		return nil
+	}
+	encoded, _, _ := strings.Cut(out.code[at+len(prefix):], "\n")
+	data, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil
+	}
+	m := decodePositions(data)
+	if m == nil {
+		return nil
+	}
+	for i := range m.Sources {
+		m.Sources[i] = path
+	}
+	if strings.HasPrefix(out.code, strictPrologue) {
+		m.prologue = len(strictPrologue)
+	}
+	return m
+}
+
+func locateFailures(b *bundle, report string) string {
+	type row map[string]json.RawMessage
+	var rows []row
+	group := strings.HasPrefix(report, "[")
+	if group {
+		if json.Unmarshal([]byte(report), &rows) != nil {
+			return report
+		}
+	} else {
+		rows = make([]row, 1)
+		if json.Unmarshal([]byte(report), &rows[0]) != nil {
+			return report
+		}
+	}
+	modules := map[string]*sourcePositions{}
+	for _, r := range rows {
+		var errors, stacks []string
+		if json.Unmarshal(r["errors"], &errors) != nil || json.Unmarshal(r["stacks"], &stacks) != nil {
+			continue
+		}
+		delete(r, "stacks")
+		for i, stack := range stacks {
+			if i >= len(errors) {
+				break
+			}
+			for frame := range strings.SplitSeq(stack, "\n") {
+				name, location, ok := strings.Cut(frame, "@")
+				if !ok || !strings.HasPrefix(location, "/") {
+					continue
+				}
+				var original string
+				if b != nil {
+					entry, _, _ := strings.Cut(b.entry, "\n")
+					if b.selector != 0 {
+						entry = bundledFiles(b.entry)[b.selector-1]
+					}
+					original = b.locate(entry, location)
+				} else {
+					path, line, column := splitLocation(location)
+					if _, ok := modules[path]; !ok {
+						modules[path] = modulePositions(path)
+					}
+					original = modules[path].lookup(line, column)
+				}
+				if original == "" {
+					continue
+				}
+				if name != "" {
+					original = name + " (" + original + ")"
+				}
+				errors[i] += "\n    at " + original
+			}
+		}
+		r["errors"], _ = json.Marshal(errors)
+	}
+	if group {
+		data, _ := json.Marshal(rows)
+		return string(data)
+	}
+	data, _ := json.Marshal(rows[0])
+	return string(data)
+}

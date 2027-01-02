@@ -15,8 +15,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,6 +29,8 @@ import (
 // modules, because an edit then recompiles only one of them. Anything unusual
 // returns nil here and takes that path too, with its complete diagnostics.
 type bundle struct {
+	entry      string // The whole group key for a shared script, including cache hits.
+	positions  *sourcePositions
 	asyncHooks bool
 	selector   int // One-based lazy entry for an isolated file, or zero.
 	source     func() uintptr
@@ -210,7 +210,7 @@ func loadBundle(entry string) *bundle {
 	if len(probes) != count || len(body) == 0 {
 		return nil
 	}
-	return &bundle{asyncHooks: flags&asyncHooksFlag != 0, Probes: probes, Modules: modules, Size: len(body), code: body}
+	return &bundle{entry: entry, asyncHooks: flags&asyncHooksFlag != 0, Probes: probes, Modules: modules, Size: len(body), code: body}
 }
 
 func (b *bundle) store(entry string) {
@@ -337,13 +337,7 @@ func needsOwnLocation(code []byte, config *vitestConfig) bool {
 		bytes.Contains(code, []byte("__dirname")) || bytes.Contains(code, []byte("__filename"))
 }
 
-// linkBundles also describes the graph of a group in links, if requested.
-func linkBundles(entries []string, supported map[string]bool, links *groupLinks) map[string]*bundle {
-	start := time.Now()
-	tsconfig := denoTSConfig(entries...)
-	if tsconfig == "" {
-		return nil
-	}
+func bundleOptions(entries []string, supported map[string]bool, tsconfig string) (api.BuildOptions, *viteBundleSources) {
 	points := make([]api.EntryPoint, len(entries))
 	plugins := []api.Plugin{assetPlugin, sveltePlugin}
 	config := vitest.Load()
@@ -374,7 +368,7 @@ func linkBundles(entries []string, supported map[string]bool, links *groupLinks)
 	if features == nil {
 		features = jscFeatures
 	}
-	out := api.Build(api.BuildOptions{
+	return api.BuildOptions{
 		Plugins:             plugins,
 		Supported:           features,
 		JSX:                 api.JSXAutomatic,
@@ -388,7 +382,20 @@ func linkBundles(entries []string, supported map[string]bool, links *groupLinks)
 		Target: api.ESNext, Charset: api.CharsetASCII, LegalComments: api.LegalCommentsNone,
 		LogLevel:    api.LogLevelSilent,
 		LogOverride: map[string]api.LogLevel{"direct-eval": api.LogLevelSilent},
-	})
+	}, sources
+}
+
+// linkBundles also describes the graph of a group in links, if requested.
+func linkBundles(entries []string, supported map[string]bool, links *groupLinks) map[string]*bundle {
+	start := time.Now()
+	tsconfig := denoTSConfig(entries...)
+	if tsconfig == "" {
+		return nil
+	}
+	options, sources := bundleOptions(entries, supported, tsconfig)
+	config := sources.config
+	domHooks := config.domAsyncHooks()
+	out := api.Build(options)
 	var meta struct{ Inputs, Outputs map[string]bundledFile }
 	if len(out.Errors) > 0 || len(out.OutputFiles) != len(entries) || json.Unmarshal([]byte(out.Metafile), &meta) != nil {
 		return nil
@@ -453,7 +460,7 @@ outputs:
 			lower = append(lower, entry)
 			continue
 		}
-		b := &bundle{asyncHooks: track, code: file.Contents, Size: len(file.Contents), start: start}
+		b := &bundle{entry: entry, asyncHooks: track, code: file.Contents, Size: len(file.Contents), start: start}
 		if tsconfig == "{}" { // Otherwise every module is already strict.
 			strict, ok := graph.strictBundle(b.code, output)
 			if !ok {
@@ -896,47 +903,20 @@ func bt_bundle_script(entry *C.char, compiled *C.int, shared *C.uintptr_t, selec
 	return C.CString(vitest.Load().bootstrap(string(b.code)))
 }
 
-// bt_locate points error locations at the bundled module they came from. As
-// with separate modules, the line number refers to the compiled code.
+// Only failed reports pass through here. Leave user logs, titles and the
+// JavaScript Error.stack untouched.
 //
 //export bt_locate
 func bt_locate(entry, text *C.char) *C.char {
-	path, _, _ := strings.Cut(C.GoString(entry), "\n")
-	report := C.GoString(text)
-	found, ok := bundles.Load(path)
-	if !ok {
-		return C.CString(report)
+	var b *bundle
+	if entry != nil {
+		if found, ok := bundles.Load(C.GoString(entry)); ok {
+			// The mapping belongs to this report, not the shared cache.
+			script := *found.(*bundle)
+			b = &script
+		}
 	}
-	return C.CString(found.(*bundle).locate(path, report))
-}
-
-func (b *bundle) locate(entry, report string) string {
-	lines := strings.Split(string(b.code), "\n")
-	quote := func(s string) string {
-		data, _ := json.Marshal(s)
-		return string(data[1 : len(data)-1])
-	}
-	at := regexp.MustCompile(regexp.QuoteMeta(quote(entry)) + `:(\d+):`)
-	return at.ReplaceAllStringFunc(report, func(match string) string {
-		line, err := strconv.Atoi(at.FindStringSubmatch(match)[1])
-		if err != nil {
-			return match
-		}
-		if c := vitest.Load(); c != nil && c.dom != nil {
-			line -= c.dom.lines
-		}
-		for i := min(line-bundleLineOffset, len(lines)) - 1; i >= 0; i-- {
-			name, ok := strings.CutPrefix(lines[i], "// ")
-			if !ok {
-				continue
-			}
-			name = setupSource(name)
-			if _, input := b.Probes["/"+name]; input || slices.Contains(b.sources, name) {
-				return quote("/"+name) + ":" + strconv.Itoa(line-bundleLineOffset-i-1) + ":"
-			}
-		}
-		return match
-	})
+	return C.CString(locateFailures(b, C.GoString(text)))
 }
 
 // The code starts on this line of the function that JavaScriptCore reports.

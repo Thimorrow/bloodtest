@@ -318,6 +318,25 @@ for (const key of [
 for (const key of ["TextEncoderStream", "TextDecoderStream", "CompressionStream", "DecompressionStream"])
   lazyGlobal(key, () => loadBuiltin("node:stream/web")[key]);
 lazyGlobal("BroadcastChannel", () => loadBuiltin("node:worker_threads").BroadcastChannel);
+// Retain the already rendered values. Reporting a failure must not call
+// getters again or change the message and stack observed by a catch block.
+let comparisons;
+function comparison(error, actual, phrase, expected) {
+  (comparisons ??= new WeakMap()).set(error, { actual, phrase, expected });
+}
+function brief(text) {
+  if (text.length <= 72) return text;
+  return text.slice(0, /[\uD800-\uDBFF]/.test(text[71]) ? 71 : 72) + "...";
+}
+function pretty(text) {
+  if (text.length > 65536) return brief(text);
+  try {
+    const value = JSON.parse(text);
+    return typeof value === "string" ? value : JSON.stringify(value, null, 2).slice(0, 32768);
+  } catch {
+    return text;
+  }
+}
 function show(x) {
   if (typeof x === "bigint") return x + "n";
   if (typeof x === "number" && !Number.isFinite(x)) return String(x);
@@ -834,14 +853,12 @@ class Match {
   }
   check(ok, method, expected) {
     if (Boolean(ok) === this.neg) {
-      const error = Error(
-        (this.message ? this.message + ": " : "") + "expected " +
-          show(this.x) +
-          (this.neg ? " not " : " ") +
-          method +
-          " " +
-          show(expected),
-      );
+      const prefix = (this.message ? this.message + ": " : "") + "expected ";
+      const actual = show(this.x), wanted = show(expected);
+      const phrase = (this.neg ? " not " : " ") + method + " ";
+      const error = Error(prefix + actual + phrase + wanted);
+      if (["toBe", "toEqual", "toStrictEqual", "toMatchObject"].includes(method))
+        comparison(error, actual, phrase, wanted);
       // A Jest failing test may consume assertion failures, never loader
       // or capability errors. Mock matchers forward the same tracker.
       this.track?.mismatch?.(error);
@@ -2021,7 +2038,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     if (/^node:(?!test$|assert)/.test(name)) return getExtras().create(name);
     if (name.startsWith("node:") || name === "assert/strict")
       return (node ??= createNodeTest(equal, {
-        runner: createNodeRunner, mocks: createNodeMocks, filter, log, diagnostic,
+        runner: createNodeRunner, mocks: createNodeMocks, filter, log, diagnostic, comparison,
         invoke: (fn) => asyncHooks ? asyncHooks.invoke(fn) : fn(),
         path: () => testPath,
         begin: beginCallback,
@@ -2593,9 +2610,22 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     let text = "Unprintable thrown value";
     try {
       text = String(error);
+      const index = report.errors.length;
+      // A retry can discard an earlier diagnostic at this index.
+      if (report.comparisons) report.comparisons.length = index;
+      if (report.stacks) report.stacks.length = index;
+      const pair = comparisons?.get(error);
+      if (pair) {
+        const { actual, phrase, expected } = pair;
+        const suffix = actual + phrase + expected;
+        if (text.endsWith(suffix))
+          text = text.slice(0, -suffix.length) + brief(actual) + phrase + brief(expected);
+        if (/^[{\[]|\\n/.test(actual) || /^[{\[]|\\n/.test(expected))
+          (report.comparisons ??= [])[index] = { expected: pretty(expected), received: pretty(actual) };
+      }
       const stack = error?.stack;
       if (typeof stack === "string" && stack !== text)
-        text += "\n" + stack.split("\n").slice(0, 3).join("\n");
+        (report.stacks ??= [])[index] = stack.split("\n").filter(line => line.includes("@/")).slice(0, 10).join("\n");
     } catch {
       // A broken toString or stack getter must not abort the remaining tests.
     }
