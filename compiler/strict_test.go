@@ -45,6 +45,17 @@ func TestStrictBundleKeepsCommonJSApart(t *testing.T) {
 		}
 	}
 
+	// Both modules hold the same statement, and the strict one moved.
+	same := "exports.fail = () => {\n  throw Error('same')\n}"
+	writeFixture(t, entry, "import './typed.ts'; import './common.cjs'; import './lib.js'")
+	writeFixture(t, filepath.Join(dir, "typed.ts"), same)
+	writeFixture(t, common, same)
+	b = buildBundles([]string{entry})[entry]
+	before, _, _ := strings.Cut(string(b.code), `throw Error("same")`)
+	if got := b.locate(entry, fmt.Sprintf("%s:%d:8", entry, strings.Count(before, "\n")+1+bundleLineOffset)); got != "" {
+		t.Errorf("guessed between equal statements: %q", got)
+	}
+
 	writeFixture(t, common, "require('./lib.js')")
 	if b := buildBundles([]string{entry})[entry]; b != nil {
 		t.Errorf("bundled an ES module with a sloppy importer\n%s", b.code)

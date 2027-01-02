@@ -161,6 +161,22 @@ if (false) import("./never.js");
                     {"file": "lib.cjs", "lines_found": 3, "lines_hit": 2, "uncovered": ["4"]},
                 ])
 
+    def test_counters_exist_before_their_module_runs(self):
+        # b.js calls a hoisted function while a.js still waits for b.js.
+        self.write("a.js", 'import {early} from "./b.js";\nexport function base() {\n  return 20;\n}\nexport const sum = early + 1;\n')
+        self.write("b.js", 'import {base} from "./a.js";\nexport const early = base() + 1;\n')
+        self.write("own.js", '"x".replace("x", () => "y");\nconst globalThis = {value: 7};\nexport const own = globalThis.value;\n')
+        self.write("cycle.test.js", """import {test, expect} from 'bun:test';
+import {sum} from './a.js';
+import {own} from './own.js';
+test("cycle", () => expect([sum, own]).toEqual([22, 7]));
+""")
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                result = json.loads(self.cli(engine, "--coverage", "--json", "cycle.test.js").stdout)
+                self.assertEqual([(f["file"], f["lines_found"], f["uncovered"]) for f in result["coverage"]["files"]],
+                                 [("a.js", 2, []), ("b.js", 1, []), ("own.js", 3, [])])
+
     def test_blood_computed_import(self):
         self.write("late.mjs", "export const number = 9;")
         self.write("late.test.mjs", """import {test, expect} from 'vitest';

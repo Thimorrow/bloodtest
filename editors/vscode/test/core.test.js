@@ -23,6 +23,13 @@ test("scan nests by braces, ignores comments, strings and dynamic titles", () =>
   assert.deepEqual(results[0].offsets, ["describe.only", "describe.skip", "it('can"].map(s => source.indexOf(s)));
 });
 
+test("scan skips regular expressions", () => {
+  const titles = source => scan(source).map(t => t.titles);
+  assert.deepEqual(titles("describe('s', () => { const re = /}/; test('a', () => {}); });"), [["s", "a"]]);
+  assert.deepEqual(titles("const re = /[\"'/]/g; test('a', () => x.replace(/'/, '')); test('b', fn);"), [["a"], ["b"]]);
+  assert.deepEqual(titles("const n = a / b; test('a', fn); const m = (c) / 2; test('b', fn);"), [["a"], ["b"]]);
+});
+
 test("CLI arguments keep titles and paths literal and select an explicit engine", () => {
   assert.deepEqual(args([]), ["--hybrid", "--json", "--test-ids"]);
   assert.deepEqual(args(["--serial"], { changed: true }),

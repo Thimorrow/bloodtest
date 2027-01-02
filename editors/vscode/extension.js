@@ -74,7 +74,8 @@ function activate(context) {
     return add(root, file, path.relative(folder.uri.fsPath, file), vscode.Uri.file(file), { folder, file });
   }
 
-  function register(file, { titles, occurrence, project, offsets }, position) {
+  // Rediscovery keeps the items of a pending run, moves them and passes `seen`.
+  function register(file, { titles, occurrence, project, offsets }, position, seen) {
     let parent = file;
     for (let i = 0; i < titles.length; i++) {
       const leaf = i === titles.length - 1;
@@ -82,7 +83,8 @@ function activate(context) {
       const id = JSON.stringify([title, leaf ? occurrence : 0]);
       const item = add(parent, id, title || "(empty)", file.uri,
         { ...info.get(file), titles: titles.slice(0, i + 1), leaf });
-      if (position && !item.range) {
+      if (position && !seen.has(item)) {
+        seen.add(item);
         const start = position(offsets[i]);
         item.range = new vscode.Range(start, start.translate(0, 1));
       }
@@ -90,6 +92,12 @@ function activate(context) {
       parent = item;
     }
     return parent;
+  }
+
+  function prune(parent, seen) {
+    const gone = [];
+    parent.children.forEach(child => { if (seen.has(child)) prune(child, seen); else gone.push(child.id); });
+    for (const id of gone) parent.children.delete(id);
   }
 
   async function discover(uri) {
@@ -110,14 +118,17 @@ function activate(context) {
         return new vscode.Position(line, offset - start);
       };
       file.error = undefined;
-      file.children.replace([]);
+      // A step of Deno cannot run without its test.
+      info.get(file).steps = /\bDeno\.test\b/.test(source);
+      const seen = new Set();
       const counts = new Map();
       for (const test of scan(source)) {
         const key = JSON.stringify(test.titles);
         test.occurrence = (counts.get(key) ?? 0) + 1;
         counts.set(key, test.occurrence);
-        register(file, test, position);
+        register(file, test, position, seen);
       }
+      prune(file, seen);
     } catch (error) { file.error = error.message; }
   }
 
@@ -164,7 +175,17 @@ function activate(context) {
         for (const child of children) await runItem(child);
         return;
       }
-      const selection = info.get(item);
+      const selection = { ...info.get(item) };
+      if (selection.steps) selection.titles = selection.titles?.slice(0, 1);
+      // The filter of the CLI matches every test whose name contains the text.
+      const name = selection.titles?.join(" > ");
+      for (const other of excluded) {
+        const { file, titles } = info.get(other);
+        if (name && file === selection.file && titles?.join(" > ").includes(name)) {
+          run.errored(item, new vscode.TestMessage("This would also run the excluded test " + titles.join(" > ") + "."));
+          return;
+        }
+      }
       const root = controller.items.get(selection.folder.uri.toString());
       const pending = new Set();
       leaves(item, pending);

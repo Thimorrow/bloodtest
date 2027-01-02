@@ -120,7 +120,7 @@ class JsonReport(unittest.TestCase):
                     self.assertEqual([t["id"] for t in report["tests"]], [
                         name, name + " #2", name + " #3", f"{path} > hooks > late", f"{path} > blocked > inner > never"])
                     self.assertEqual([f.get("id") for f in failures],
-                                     [name + " #2", name + " #3", f"{path} > hooks > late", None])
+                                     [None, None, f"{path} > hooks > late", None])
 
     def test_passing_runs_have_no_failures(self):
         path = self.write("a.test.js", 'import {test} from "vitest"; test("a", () => {});')
@@ -173,10 +173,12 @@ class JsonReport(unittest.TestCase):
             "": ('import {test} from "node:test";'
                  'test("a > b", async t => { await t.test("c", () => { throw new Error("no"); }); });', ["a > b", "c"]),
             "ava": ('import test from "ava"; test("a > b", t => t.is(1, 2));', ["a > b"]),
+            "ava hook": ('import test from "ava"; test.afterEach.always(() => { throw new Error("no"); });'
+                         'test("a > b", t => t.is(1, 2));', ["a > b"]),
         }
         for name, (source, titles) in cases.items():
             path = self.write("a.test.js", source)
-            framework = ("--framework", name) if name not in ("", "ava") else ()
+            framework = ("--framework", name) if name not in ("", "ava", "ava hook") else ()
             for mode in ("--native", "--blood"):
                 with self.subTest(name=name, mode=mode):
                     report = self.report(mode, *framework, "--test-ids", path)
@@ -185,6 +187,21 @@ class JsonReport(unittest.TestCase):
                     self.assertEqual(failure["id"], f"{path} > " + " > ".join(titles))
                     self.assertIn(failure["id"], [t["id"] for t in report["tests"] if t["status"] == "failed"])
                     self.assertFalse(failure["message"].startswith("a > b"), failure)
+
+    def test_hooks_of_a_suite_or_file_have_no_test(self):
+        boom = '() => { throw new Error("no"); }'
+        suite = f'test("a", {boom}); describe("a", () => {{ beforeAll({boom}); test("b", () => {{}}); }});'
+        for mode in MODES:
+            with self.subTest(mode=mode):
+                path = self.write("a.test.js", 'import {test, describe, beforeAll} from "vitest";' + suite)
+                failures = self.report(mode, "--test-ids", path)["failures"]
+                self.assertEqual([(f["titles"], f.get("id")) for f in failures], [(["a"], f"{path} > a"), (["a"], None)])
+                path = self.write("a.test.js", f'import test from "ava"; test.before({boom}); test("a", t => t.pass());')
+                failure, = self.report(mode, "--test-ids", path)["failures"]
+                self.assertEqual((failure["titles"], failure.get("id")), ([], None))
+        path = self.write("a.test.js", f'describe("s", () => {{ before({boom}); it("b", () => {{}}); }});')
+        failure, = self.report("--native", "--framework", "mocha", "--test-ids", path)["failures"]
+        self.assertEqual((failure["titles"], failure.get("id")), (["s"], None))
 
     def test_vitest_projects_and_global_setup(self):
         path = self.write("a.test.js", 'import {test} from "vitest"; test("x", () => { throw new Error("no"); });')

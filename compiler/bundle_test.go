@@ -130,9 +130,12 @@ func TestUncachedBundleSources(t *testing.T) {
 	stale := buildBundles(entries[:1])[entry]
 	before, _, _ := strings.Cut(string(stale.code), "throw new Error")
 	report := fmt.Sprintf("%s:%d:8", entry, strings.Count(before, "\n")+1+bundleLineOffset)
-	writeFixture(t, lib, "console.log('new');\nexport function fail() { throw new Error('marker') }")
-	if location := stale.locate(entry, report); location != "" {
-		t.Errorf("mapped old code to a changed file: %q", location)
+	for _, source := range []string{"console.log('new');\nexport function fail() { throw new Error('marker') }", "export function fail() {}"} {
+		writeFixture(t, lib, source)
+		stale.positions = nil
+		if location := stale.locate(entry, report); location != "" {
+			t.Errorf("mapped old code to a changed file: %q", location)
+		}
 	}
 }
 

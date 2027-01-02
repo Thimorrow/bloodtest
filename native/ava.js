@@ -941,7 +941,8 @@ function createAva(api, equal, host) {
       if (!result.passed) {
         report.failed++;
         if (!task.hook) outcomes?.set(task, "failed");
-        diagnostic(result.title, result.error, [result.title]);
+        // A hook belongs to the test it runs for, or to the whole file.
+        diagnostic(result.title, result.error, task.hook ? (options?.owner ?? []) : [result.title]);
       } else if (!task.hook) {
         report.passed++;
         outcomes?.set(task, "passed");
@@ -973,15 +974,17 @@ function createAva(api, equal, host) {
     async function runTest(task) {
       const ref = copy(root);
       const suffix = " for " + task.title;
+      const owner = [task.title];
       const setup = [];
-      let ok = await phase(hooks.beforeEach, ref, { setup, suffix });
+      let ok = await phase(hooks.beforeEach, ref, { setup, suffix, owner });
       const passed = ok && (await perform(task, ref));
-      if (passed) ok = await phase(hooks.afterEach, ref, { suffix, passed });
+      if (passed) ok = await phase(hooks.afterEach, ref, { suffix, owner, passed });
       const always = await phase(hooks.afterEachAlways, ref, {
         suffix,
+        owner,
         passed,
       });
-      const cleaned = await phase(setup.reverse(), ref, { suffix });
+      const cleaned = await phase(setup.reverse(), ref, { suffix, owner });
       return passed && ok && always && cleaned;
     }
     if (selected.length) {

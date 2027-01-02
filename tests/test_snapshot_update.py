@@ -189,6 +189,26 @@ class SnapshotUpdate(unittest.TestCase):
                     self.check(engine, "-u", passed=1, counts=counts)
                     self.assertEqual(self.text("case.test.cjs"), source % "`1`")
 
+    def test_every_repeat_keeps_its_snapshots(self):
+        body = "let n = 0;\ntest('a', { repeats: 1 }, () => { if (n++ === 0) expect(1).toMatchSnapshot(); });\n"
+        for engine in ENGINES:
+            self.write("case.test.ts", IMPORTS["vitest"] + body)
+            self.write(SNAP, baseline("vitest", [("a 1", "1")]))
+            self.check(engine, "-u", passed=1)
+            self.assertEqual(self.text(SNAP), baseline("vitest", [("a 1", "1")]))
+
+    def test_updates_read_back_what_they_wrote(self):
+        self.write("text.txt", "obj.toMatchInlineSnapshot()\n")
+        body = ("import text from './text.txt' with { type: 'text' };\n"
+                "test('a\\rb', () => expect(1).toMatchSnapshot());\n"
+                "test('text', () => expect(text).toBe('obj.toMatchInlineSnapshot()\\n'));\n"
+                "test('empty', () => {\n  expect.addSnapshotSerializer({ test: v => v === 5, serialize: () => '' });\n"
+                "  expect(5).toMatchInlineSnapshot(%s);\n});\n")
+        self.write("case.test.ts", IMPORTS["vitest"] + body % "")
+        self.check("--blood", "-u", passed=3, counts=(2, 0, 0))
+        self.assertEqual(self.text("case.test.ts"), IMPORTS["vitest"] + body % "``")
+        self.check("--blood", passed=3)
+
     def test_missing_snapshots_still_fail_without_the_flag(self):
         source = IMPORTS["vitest"] + "test('a', () => expect(1).toMatchSnapshot());\ntest('b', () => expect(1).toMatchInlineSnapshot());\n"
         self.write("case.test.ts", source)
@@ -297,6 +317,7 @@ class SnapshotUpdate(unittest.TestCase):
                 self.write(SNAP, bad)
                 proc = self.run_cli(engine, "-u")
                 self.assertEqual(proc.returncode, int("Snapshot" in body), proc)
+                self.assertEqual(json.loads(proc.stdout)["logs"], [])
                 self.assertEqual(self.text(SNAP), bad)
 
     def test_tabs_line_endings_and_jsx(self):

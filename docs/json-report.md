@@ -42,7 +42,7 @@ There is one entry for each entry of `errors`, in the same order. A test with se
 
 - `file`, `project` and `engine` are the same as in `tests`. `file` is the setup file for a failed `test.globalSetup`, and empty if the failure belongs to the whole run.
 - `titles` names the test. For a failed `beforeAll` or `afterAll` it names the suite. It is empty if no test is to blame, such as for a syntax error, a missing import or a global setup.
-- `id` is the `id` in `tests`. It needs `--test-ids`. It is absent if the failure has no test, or if several tests share the name and it is not certain which one failed.
+- `id` is the `id` in `tests`. It needs `--test-ids`. It is absent if the failure has no test, or if several failed tests share the name.
 - `message` can span lines and does not contain the stack.
 - `stack` lists the known frames, innermost first, each with `file`, `line` and if known `column` and `function`. It can be empty.
 - `location` is the innermost frame outside `node_modules`, or the place of a syntax error. It is absent if the engine does not know the file for certain. BloodJS then leaves `line N:` in the message.

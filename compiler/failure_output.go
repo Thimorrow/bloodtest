@@ -145,7 +145,7 @@ func (b *bundle) sourceMap() positions {
 			return none
 		}
 		// Line zero is the wrapper of jsc.c.
-		return &modulePosition{m, "\n" + string(b.code), string(mapped)}
+		return &modulePosition{m, "\n" + string(b.code), string(mapped), true}
 	}
 	return none
 }
@@ -159,12 +159,19 @@ func anyEntry(code []byte) []byte { return sharedEntryName.ReplaceAll(code, []by
 // difference means that a source changed after the code was compiled.
 func rewrittenFrom(code, mapped []byte) bool {
 	plain := func(code []byte) []byte { return bytes.ReplaceAll(anyEntry(code), []byte(strictPrologue), nil) }
-	known := map[string]bool{"": true, `"use strict";`: true}
+	extra := map[string]int{}
 	for line := range bytes.Lines(plain(code)) {
-		known[string(bytes.TrimSpace(line))] = true
+		extra[string(bytes.TrimSpace(line))]++
 	}
 	for line := range bytes.Lines(plain(resetForAwait(mapped))) {
-		if !known[string(bytes.TrimSpace(line))] {
+		extra[string(bytes.TrimSpace(line))]--
+	}
+	// The function around the strict modules, and the directive of the helpers.
+	for _, line := range []string{"", "(() => {", "})();", `"use strict";`} {
+		delete(extra, line)
+	}
+	for _, n := range extra {
+		if n != 0 {
 			return false
 		}
 	}
@@ -203,6 +210,7 @@ func splitLocation(location string) (string, int, int) {
 type modulePosition struct {
 	*sourcePositions
 	ran, mapped string
+	moved       bool // Whole modules changed places, so equal statements did too.
 }
 
 // tokens drops what a printer may change and keeps the offset of every byte.
@@ -256,6 +264,9 @@ func (m *modulePosition) lookup(line, column int) string {
 	}
 	target -= skipped
 	if statement == "" || target < 0 || strings.Count(ran, statement) != strings.Count(mapped, statement) {
+		return ""
+	}
+	if m.moved && strings.Count(ran, statement) > 1 {
 		return ""
 	}
 	head, _ := tokens(m.ran[:start])
@@ -316,7 +327,7 @@ func modulePositions(path, ran string) *modulePosition {
 	if strings.HasPrefix(out.code, strictPrologue) {
 		m.prologue = len(strictPrologue)
 	}
-	return &modulePosition{m, ran, out.code[:at]}
+	return &modulePosition{m, ran, out.code[:at], false}
 }
 
 // executed returns the source of a module as the VM compiled it.

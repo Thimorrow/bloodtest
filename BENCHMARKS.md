@@ -9,9 +9,8 @@
 | One small file | 1.8 / 17 | 5.9 / 17 | 4.5 / 17 |
 | 256 small files | 10 / 20 | 123 / 35 | 23 / 23 |
 | Zod 3.23.8 | 63 / 63 | 220 / 57 | 82 / 50 |
-| javascript-algorithms, data structures | 31 / 33 | 77 / 45 | 60 / 40 |
 
-One algorithms file failed because loading `pngjs` required an extra option. That row measures a run with a failure. Zod used more memory under BloodJS. Other load on the VM affected the results. Zod's 95th percentile reached 131 ms under BloodJS and 118 ms under default Bun. In six separate compute workloads BloodJS took roughly 1.5 to 13 times as long as Bun.
+JavaScript Algorithms is left out, because one of its files failed under BloodJS: loading `pngjs` required an extra option. Zod used more memory under BloodJS. Other load on the VM affected the results. Zod's 95th percentile reached 131 ms under BloodJS and 118 ms under default Bun. In six separate compute workloads BloodJS took roughly 1.5 to 13 times as long as Bun.
 
 ## Existing projects
 

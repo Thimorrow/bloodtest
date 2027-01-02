@@ -11,9 +11,10 @@ function literal(token) {
     });
 }
 
-// Keep offsets in UTF-16 for VS Code. Treat templates as opaque.
+// Keep offsets in UTF-16 for VS Code. Treat templates and regular expressions
+// as opaque. A slash only starts one where no value can end.
 function scan(source) {
-  const lexer = /\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\[\s\S]|[^"\\])*"?|'(?:\\[\s\S]|[^'\\])*'?|\x60(?:\\[\s\S]|[^\x60\\])*\x60?|[\w$]+|[^\s]/g;
+  const lexer = /\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|(?<=(?:^|[=(,:;!&|?{[+*%~^-]|=>|\b(?:return|typeof|case|void|in|of))\s*)\/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\[\n])+\/\w*|"(?:\\[\s\S]|[^"\\])*"?|'(?:\\[\s\S]|[^'\\])*'?|\x60(?:\\[\s\S]|[^\x60\\])*\x60?|[\w$]+|[^\s]/g;
   const tokens = Array.from(source.matchAll(lexer)).filter(([s]) => !/^\/[/*]/.test(s));
   const at = i => tokens[i]?.[0];
   const suites = [];

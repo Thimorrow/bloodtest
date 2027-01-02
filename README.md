@@ -192,7 +192,7 @@ A failed comparison prints a diff of the expected and received value, then the s
 
 ### Measure coverage
 
-`bloodtest --coverage` prints line coverage per source file and writes `coverage/lcov.info`, with `--native`, `--blood` and `--hybrid`. All three count the same lines: those where a statement starts. Other tools count differently, so their percentages are not comparable. Files that no test loads are not listed, and there is no branch or function coverage yet. Coverage slows a run down. It needs isolated files and does not combine with `--watch` or `--project`.
+`bloodtest --coverage` prints line coverage per source file and writes `coverage/lcov.info`, with `--native`, `--blood` and `--hybrid`. All three count the same lines: those where a statement starts. Other tools count differently, so their percentages are not comparable. Files that no test loads are not listed. Neither are test files, files in directories such as `node_modules`, `dist`, `generated` and `__tests__`, and files whose syntax BloodJS cannot parse. There is no branch or function coverage yet. Coverage slows a run down. It needs isolated files and does not combine with `--watch` or `--project`.
 
 ### Diagnose a project
 

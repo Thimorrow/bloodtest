@@ -80,7 +80,7 @@ def validate(name, proc, fault):
             raise ValueError("wrong engine or counts")
         failures = []
         for error in report["errors"]:
-            match = re.search(r" > (reduction \d+): line \d+: expected .+ toBe .+$", error)
+            match = re.search(r" > (reduction \d+): line \d+: expected .+ toBe .+(?:\n    at .+)*$", error)
             if not match:
                 raise ValueError("unexpected failure reason")
             failures.append(match[1])
