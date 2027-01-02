@@ -131,4 +131,12 @@ function readReport(stdout, cwd) {
   return { tests, problems };
 }
 
-module.exports = { scan, usesDeno, args, readReport };
+// A subtest only runs inside its test, which the scanner finds in the source.
+// The steps of Deno have no such entry.
+function runnable(titles, { deno, tests } = {}) {
+  if (deno) return titles.slice(0, 1);
+  const end = titles.findIndex((_, i) => tests?.has(JSON.stringify(titles.slice(0, i + 1))));
+  return end < 0 ? titles : titles.slice(0, end + 1);
+}
+
+module.exports = { runnable, scan, usesDeno, args, readReport };

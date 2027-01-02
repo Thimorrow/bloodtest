@@ -4,7 +4,7 @@ const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
-const { args, readReport, scan, usesDeno } = require("../core");
+const { args, readReport, runnable, scan, usesDeno } = require("../core");
 
 test("scan nests by braces, ignores comments, strings and dynamic titles", () => {
   const source = [
@@ -33,6 +33,15 @@ test("scan skips regular expressions", () => {
 test("finds Deno tests outside comments and strings", () => {
   assert.equal(usesDeno("// Deno.test docs\nconst s = 'Deno.test';"), false);
   assert.equal(usesDeno("Deno.test('a', fn);"), true);
+});
+
+test("runs a subtest through its test", () => {
+  const tests = new Map([[JSON.stringify(["parent"]), 1], [JSON.stringify(["suite", "a"]), 1]]);
+  assert.deepEqual(runnable(["parent", "child"], { tests }), ["parent"]);
+  assert.deepEqual(runnable(["suite", "a"], { tests }), ["suite", "a"]);
+  assert.deepEqual(runnable(["suite", "row 1"], { tests }), ["suite", "row 1"]);
+  assert.deepEqual(runnable(["a", "step"], { deno: true, tests }), ["a"]);
+  assert.deepEqual(runnable(["generated"]), ["generated"]);
 });
 
 test("CLI arguments keep titles and paths literal and select an explicit engine", () => {

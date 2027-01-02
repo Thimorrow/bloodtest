@@ -293,6 +293,32 @@ class SnapshotUpdate(unittest.TestCase):
             self.assertEqual(self.text("case.test.ts"), source.replace("1, 1, 2", "2, 2").replace("`1`", "`2`"))
             (self.root / SNAP).unlink()
 
+    def test_a_failed_update_belongs_to_its_file(self):
+        bad = self.write("bad.test.ts", IMPORTS["vitest"] + "test.each([1, 2])('%s', n => expect(n).toMatchInlineSnapshot());\n")
+        self.write("good.test.ts", IMPORTS["vitest"] + "test('a', () => {});\n")
+        env = {"PATH": "", "HOME": str(self.root), "XDG_CACHE_HOME": str(self.root / ".cache")}
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                for args in (("-u",), ("--last-failed",)):
+                    proc = subprocess.run([BIN, engine, "--json", *args], cwd=self.root, env=env,
+                                          capture_output=True, text=True, timeout=30, check=False)
+                    self.assertEqual(proc.returncode, 1, proc)
+                    report = json.loads(proc.stdout)
+                    self.assertEqual({f["file"] for f in report["failures"]}, {str(bad)}, report)
+                    self.assertEqual(report["files"], 2 if args == ("-u",) else 1, report)
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes everywhere")
+    def test_writes_both_files_or_none(self):
+        source = IMPORTS["vitest"] + "test('a', () => { expect(2).toMatchInlineSnapshot(`1`); expect(2).toMatchSnapshot(); });\n"
+        self.write("case.test.ts", source)
+        folder = self.write(SNAP, baseline("vitest", [("a 1", "1")])).parent
+        folder.chmod(0o555)
+        self.addCleanup(folder.chmod, 0o755)
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                self.assertIn("cannot write", self.check(engine, "-u", passed=1, failed=1)[0])
+                self.assertEqual(self.text("case.test.ts"), source)
+
     def test_refuses_what_it_cannot_edit_or_print(self):
         for engine in ENGINES:
             for body, reason in (

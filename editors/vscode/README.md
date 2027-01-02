@@ -17,7 +17,7 @@ root, with Node.js and npm installed, run
 ```sh
 cd editors/vscode
 npx @vscode/vsce package
-cursor --install-extension bloodtest-0.1.0.vsix
+cursor --install-extension bloodtest-*.vsix
 ```
 
 Install the CLI separately in your project with `npm install --save-dev bloodtest`

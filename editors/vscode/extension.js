@@ -2,7 +2,7 @@ const vscode = require("vscode");
 const { spawn } = require("node:child_process");
 const { existsSync } = require("node:fs");
 const path = require("node:path");
-const { args, readReport, scan, usesDeno } = require("./core");
+const { args, readReport, runnable, scan, usesDeno } = require("./core");
 
 const pattern = "**/*.{test,spec}.{ts,tsx,js,jsx,mts,mjs,cts,cjs}";
 const workspace = vscode.workspace;
@@ -118,10 +118,9 @@ function activate(context) {
         return new vscode.Position(line, offset - start);
       };
       file.error = undefined;
-      // A step of Deno cannot run without its test.
-      info.get(file).steps = usesDeno(source);
       const seen = new Set();
       const counts = new Map();
+      info.get(file).declared = { deno: usesDeno(source), tests: counts };
       for (const test of scan(source)) {
         const key = JSON.stringify(test.titles);
         test.occurrence = (counts.get(key) ?? 0) + 1;
@@ -176,7 +175,8 @@ function activate(context) {
         return;
       }
       const selection = { ...info.get(item) };
-      if (selection.steps) selection.titles = selection.titles?.slice(0, 1);
+      const root = controller.items.get(selection.folder.uri.toString());
+      if (selection.titles) selection.titles = runnable(selection.titles, info.get(fileItem(root, selection.file)).declared);
       // The filter of the CLI matches every test whose name contains the text.
       const name = selection.titles?.join(" > ");
       for (const other of excluded) {
@@ -186,7 +186,6 @@ function activate(context) {
           return;
         }
       }
-      const root = controller.items.get(selection.folder.uri.toString());
       const pending = new Set();
       leaves(item, pending);
       for (const test of pending) run.started(test);
