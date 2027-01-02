@@ -1,6 +1,6 @@
 # bloodtest
 
-Experimental JavaScript and TypeScript test runner for Apple Silicon macOS and Linux x64 (glibc).
+JavaScript and TypeScript test runner for Apple Silicon macOS and Linux x64 (glibc).
 Use Node.js 22.15 or later in the 22.x series, or Node.js 24+. On Ubuntu 24.04, install
 `libjavascriptcoregtk-4.1-0` first. Keep npm optional dependencies enabled.
 

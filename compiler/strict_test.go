@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -32,6 +33,27 @@ func TestStrictBundleKeepsCommonJSApart(t *testing.T) {
 	}
 	if !strings.Contains(inner, "function esm") || !strings.Contains(outer, strictPrologue+`    module2.exports = "typed"`) {
 		t.Errorf("a module is not strict\n%s", b.code)
+	}
+	for text, want := range map[string]string{
+		`return this`: "lib.js:1:", `console.log(esm`: "lib.js:2:", `console.log("plain")`: "plain.js:1:", `module2.exports = "typed"`: "typed.ts:1:",
+	} {
+		before, _, _ := strings.Cut(string(b.code), text)
+		line := strings.Count(before, "\n")
+		report := fmt.Sprintf("%s:%d:%d", entry, line+1+bundleLineOffset, len(before)-strings.LastIndexByte(before, '\n'))
+		if got := b.locate(entry, report); !strings.HasPrefix(got, filepath.Join(dir, want)) {
+			t.Errorf("%s: wrong location %q, want %s", text, got, want)
+		}
+	}
+
+	// Both modules hold the same statement, and the strict one moved.
+	same := "exports.fail = () => {\n  throw Error('same')\n}"
+	writeFixture(t, entry, "import './typed.ts'; import './common.cjs'; import './lib.js'")
+	writeFixture(t, filepath.Join(dir, "typed.ts"), same)
+	writeFixture(t, common, same)
+	b = buildBundles([]string{entry})[entry]
+	before, _, _ := strings.Cut(string(b.code), `throw Error("same")`)
+	if got := b.locate(entry, fmt.Sprintf("%s:%d:8", entry, strings.Count(before, "\n")+1+bundleLineOffset)); got != "" {
+		t.Errorf("guessed between equal statements: %q", got)
 	}
 
 	writeFixture(t, common, "require('./lib.js')")

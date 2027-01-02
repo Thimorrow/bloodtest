@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/Thimorrow/bloodtest/actions/workflows/ci.yml/badge.svg)](https://github.com/Thimorrow/bloodtest/actions/workflows/ci.yml)
 
-A JavaScript and TypeScript test runner built with [Blood](https://github.com/anomalyco/blood). Built-in isolated runs use the BloodJS interpreter first and fall back per file to JavaScriptCore only for unsupported host or language APIs; `--native` forces JavaScriptCore directly, `--blood` forces pure BloodJS, and `--project` delegates to a configured project runner. The standalone `bloodjs`, `bloodrun`, and `bloodpack` tools run entirely in Blood.
+A JavaScript and TypeScript test runner built with [Blood](https://github.com/anomalyco/blood). Automatic selection checks for a project runner first. By default, isolated built-in runs try BloodJS first. A file that BloodJS declines before execution goes to JavaScriptCore. The standalone `bloodjs`, `bloodrun` and `bloodpack` tools run entirely in Blood.
 
-**[Website](https://bloodtest.thimofej.de) · Experimental · macOS on Apple Silicon · Linux x86-64 · [MIT](LICENSE)**
+**[Website](https://bloodtest.thimofej.de) · macOS on Apple Silicon · Linux x86-64 · [MIT](LICENSE)**
 
 ## Install from npm
 
@@ -15,7 +15,20 @@ npm install --save-dev bloodtest
 npx bloodtest
 ```
 
-Isolated built-in tests try BloodJS first. A file that needs unsupported features can use JavaScriptCore in automatic mode. Projects that need their own framework setup can use their installed runner. Use `--blood` to require BloodJS throughout. `npx bloodtest doctor` shows the choice and the reason without running tests. The npm package contains the `bloodtest` command only. [Build from source](#run-the-examples) for the standalone tools.
+Use `--blood` to require BloodJS throughout, `--native` for JavaScriptCore or `--project` for the installed project runner. `npx bloodtest doctor` shows the choice and the reason without running tests. The npm package contains the `bloodtest` command only. [Build from source](#run-the-examples) for the standalone tools.
+
+## Use it from a coding agent
+
+After each edit, run the affected tests, then only the files that failed:
+
+```sh
+npx bloodtest --hybrid --changed --json
+npx bloodtest --hybrid --last-failed --json
+```
+
+Read `failures` in the report. Each entry has the `file`, the `titles` and a `message`, and a `location` and `stack` where the engine knows them. Use the same engine and configuration for both commands, because failures are stored separately for each. Once nothing is recorded as failed, the second command runs everything. If `incomplete` is true, `not_run_files` files have no result yet. Run the full suite before you finish, since [selection has limits](#run-only-the-affected-or-failed-files).
+
+The [report format](docs/json-report.md) is versioned and has a [JSON Schema](docs/json-report.schema.json). In GitHub Actions, runs without `--json` mark each failure at its line. The [VS Code and Cursor extension](editors/vscode/README.md) reads the same report.
 
 ## Install from PyPI
 
@@ -51,7 +64,7 @@ make
 ./bloodtest --blood --json examples
 ```
 
-Both runs should pass three tests across two files. The JSON engine is `blood` for JavaScriptCore and `bloodjs` for the experimental interpreter. Framework support varies by engine. See [engine selection](#which-engine-runs-my-tests) before running a project.
+Both runs should pass three tests across two files. The JSON engine is `blood` for JavaScriptCore and `bloodjs` for BloodJS. Framework support varies by engine. See [engine selection](#which-engine-runs-my-tests) before running a project.
 
 Start `./bloodtest examples --watch --hot`. Change the multiplier in [examples/math.ts](examples/math.ts) from 2 to 3 and save. Both test files rerun. Two tests fail and the zero case still passes. Restore 2 to see all three pass again. Press Ctrl+C to exit.
 
@@ -93,11 +106,13 @@ The default destination is `~/.local/bin/bloodtest`. Add that directory to your 
 
 ## Which engine runs my tests?
 
-Use `./bloodtest --blood --json examples` for the opt-in BloodJS interpreter. It runs independent files in parallel, keeps their output in discovery order and reports `"engine":"bloodjs"`. Use `--serial` for one file at a time. Unsupported code fails the run. There is no retry on a different engine. The standalone command `./bloodjs --test --json examples/simple.test.ts` takes explicit files and uses the same interpreter.
+Use `./bloodtest --blood --json examples` to require BloodJS throughout. It runs independent files in parallel, keeps their output in discovery order and reports `"engine":"bloodjs"`. Use `--serial` for one file at a time. Unsupported code fails the run. There is no retry on a different engine. The standalone command `./bloodjs --test --json examples/simple.test.ts` takes explicit files and uses the same interpreter.
 
-Try `./bloodtest --hybrid --json tests/` (or run `./bloodtest tests/` directly when no external project runner is configured) to run BloodJS first and fall back to JavaScriptCore per file. Each file gets a fresh environment. Bloodtest first tries to parse and link the file and its imports in BloodJS. BloodJS handles ordinary modules, JSX/TSX, classes, `for await`, real timers and event-loop async code, `Proxy.revocable`, `Intl.Segmenter`, `Buffer`, `new Array`, `new Promise`, `globalThis`, and safe `process` fields (`env`, `version`, `versions`, `argv`, `hrtime`, `nextTick`, etc.). A graph that cannot be loaded there, or that references unsupported host APIs such as `fetch`, `eval`, DOM globals, `node:vm`, local-timezone Date methods, or unsupported `process` methods, goes to JavaScriptCore before any module runs. The report lists paths under `bloodjs_files` and `jsc_files`, omitting empty lists. Runtime errors and failed assertions are final. This selection cannot predict every unsupported method. Use `--native` directly for pure JavaScriptCore outside the [BloodJS subset](BLOODJS.md).
+Use `./bloodtest --hybrid --json tests/` to bypass project runners and request the default per-file choice explicitly. Each file gets a fresh environment. BloodJS checks the module graph before evaluation. For example, an import of `node:vm` sends the file to JavaScriptCore even though explicit `--blood` supports a subset of that module. The report lists paths under `bloodjs_files` and `jsc_files`, omitting empty lists. Runtime errors and failed assertions are final. See the [BloodJS limits](BLOODJS.md) for details.
 
-Use `./bloodtest --native path/to/tests` to run the Blood engine directly. Blood schedules files, tracks imports, and invalidates changed modules. A statically linked esbuild bridge transforms TypeScript. JavaScriptCore runs the JavaScript. Type checking is a separate step.
+Use `./bloodtest --native path/to/tests` to run JavaScriptCore directly. Blood schedules files, tracks imports, and invalidates changed modules. A statically linked esbuild bridge transforms TypeScript. JavaScriptCore runs the JavaScript. Type checking is a separate step.
+
+BloodJS can turn loops and repeated calls into register instructions inside the same VM. For supported Vitest projects, `test.typecheck` runs the project's `tsc` or `vue-tsc`. BloodJS compares existing Jest and Vitest snapshots. See [how a run works](CONTEXT.md#inside-bloodjs).
 
 The native module loader supports literal `import("./file")` calls and CommonJS `require`. Dynamic imports share a live namespace for each resolved module. A missing optional dependency raises an error when the call executes. Static imports still fail during linking. The loader can compile dependencies ahead of time. It can also expand some relative CommonJS patterns such as `require("./versions/" + version + "/index.js")`. Watch mode tracks matching files and package manifests. Arbitrary computed paths remain unsupported.
 
@@ -125,6 +140,7 @@ Run `./bloodtest --native --json --test-ids path/to/tests` (or replace
 `--native` with `--blood` or `--hybrid`) to include a `tests` array. Each entry
 has a `file`, a `titles` array from outer suite to leaf, and a `status` of
 `passed`, `failed` or `skipped`. Named Vitest projects also report `project`.
+An `id` identifies each test within the report, except with `--project`.
 Repeated titles appear once per registration. Keep their occurrence order when
 comparing results. A load or suite failure may have no corresponding test, so
 always check the exit code and errors.
@@ -165,6 +181,18 @@ These flags work for single runs with `--native`, `--blood`, `--hybrid`, `--fram
 - `--why` explains each selected file with its import chain. With `--json` the reasons are listed under `selection_reasons`, each with a `kind`, a `message` and usually a `file`, `path` and `chain`. A reason without a `file` applies to all files.
 
 Every file runs if a configuration file, package manifest or lockfile changed, if configured plugins can read any file, or if no test is known to use a changed file. The reason is printed to stderr. Tests that import `fs` or load computed module names in project code always run, because their dependencies are only known at run time. Selection cannot see files ignored by Git, or project files that only an installed package reads. Run the full suite before relying on the result.
+
+### Update snapshots
+
+`bloodtest --update` (`-u`) writes missing and changed Jest and Vitest snapshots, in `.snap` files and inline, with `--native`, `--blood` and `--hybrid`. It removes obsolete entries only from files whose tests all ran and passed. Values an engine cannot print exactly are refused. Without the flag, a missing snapshot fails. See the limits for [Vitest](docs/vitest.md) and [Jest](docs/jest.md).
+
+### Read a failure
+
+A failed comparison prints a diff of the expected and received value, then the stack with positions in the original TypeScript or JavaScript files and a source excerpt. The report of `--json` has the same diff and stack without the excerpt. A frame without a certain original position is left out. `error.stack` itself stays as the engine wrote it. Set `NO_COLOR=1` to turn colors off.
+
+### Measure coverage
+
+`bloodtest --coverage` prints line coverage per source file and writes `coverage/lcov.info`, with `--native`, `--blood` and `--hybrid`. All three count the same lines: those where a statement starts. Other tools count differently, so their percentages are not comparable. Files that no test loads are not listed. Neither are test files, files in directories such as `node_modules`, `dist`, `generated` and `__tests__`, and files whose syntax BloodJS cannot parse. There is no branch or function coverage yet. Coverage slows a run down. It needs isolated files and does not combine with `--watch` or `--project`.
 
 ### Diagnose a project
 
@@ -211,11 +239,11 @@ BloodJS reads only static data. It skips unselected projects before checking the
 
 In native `--watch` and `--stdin` sessions, Bloodtest prepares up to four clean JavaScriptCore environments while it waits for the next run. Each selected file still gets its own fresh globals and runs its test bodies again. If the next request arrives early, it waits for them to be ready. Only `--hot` keeps a file's globals between runs.
 
-Only run trusted projects. Loading a test file, an installed compiler or a framework configuration can execute arbitrary code. The native runtime can read files accessible to the current user. Use the project's runner for browser automation, snapshot updates and coverage.
+Only run trusted projects. Loading a test file, an installed compiler or a framework configuration can execute arbitrary code. The native runtime can read files accessible to the current user. Use the project's runner for browser automation.
 
 Relative Vite asset imports work with `--native`, `--blood` and `--hybrid`. Use `import text from "./message.po?raw"` for UTF-8 data and `import url from "./image.png?url"` for a URL rooted at the working directory. URL imports must stay under that root. Assets are tracked separately from ordinary imports of the same file.
 
-The experimental `--blood` and standalone `bloodjs --test` modes recognize a serial subset of `Deno.test` in explicit files. This includes directly awaited steps, hooks, tables, promises and real timers. The interpreter rejects detached steps, permission changes and unsupported timeout options.
+The `--blood` and standalone `bloodjs --test` modes recognize a serial subset of `Deno.test` in explicit files. This includes directly awaited steps, hooks, tables, promises and real timers. The interpreter rejects detached steps, permission changes and unsupported timeout options.
 
 ### Native compatibility
 

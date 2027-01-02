@@ -1,5 +1,17 @@
 # Reproducing the benchmarks
 
+## Linux measurements before 0.4.0
+
+[Commit 3abd552](https://github.com/Thimorrow/bloodtest/commit/3abd5521868230d489287ba7848e9c4dea6f5eb7) on Heaven, Linux x86-64, four virtual cores, PGO build. Each cell shows median wall time in ms and peak memory in MB across 11 fresh processes per command, run in rotation. BloodJS isolates each file. Bun 1.5.0 ran both with and without file isolation.
+
+| Workload | `bloodtest --blood` | `bun test --isolate` | `bun test` |
+|---|---:|---:|---:|
+| One small file | 1.8 / 17 | 5.9 / 17 | 4.5 / 17 |
+| 256 small files | 10 / 20 | 123 / 35 | 23 / 23 |
+| Zod 3.23.8 | 63 / 63 | 220 / 57 | 82 / 50 |
+
+JavaScript Algorithms is left out, because one of its files failed under BloodJS: loading `pngjs` required an extra option. Zod used more memory under BloodJS. Other load on the VM affected the results. Zod's 95th percentile reached 131 ms under BloodJS and 118 ms under default Bun. BloodJS is an interpreter, so tests that mostly compute can take longer than under Bun.
+
 ## Existing projects
 
 Start with the [compatibility matrix](benchmarks/matrix/README.md) for

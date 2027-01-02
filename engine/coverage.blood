@@ -1,0 +1,171 @@
+namespace bloodjs
+
+// One record per evaluation, not per parse. Both loaders can link modules
+// that a test never evaluates (e.g. a conditional require).
+@derive(std.Json)
+pub struct LineCounts { file: str, lines: Vec<u64>, hits: Vec<u64> }
+
+struct Probes {
+    enabled: bool = false,
+    lines: Vec<u64> = [],
+    places: Vec<u64> = [],
+    edits: Vec<(u64, str)> = [],
+    starts: Vec<u64> = [],
+}
+
+fn Probes.begin(mut probes: Probes, token: Token, prefix: str = "", suffix: str = ";") {
+    let slot = probes.lines.len()
+    probes.lines.push(token.line)
+    probes.places.push(token.start)
+    // The text of a function can run in another realm, without the counters.
+    probes.edits.push((token.start, "${prefix}typeof __bloodtest_hits__==\"function\"&&__bloodtest_hits__()[$slot]++$suffix"))
+}
+
+// Instrument before lowering TS or JSX. A probe never adds a line, and no
+// text inside a comment, string or template is rewritten. Unsupported syntax
+// still goes to the usual compiler for evaluation or diagnostics.
+pub fn instrument(path: str, move source: str) -> str needs { std.sys.Fs } {
+    let typed = ts_extension(path) || path.ends_with(".cts")
+    if !typed && !jsx_source(path) && !path.ends_with(".js") && !path.ends_with(".mjs") && !path.ends_with(".cjs") { return source }
+    let root = std.sys.Fs.resolve(".") ?? return source
+    let file = std.path.relative(root, path)
+    if file.starts_with("../") || file.contains("\n") || file.contains("\r") { return source }
+    for part in file.split("/") {
+        if part is "node_modules" | "dist" | "build" | "coverage" | "target" | "vendor" | "__tests__" | "__snapshots__" | "generated" { return source }
+    }
+    let name = std.path.file_name(path) ?? return source
+    for marker in [".test.", ".spec.", "_test.", "_spec.", ".snap.", ".generated.", ".gen.", ".min.", ".d."] {
+        if name.contains(marker) { return source }
+    }
+    let (body, inner) = split_map(source)
+    let edits = try { coverage_edits(path, body, typed)? } catch { Issue { .. } => return source }
+    if edits.lines.is_empty() { return source }
+    if !inner.lines.is_empty() {
+        // Count the lines of the file, not of what Babel made of it.
+        let at = 0u64
+        let line = 1u64
+        let col = 0u64
+        for i in 0..edits.lines.len() {
+            if edits.places[i] < at { return source }
+            advance_line_col(body, at, edits.places[i], body.len(), mut line, mut col)
+            at = edits.places[i]
+            edits.lines[i] = if inner.find(line, col) is .Some(place) { place.line } else { 0 }
+        }
+    }
+    let id = "__bloodtest_hits__"
+    while source.contains(id) { id.push("_") }
+    let zeros = Vec.filled<u64>(edits.lines.len(), 0)
+    // A cyclic import can call a function before its module runs, so only
+    // hoisted declarations can hold the counters. The source may declare its
+    // own globalThis.
+    let scope = if source.contains("globalThis") { "(()=>{}).constructor(\"return this\")()" } else { "globalThis" }
+    let header = ";var ${id}0;function $id(){if(!${id}0){${id}0=${std.json.encode(zeros)};($scope.__bloodtest_coverage__??=[]).push({file:${std.json.encode(file)},lines:${std.json.encode(edits.lines)},hits:${id}0})}return ${id}0}$id();"
+    let out = ""
+    let pos = 0u64
+    for edit in mut edits.edits {
+        if edit.0 < pos || edit.0 > body.len() { return source }
+        out.push(body[pos..edit.0])
+        if edit.1.is_empty() { edit.1 = header.clone() }
+        else if id != "__bloodtest_hits__" { edit.1 = edit.1.replace("__bloodtest_hits__", id) }
+        out.push(edit.1)
+        pos = edit.0
+    }
+    out.push(body[pos..body.len()])
+    out.push(LINE_MAP)
+    out.push(edit_mappings(body, edits.starts, edits.edits, inner))
+    out
+}
+
+priv fn coverage_edits(path: str, source: str, typed: bool) -> Probes fails { Issue } {
+    let jsx = jsx_source(path)
+    let jsx_config = JsxConfig {}
+    let tokens = if jsx { tokenize_jsx(source, typed, mut jsx_config)? }
+        else { tokenize(source, if typed { LexMode.TypeScript } else { LexMode.JavaScript })? }
+    let p = Parser { tokens, typed, jsx, jsx_config, can_await: true, large: true, probes: Probes { enabled: true } }
+    let _ = p.module_body()?
+    for token in p.tokens { p.probes.starts.push(token.start) }
+    move p.probes
+}
+
+fn Machine.line_counts(mut vm: Machine) -> Vec<LineCounts> {
+    let counts = vm.global_value("__bloodtest_coverage__") ?? return []
+    let encoded = try { vm.json_stringify([counts], 0)? } catch { Issue { .. } => return [] }
+    std.json.decode<Vec<LineCounts>>(encoded.text) ?? []
+}
+
+// A statement is attributed to its first line. Function declarations are
+// hoisted, so count their bodies only when called.
+fn Parser.cover_statement(mut p: Parser, start: u64) {
+    if (start == p.pos && (p.tokens[p.pos].kind == "str" || p.at(";") || p.at("{"))) || p.at("function") ||
+        (p.at("async") && p.tokens[p.pos + 1].text == "function") ||
+        (p.typed && (p.at("interface") || (p.at("type") && p.tokens[p.pos + 1].kind == "id"))) { return }
+    p.probes.begin(p.tokens[start])
+}
+
+// Map original token starts, including those after an inserted text. Use
+// UTF-16 columns, matching both esbuild and the interpreter's place_calls.
+// The source can itself have a map to the file.
+fn edit_mappings(source: str, starts: Vec<u64>, edits: Vec<(u64, str)>, inner: LineMap) -> str {
+    let out = ""
+    let pos = if source.starts_with("\u{feff}") { 3u64 } else { 0u64 }
+    let line = 1u64
+    let col = 0u64
+    let last_line = 1u64
+    let from_line = 1u64
+    let from_col = 1u64
+    let generated = 0u64
+    let offset = 0u64
+    let edit = 0u64
+    for start in starts {
+        if start < pos || start >= source.len() { continue }
+        while edit < edits.len() && edits[edit].0 <= start {
+            let at = edits[edit].0
+            let before = line
+            advance_line_col(source, pos, at, source.len(), mut line, mut col)
+            if line != before { offset = 0 }
+            offset += js_length(edits[edit].1)
+            edit += 1
+            pos = at
+        }
+        let before = line
+        advance_line_col(source, pos, start, source.len(), mut line, mut col)
+        if line != before { offset = 0 }
+        pos = start
+        // A zero line ends the previous position without a new one.
+        let place = Segment { from: 0, line, column: col + 1 }
+        if !inner.lines.is_empty() { place = inner.find(line, col) ?? Segment { from: 0, line: 0, column: 0 } }
+        if line != last_line {
+            out.push(std.text.repeat(";", line - last_line))
+            generated = 0
+        } else if !out.is_empty() { out.push(",") }
+        vlq(mut out, (col + offset - generated).to_i64())
+        generated = col + offset
+        last_line = line
+        if place.line == 0 { continue }
+        out.push("A")
+        vlq(mut out, place.line.to_i64() - from_line.to_i64())
+        vlq(mut out, place.column.to_i64() - from_col.to_i64())
+        from_line = place.line
+        from_col = place.column
+    }
+    out
+}
+
+test "text without a place in the file ends the previous one" {
+    // Babel printed `a;` from line 3, then `b;` on its own.
+    let inner = line_map("AAEA,E")
+    let map = line_map(edit_mappings("a;b;", [0, 1, 2, 3], [(2, "xx")], inner))
+    assert map.find(1, 0) is .Some(place) && place.line == 3
+    assert map.find(1, 4).is_none()
+}
+
+priv fn vlq(mut out: str, value: i64) {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let n = if value < 0 { (-value * 2 + 1).to_u64() } else { (value * 2).to_u64() }
+    while true {
+        let digit = if n >= 32 { n % 32 + 32 } else { n }
+        out.push(alphabet[digit..digit + 1])
+        n /= 32
+        if n == 0 { break }
+    }
+}

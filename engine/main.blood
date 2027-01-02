@@ -9,12 +9,17 @@ pub struct Results {
     files: u64 = 0,
     errors: Vec<str> = [],
     logs: Vec<str> = [],
+    // The titles of the test or suite that each error belongs to, by index.
+    // Only known with report_cases, and never part of the printed results.
+    @std.Json(omit_empty)
+    owners: Vec<Vec<str>> = [],
 }
 
 @derive(std.Json)
 pub struct CaseResult { titles: Vec<str>, status: str }
 
 pub struct FileReport {
+    counts: Vec<LineCounts> = [],
     passed: u64 = 0,
     failed: u64 = 0,
     skipped: u64 = 0,
@@ -22,11 +27,16 @@ pub struct FileReport {
     errors: Vec<str> = [],
     logs: Vec<str> = [],
     cases: Vec<CaseResult> = [],
+    // See Results.owners.
+    owners: Vec<Vec<str>> = [],
+    // Every line number in the errors refers to the test file itself.
+    own_lines: bool = false,
     modules: Vec<str> = [],
     candidates: Vec<str> = [],
     manifests: Vec<str> = [],
     packages: Vec<PackageProbe> = [],
     written: Written = Written {},
+    snapshots: SnapshotUses = SnapshotUses {},
 }
 
 pub fn package_probe_target(probe: PackageProbe, config: ViteConfig) -> str needs { std.sys.Fs } {
@@ -37,7 +47,11 @@ pub fn package_probe_target(probe: PackageProbe, config: ViteConfig) -> str need
 }
 
 @derive(std.Json)
-struct CaseFile { file: str = "", project: Option<str> = .None, tests: Vec<CaseResult> = [] }
+struct CaseFile {
+    file: str = "", project: Option<str> = .None, tests: Vec<CaseResult> = [],
+    @std.Json(omit_empty)
+    counts: Vec<LineCounts> = [],
+}
 
 // Only a later run asks which files to watch. A file with jsdom looks for
 // about 26,000 of them, and all reports stay until the end of the run.
@@ -63,6 +77,14 @@ fn Issue.description(e: Issue) -> str {
 fn Results.failure(mut r: Results, text: str) {
     r.failed += 1
     r.errors.push(text.clone())
+}
+
+// Assign the errors from an index on, except those that have an owner.
+fn Results.own(mut r: Results, from: u64, titles: Vec<str>) {
+    for i in from..r.errors.len() {
+        while r.owners.len() <= i { r.owners.push([]) }
+        if r.owners[i].is_empty() { r.owners[i] = titles.clone() }
+    }
 }
 
 const LARGE_INIT_STEPS: u64 = 600000000
@@ -94,6 +116,7 @@ priv fn Results.file(mut r: Results, mut report: CaseFile, move program: Program
 
 priv fn Results.shared_file(mut r: Results, mut report: CaseFile, program: Program, root: view std.sync.Shared<Program>, pool: view std.sync.Shared<std.sync.Mutex<ProgramPool>>, stack: u64, prefix: str, filter: str, cpu_count: u64, mocha: bool, bun: bool, test_steps: u64, config: ViteConfig, bun_test_env: bool, bun_release: str, disk: view std.sync.Shared<std.sync.Mutex<DiskWrites>>, mut written: Written) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let vm = Machine { root: .Some(root), pool: .Some(pool), disk: .Some(disk), cpu_count, stack_units: stack, testing: true, filter: filter.clone(), mocha: Mocha { explicit: mocha } }
+    vm.coverage = config.coverage
     vm.report_cases = !report.file.is_empty()
     vm.bun.explicit = bun || program.bun_package
     vm.bun.test_environment = bun_test_env && vm.bun.explicit
@@ -104,6 +127,7 @@ priv fn Results.shared_file(mut r: Results, mut report: CaseFile, program: Progr
         vm.allow_only = config.allow_only
         vm.vite_defines = config.defines.clone()
     }
+    vm.snapshots.update = config.update
     vm.zone.fixed = config.jest
     if config.jest { vm.vite_globals = config.globals }
     if program.window {
@@ -126,12 +150,18 @@ priv fn Results.shared_file(mut r: Results, mut report: CaseFile, program: Progr
     let run = TestRun { program, prefix, vm }
     // Preserve warnings and recorded case results even when a callback or AVA phase fails.
     defer {
+        if config.coverage { report.counts = run.vm.line_counts() }
         r.report_deprecations(run.vm, prefix)
         if run.vm.report_cases {
             let kept: Vec<CaseResult> = []
             let recorded = std.mem.take(mut run.vm.case_results)
             let legacy = !run.vm.rstest && !run.vm.mocha.enabled && !run.vm.bun.explicit &&
                 !program.jest_globals && legacy_vitest_report(report.file, run.vm.vitest)
+            if legacy { for i in 0..r.owners.len() { if !r.owners[i].is_empty() {
+                let titles: Vec<str> = [""]
+                for j in 0..r.owners[i].len() { titles.push(r.owners[i][j].clone()) }
+                r.owners[i] = move titles
+            } } }
             for item in move recorded {
                 if item.status.is_empty() { continue }
                 if legacy {
@@ -145,9 +175,11 @@ priv fn Results.shared_file(mut r: Results, mut report: CaseFile, program: Progr
         run.vm.close_sockets()
         run.vm.close_host()
         run.vm.report_written(mut written)
+        written.dynamic = !run.vm.dyn_programs.is_empty()
+        written.snapshots = std.mem.take(mut run.vm.snapshots.found)
         run.vm.finish_writes()
     }
-    run.vm.run(program)?
+    try { run.vm.run(program)? } catch { e => fail run.vm.failure_detail(move e) }
     if run.vm.vitest || !run.vm.suite.pending.is_empty() { run.vm.vitest_collect(program, 0)? }
     run.vm.finish_host_jobs(program)?
     let previous_skips = r.skipped
@@ -518,11 +550,12 @@ priv fn run_file(path: str, options: TestOptions, parsed: Option<view std.sync.S
             let modules: Vec<str> = []
             record_disk_path(path, mut seen, mut modules)
             for file in inputs.files { record_disk_path(file, mut seen, mut modules) }
-            return FileReport { failed: result.failed, errors: move result.errors, modules,
+            return FileReport { failed: result.failed, errors: move result.errors, own_lines: modules.len() == 1, modules,
                 candidates: move inputs.candidates, manifests: move inputs.manifests, packages: move inputs.packages }
         },
     }
     let modules = program_files(program)
+    let alone = program.modules.len() == 1 && modules.len() == 1
     let candidates = std.mem.take(mut program.watch_candidates)
     let manifests = std.mem.take(mut program.watch_manifests)
     let packages = std.mem.take(mut program.watch_packages)
@@ -541,10 +574,14 @@ priv fn run_file(path: str, options: TestOptions, parsed: Option<view std.sync.S
         errors: move result.errors,
         logs: move result.logs,
         cases: move report.tests,
+        owners: move result.owners,
+        own_lines: alone && !written.dynamic,
+        counts: move report.counts,
         modules,
         candidates,
         manifests,
         packages,
+        snapshots: std.mem.take(mut written.snapshots),
         written,
     }
 }
@@ -604,6 +641,7 @@ priv fn try_file(path: str, options: TestOptions, parsed: Option<view std.sync.S
     if date_unsupported(program.nodes) { return .None }
     if !json_static(program) { return .None }
     let modules = program_files(program)
+    let alone = program.modules.len() == 1 && modules.len() == 1
     let candidates = std.mem.take(mut program.watch_candidates)
     let manifests = std.mem.take(mut program.watch_manifests)
     let packages = std.mem.take(mut program.watch_packages)
@@ -624,10 +662,14 @@ priv fn try_file(path: str, options: TestOptions, parsed: Option<view std.sync.S
         errors: move result.errors,
         logs: move result.logs,
         cases: move report.tests,
+        owners: move result.owners,
+        own_lines: alone && !written.dynamic,
+        counts: move report.counts,
         modules,
         candidates,
         manifests,
         packages,
+        snapshots: std.mem.take(mut written.snapshots),
         written,
     })
 }
@@ -746,6 +788,7 @@ pub fn config_failure(message: str, options: TestOptions) -> u8 needs { std.sys.
 priv fn Results.print_tests(move r: Results, move details: Vec<CaseFile>, options: TestOptions) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let code = test_exit(r.failed, options.mocha)
     if options.report_cases {
+        r.owners = []
         let output = VitestReport { summary: move r, reports: move details }
         std.sys.Stdio.write_out("${std.json.encode(output)}\n")?
         return code

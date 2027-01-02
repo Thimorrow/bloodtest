@@ -163,7 +163,7 @@ func (p *project) runWatched(exe string, sig <-chan os.Signal) bool {
 	// Some runners pass after ignoring a removed path. Never let that look green.
 	for _, path := range append([]string{exe}, p.opts.Roots...) {
 		if _, err := os.Stat(path); err != nil {
-			r := report{Engine: p.tool, Errors: []string{}, Logs: []string{}}
+			r := report{Schema: 1, Engine: p.tool, Errors: []string{}, Logs: []string{}}
 			r.fail("Cannot run the project: " + err.Error())
 			json.NewEncoder(os.Stdout).Encode(r)
 			return false

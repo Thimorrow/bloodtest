@@ -26,6 +26,7 @@ type report struct {
 	Errors        []string       `json:"errors"`
 	Logs          []string       `json:"logs"`
 	Elapsed       int64          `json:"elapsed_us"`
+	Schema        int            `json:"schema_version"` // See docs/json-report.md.
 	retried       int
 	testPaths     []string
 }
@@ -503,6 +504,7 @@ func (p *project) runWithSignals(exe string, sig <-chan os.Signal) (int, bool) {
 		if len(r.Errors) == 0 && r.Failed > 0 {
 			r.Errors = append(r.Errors, "See "+strings.ToUpper(p.tool)+" diagnostics on stderr")
 		}
+		r.Schema = 1
 		json.NewEncoder(os.Stdout).Encode(r)
 	}
 	for {

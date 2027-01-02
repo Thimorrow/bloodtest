@@ -57,7 +57,7 @@ function createNodeTest(equal, host) {
       this.actual = actual;
       this.expected = expected;
       this.operator = operator;
-      // Reports keep three stack lines. Begin with the caller's. JavaScriptCore
+      // Begin with the caller. JavaScriptCore
       // only replaces a stack that has been read before.
       if (this.stack && typeof stackStartFn === "function")
         Error.captureStackTrace?.(this, stackStartFn);
@@ -76,7 +76,7 @@ function createNodeTest(equal, host) {
     );
   }
   // A user's Error is thrown as is, and any other message replaces the text.
-  function fail(stackStartFn, operator, actual, expected, message, text) {
+  function fail(stackStartFn, operator, actual, expected, message, text, pair) {
     if (message instanceof Error) throw message;
     const generated = message === undefined || message === null;
     const error = new AssertionError({
@@ -87,6 +87,7 @@ function createNodeTest(equal, host) {
       stackStartFn,
     });
     error.generatedMessage = generated;
+    if (generated && pair) host.comparison(error, ...pair);
     throw error;
   }
 
@@ -264,15 +265,10 @@ function createNodeTest(equal, host) {
           "ERR_MISSING_ARGS",
           'The "actual" and "expected" arguments must be specified',
         );
-      if (compare.call(this, actual, expected) !== wanted)
-        fail(
-          assertion,
-          operator,
-          actual,
-          expected,
-          message,
-          `Expected ${show(actual)} ${phrase} ${show(expected)}`,
-        );
+      if (compare.call(this, actual, expected) !== wanted) {
+        const pair = [show(actual), " " + phrase + " ", show(expected)];
+        fail(assertion, operator, actual, expected, message, "Expected " + pair.join(""), pair);
+      }
     };
   }
   function loose(a, b) {

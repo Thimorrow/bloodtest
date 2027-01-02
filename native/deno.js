@@ -245,6 +245,7 @@ function createDeno({
               results.errors.push([
                 child.label,
                 Error("Overlapping test steps with sanitizers"),
+                child.titles,
               ]);
               results.cases.push([child.titles, "failed"]);
               return false;
@@ -259,7 +260,7 @@ function createDeno({
         child.reported = true;
         if (error) {
           node.failed++;
-          results.errors.push([child.label, error.value]);
+          results.errors.push([child.label, error.value, child.titles]);
           child.entry[1] = "failed";
         } else {
           results.passed++;
@@ -282,6 +283,7 @@ function createDeno({
       results.errors.push([
         child.label,
         Error("Didn't complete before parent"),
+        child.titles,
       ]);
       if (child.entry) child.entry[1] = "failed";
       else results.cases.push([child.titles, "failed"]);
@@ -373,9 +375,9 @@ function createDeno({
     const url = origin();
     const matches = (item) => !filter || item.name.includes(filter);
     const only = tests.some((item) => item.only && matches(item));
-    function fail(name, error) {
+    function fail(name, error, titles) {
       report.failed++;
-      diagnostic(name, error);
+      diagnostic(name, error, titles);
     }
     try {
       if (hooks.beforeAll.length) await hook("beforeAll");
@@ -402,14 +404,14 @@ function createDeno({
         }
         report.passed += result.passed;
         report.skipped += result.skipped;
-        for (const [name, error] of result.errors) fail(name, error);
+        for (const [name, error, titles] of result.errors) fail(name, error, titles);
         if (recordCase) {
           for (const [titles, status] of result.cases) recordCase(titles, status);
         }
         if (result.error) break;
       }
       if (result.error) {
-        fail(item.name, result.error.value);
+        fail(item.name, result.error.value, [item.name]);
         recordCase?.([item.name], "failed");
       } else {
         report.passed++;

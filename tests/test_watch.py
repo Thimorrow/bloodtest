@@ -148,7 +148,7 @@ class Watch(unittest.TestCase):
         (stage / "index.js").write_text("exports.n = 1")
         self.package.parent.mkdir()
         stage.rename(self.package)
-        self.assertIn("toBeUndefined", self.report(0, 1)[0])
+        self.assertIn("expected 1 toBe undefined", self.report(0, 1)[0])
         self.package.rename(stage)
         self.report(1, 0)
 

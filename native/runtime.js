@@ -318,6 +318,25 @@ for (const key of [
 for (const key of ["TextEncoderStream", "TextDecoderStream", "CompressionStream", "DecompressionStream"])
   lazyGlobal(key, () => loadBuiltin("node:stream/web")[key]);
 lazyGlobal("BroadcastChannel", () => loadBuiltin("node:worker_threads").BroadcastChannel);
+// Retain the already rendered values. Reporting a failure must not call
+// getters again or change the message and stack observed by a catch block.
+let comparisons;
+function comparison(error, actual, phrase, expected) {
+  (comparisons ??= new WeakMap()).set(error, { actual, phrase, expected });
+}
+function brief(text) {
+  if (text.length <= 72) return text;
+  return text.slice(0, /[\uD800-\uDBFF]/.test(text[71]) ? 71 : 72) + "...";
+}
+function pretty(text) {
+  if (text.length > 65536) return brief(text);
+  try {
+    const value = JSON.parse(text);
+    return typeof value === "string" ? value : JSON.stringify(value, null, 2).slice(0, 32768);
+  } catch {
+    return text;
+  }
+}
 function show(x) {
   if (typeof x === "bigint") return x + "n";
   if (typeof x === "number" && !Number.isFinite(x)) return String(x);
@@ -834,14 +853,12 @@ class Match {
   }
   check(ok, method, expected) {
     if (Boolean(ok) === this.neg) {
-      const error = Error(
-        (this.message ? this.message + ": " : "") + "expected " +
-          show(this.x) +
-          (this.neg ? " not " : " ") +
-          method +
-          " " +
-          show(expected),
-      );
+      const prefix = (this.message ? this.message + ": " : "") + "expected ";
+      const actual = show(this.x), wanted = show(expected);
+      const phrase = (this.neg ? " not " : " ") + method + " ";
+      const error = Error(prefix + actual + phrase + wanted);
+      if (["toBe", "toEqual", "toStrictEqual", "toMatchObject"].includes(method))
+        comparison(error, actual, phrase, wanted);
       // A Jest failing test may consume assertion failures, never loader
       // or capability errors. Mock matchers forward the same tracker.
       this.track?.mismatch?.(error);
@@ -988,6 +1005,7 @@ class Match {
     this.check(matches(this.x, x), "to match", x);
   }
   toMatchInlineSnapshot(snapshot) {
+    if (updateInline) return updateInline("toMatchInlineSnapshot", this, [...arguments]);
     if (this.neg || arguments.length !== 1 || typeof snapshot !== "string")
       throw TypeError(
         "Expected a single inline snapshot string without negation",
@@ -995,6 +1013,7 @@ class Match {
     checkInlineSnapshot(this.x, snapshot);
   }
   toThrowErrorMatchingInlineSnapshot(...args) {
+    if (updateInline) return updateInline("toThrowErrorMatchingInlineSnapshot", this, args);
     const fn = this.x;
     if (typeof fn !== "function")
       throw TypeError("Expected a throwing function");
@@ -1058,6 +1077,8 @@ class AssertionPromise extends Promise {
     return super.then(ok, fail);
   }
 }
+// Replaces the inline snapshot checks of plain globals for --update.
+let updateInline;
 const mocks = createMockApi(Match, equal, UnsupportedComparison);
 // Snapshot the built-in matcher names before tests can change the prototype.
 // Install their promise wrappers once per VM, on the first resolves or rejects.
@@ -1132,8 +1153,10 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   const rstestSettings = links.rstest;
   const settings = links.vitest;
   const testIds = links.testIds;
+  const coverage = links.coverage;
   const host = links.host;
-  if (settings || selectedFramework || testIds) links = links.links;
+  const update = links.update;
+  if (settings || selectedFramework || testIds || update || coverage) links = links.links;
   // Only the module loader prefixes the entry with a virtual setup module.
   const setupPrefix = "bloodtest:setup:";
   let testPath = (settings || jestSettings || rstestSettings) && entryPath.startsWith(setupPrefix)
@@ -1153,6 +1176,33 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     reads: [],
   });
   let report = emptyReport();
+  const snapshotUse = update && ((jest, item) => {
+    const found = (report.snapshots ??= { jest, uses: [] });
+    found.jest = jest;
+    found.uses.push(item);
+  });
+  function forgetSnapshots(name) {
+    if (report.snapshots) report.snapshots.uses = report.snapshots.uses.filter((item) => item.test !== name);
+  }
+  let plainSnapshots;
+  updateInline = update && ((method, match, args) => {
+    if (match.neg) throw Error("Snapshot matchers cannot be used with not");
+    if (bun || rstest) throw Error("--update does not support the snapshots of this test runner");
+    const text = args.at(-1);
+    // Vitest prints a thrown value, Jest its message. Plain globals name neither.
+    if (method.startsWith("toThrow")) {
+      if (args.length < 2 || typeof text !== "string")
+        throw Error("--update cannot tell whether this snapshot belongs to Vitest or Jest. " +
+          "Import expect from vitest or @jest/globals, or select --framework");
+    }
+    const jest = method.startsWith("toThrow") && !text.trim().startsWith("[");
+    plainSnapshots ??= {};
+    (plainSnapshots[jest] ??= createJestSnapshots(
+      { equal, Asymmetric, getFS: () => framework("node:fs"), getPath: () => testPath, snapshotUse, checkInline: jest ? undefined : checkInlineSnapshot, RealError },
+      new WeakMap(), (error) => error, [], !jest,
+    )).match(method, match.x, args, "", { currentTestName: activeName });
+  });
+  if (coverage) report.counts = globalThis.__bloodtest_coverage__ = [];
   let pending;
   let acceptingAssertions = false;
   function expect(x) {
@@ -1316,12 +1366,13 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   }
   function add(name, fn, skip) {
     checkCallback(fn, 0, skip);
+    const title = name;
     name = current.name + name;
     if (skip || current.skip || (filter && !name.includes(filter))) {
       current.skipped++;
       return;
     }
-    current.items.push({ name, fn });
+    current.items.push({ name, fn, title });
     current.runnable++;
   }
   function test(name, fn) {
@@ -1336,6 +1387,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     checkCallback(fn);
     const parent = current;
     const child = suite(parent.name + name + " > ", parent.skip || skip);
+    child.title = name;
     child.parent = parent;
     parent.items.push(child);
     if (testIds) {
@@ -1746,7 +1798,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       if (!jestAdapter) {
         jestAdapter = createJest(api, {
           createJestExpect, createJestMocks, validateCallback, hostTime, begin: beginCallback, warn: console.warn,
-          createJestSnapshots, getFS: () => framework("node:fs"), RealError,
+          createJestSnapshots, snapshotUse, getFS: () => framework("node:fs"), RealError,
           settings: jestSettings, snapshotFormat: jestSettings?.snapshotFormat,
           registry: jestRegistry,
           mocks, equal, Asymmetric, show, track, getPath: () => testPath, matcherUtils, checkSerializer,
@@ -1773,7 +1825,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
             checkCallback(fn, 1);
             (current[key] ??= []).push(fn);
           },
-          Asymmetric, matcherUtils, checkSerializer, createJestSnapshots, RealError,
+          Asymmetric, matcherUtils, checkSerializer, createJestSnapshots, snapshotUse, forgetSnapshots, checkInline: checkInlineSnapshot, RealError,
           getFS: () => framework("node:fs"), getPath: () => testPath,
         });
       defaultMode = "vitest";
@@ -1988,7 +2040,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     if (/^node:(?!test$|assert)/.test(name)) return getExtras().create(name);
     if (name.startsWith("node:") || name === "assert/strict")
       return (node ??= createNodeTest(equal, {
-        runner: createNodeRunner, mocks: createNodeMocks, filter, log, diagnostic,
+        runner: createNodeRunner, mocks: createNodeMocks, filter, log, diagnostic, comparison,
         invoke: (fn) => asyncHooks ? asyncHooks.invoke(fn) : fn(),
         path: () => testPath,
         begin: beginCallback,
@@ -2550,19 +2602,41 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     if (bunModules) bunModules.loaded(index, module.exports);
     return module.exports;
   }
-  let lastFailure;
-  function diagnostic(name, error) {
+  let lastFailure, activeItem;
+  const titlesOf = (chain) => chain.slice(1).map((s) => s.title);
+  // The titles name the test or suite that failed. By default that is the
+  // running test, if there is one.
+  function diagnostic(name, error, titles = activeItem ? [...titlesOf(activeChain), activeItem.title] : []) {
     lastFailure = error;
     vitest?.failed(error);
     let text = "Unprintable thrown value";
     try {
       text = String(error);
+      const index = report.errors.length;
+      // A retry can discard an earlier diagnostic at this index.
+      if (report.comparisons) report.comparisons.length = index;
+      if (report.stacks) report.stacks.length = index;
+      const pair = comparisons?.get(error);
+      if (pair) {
+        const { actual, phrase, expected } = pair;
+        const suffix = actual + phrase + expected;
+        if (text.endsWith(suffix))
+          text = text.slice(0, -suffix.length) + brief(actual) + phrase + brief(expected);
+        if (/^[{\[]|\\n/.test(actual) || /^[{\[]|\\n/.test(expected))
+          (report.comparisons ??= [])[index] = { expected: pretty(expected), received: pretty(actual) };
+      }
       const stack = error?.stack;
       if (typeof stack === "string" && stack !== text)
-        text += "\n" + stack.split("\n").slice(0, 3).join("\n");
+        (report.stacks ??= [])[index] = stack.split("\n").filter(line => line.includes("@/")).slice(0, 10).join("\n");
     } catch {
       // A broken toString or stack getter must not abort the remaining tests.
     }
+    // Retries remove errors again. Their owners end here at the latest.
+    const owners = (report.owners ??= []);
+    while (owners.length < report.errors.length) owners.push("[]");
+    owners.length = report.errors.length;
+    // Without colons, see reportWithIds.
+    owners.push(JSON.stringify(titles.map(title)).replaceAll(":", "\\u003a"));
     report.errors.push(name + ": " + text);
   }
   // Each hook receives a function that runs everything inside it. Failures in
@@ -2593,7 +2667,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         return runSuite(s, parents);
       });
     } catch (e) {
-      diagnostic(s.name + "aroundAll", e);
+      diagnostic(s.name + "aroundAll", e, titlesOf(parents.concat(s)));
       if (!started) report.failed += s.runnable;
       else if (report.failed === failedBefore) report.failed++;
     }
@@ -2708,7 +2782,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           const cleanup = await invokeHook(f);
           if (typeof cleanup === "function") suiteCleanups.push(cleanup);
         } catch (e) {
-          diagnostic(s.name + "beforeAll", e);
+          diagnostic(s.name + "beforeAll", e, titlesOf(chain));
           report.failed += s.runnable;
           return;
         }
@@ -2722,6 +2796,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         const previous = report.errors.length;
         activeName = item.name.slice(s.name.length);
         activeChain = chain;
+        activeItem = item;
         jestAdapter?.begin(item.name, item.fn);
         const plan = vitest?.plan(item.fn);
         const skipped = plan && (plan.retry || plan.repeats || plan.fails)
@@ -2731,7 +2806,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
           try { jestAdapter.end(); }
           catch (e) { diagnostic(item.name, e); }
         }
-        activeName = undefined;
+        activeName = activeItem = undefined;
         if (previous !== report.errors.length) report.failed++;
         else if (skipped) {
           report.skipped++;
@@ -2748,7 +2823,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
         try {
           await invokeHook(f);
         } catch (e) {
-          diagnostic(s.name + "afterAll", e);
+          diagnostic(s.name + "afterAll", e, titlesOf(chain));
           // A suite-only failure still needs a nonzero exit status.
           if (report.failed === failedBefore) report.failed++;
         }

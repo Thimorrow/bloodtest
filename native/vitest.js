@@ -43,7 +43,7 @@ function createVitest(api, each, checkCallback, mocks, settings, promiseMatcher,
     // The built-in check covers a smaller set of values and rejects property
     // matchers and hints. Registered serializers and DOM nodes need the full
     // printer.
-    if (name.endsWith("InlineSnapshot") &&
+    if (name.endsWith("InlineSnapshot") && !host.snapshotUse &&
         !((serializers.length || globalThis.__bloodtest_dom__) && args.length === 1 && typeof args[0] === "string")) {
       // Inline and external snapshots of a test share one counter.
       if (active) snapshots().increment(currentTestName);
@@ -733,6 +733,7 @@ function createVitest(api, each, checkCallback, mocks, settings, promiseMatcher,
     },
     retry(name) {
       snapshotFile?.restart(name);
+      host.forgetSnapshots(name);
     },
     failed(error) {
       if (!active) return;

@@ -150,7 +150,7 @@ class NodeNative(unittest.TestCase):
             with self.subTest(call):
                 source = f'test("x", function caller() {{ assert.{call}; }});'
                 (error,) = self.check(source, failed=1)
-                self.assertTrue(error.split("\n")[-3].startswith("caller@"), error)
+                self.assertRegex(error.split("\n")[1], r"^    at caller \(.*0\.test\.js:5:\d+\)$", error)
 
     def test_unsupported_use_in_a_test_fails_even_if_caught(self):
         for use in [

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Files built together share their module checks. Each must still get the code,
@@ -120,9 +121,22 @@ func TestUncachedBundleSources(t *testing.T) {
 		if !ok {
 			t.Fatal("missing throw")
 		}
-		report := fmt.Sprintf("%s:%d:8", name, strings.Count(before, "\n")+bundleLineOffset)
-		if location := got.locate(name, report); !strings.HasPrefix(location, lib+":") || location != want.locate(name, report) {
+		report := fmt.Sprintf("%s:%d:8", name, strings.Count(before, "\n")+1+bundleLineOffset)
+		if location := got.locate(name, report); !strings.HasPrefix(location, lib+":1:26") || location != want.locate(name, report) {
 			t.Errorf("entry %d: wrong location %q", i, location)
+		}
+	}
+
+	// The code that ran no longer matches the files.
+	stale := buildBundles(entries[:1])[entry]
+	before, _, _ := strings.Cut(string(stale.code), "throw new Error")
+	report := fmt.Sprintf("%s:%d:8", entry, strings.Count(before, "\n")+1+bundleLineOffset)
+	time.Sleep(20 * time.Millisecond) // Linux timestamps can lag by a clock tick.
+	for _, source := range []string{"\nexport function fail() { throw new Error('marker') }", "console.log('new');\nexport function fail() { throw new Error('marker') }", "export function fail() {}"} {
+		writeFixture(t, lib, source)
+		stale.positions = nil
+		if location := stale.locate(entry, report); location != "" {
+			t.Errorf("mapped old code to a changed file: %q", location)
 		}
 	}
 }

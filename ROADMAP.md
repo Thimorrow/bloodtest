@@ -65,14 +65,18 @@ separate [failure controls](benchmarks/public/real/controls.jsonl) and
 ### 6. Advance BloodJS independently
 
 - [ ] Track per-case results with the [offline Test262 sample](tests/test262/README.md). Run explicit BloodJS and JavaScriptCore lanes against the same project selections. Record loader errors, language failures and skips separately. Require exact IDs before comparing speed.
-- [ ] Prioritize npm dependencies blocked by common language or loader gaps. Profile dispatch, allocations and calls on passing workloads. Prototype bytecode or extend BloodPack only where measured gains justify maintaining another execution path.
-- [ ] Keep BloodJS opt-in. Require the complete selected suite, failure and repair without JavaScriptCore before counting an independent engine pass.
+- [ ] Prioritize npm dependencies blocked by common language or loader gaps. Profile dispatch, allocations and calls on passing workloads. Extend the register tier or BloodPack only where measured gains justify maintaining another execution path.
+- [ ] Verify the complete selected suite, failure and repair under `--blood` before counting an independent engine pass. Default isolated runs can also use JavaScriptCore.
 
 ## P2 · Improve daily use
 
-- [ ] Start with readable assertion diffs, source-mapped TypeScript stacks and interactive watch controls. Verify terminal output, non-interactive logs and JSON on the same failures.
-- [ ] Extend inline snapshot support to file snapshots and explicit updates. Add coverage with LCOV and HTML output. Compare snapshot changes and covered lines against reference fixtures. Keep coverage overhead out of ordinary timings.
-- [ ] Reuse JSON reports for GitHub annotations and VS Code / Cursor test discovery and reruns. Detect flaky outcomes through explicit repeated runs while preserving the original failure.
+- [x] Show readable assertion diffs and source-mapped TypeScript stacks in the terminal, in logs and in JSON.
+- [ ] Add interactive watch controls.
+- [x] Add explicit updates for inline and file snapshots.
+- [x] Add line coverage with LCOV output.
+- [ ] Add HTML output, branch and function coverage, thresholds and files that no test loads.
+- [x] Reuse JSON reports for GitHub annotations and VS Code / Cursor test discovery and reruns.
+- [ ] Give `--project` runs structured `failures`. Publish the editor extension. Detect flaky outcomes through explicit repeated runs while preserving the original failure.
 
 ## P3 · Connect Bloodwright
 
@@ -91,4 +95,4 @@ Start with one change for the harness and one for the first verified regression.
 
 ## Separate work
 
-**Type checking** is a separate goal. A comparison with [tsc-rs](https://github.com/pingdotgg/ts-rust) requires the same source tree, tsconfig, library definitions and detected type errors. Measure cold and incremental checks independently. Bloodtest currently transforms TypeScript for execution. It does not provide a type checker.
+**Type checking** uses the project's `tsc` or `vue-tsc` for supported Vitest `test.typecheck` configurations. Ordinary TypeScript transformation performs no type checking. A separate checker comparison would require the same sources, tsconfig, library definitions and detected errors.

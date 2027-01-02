@@ -1,0 +1,380 @@
+namespace bloodjs
+
+// What --update writes. Both engines only report what each snapshot assertion
+// printed. This file changes the disk, once the tests of a file have ended.
+
+// One checked assertion of a test run.
+@derive(std.Json)
+pub struct SnapshotUse {
+    // The name in the .snap file, or nothing for an inline snapshot.
+    key: str = "",
+    // What mark_snapshots put in front of the arguments of an inline snapshot.
+    site: str = "",
+    value: str = "",
+    // The existing snapshot already matches, perhaps in an older format.
+    same: bool = false,
+    // An inline snapshot follows property matchers.
+    props: bool = false,
+}
+
+@derive(std.Json, std.Default)
+pub struct SnapshotUses { jest: bool = false, uses: Vec<SnapshotUse> = [] }
+
+@derive(std.Json)
+pub struct SnapshotCounts { written: u64 = 0, updated: u64 = 0, removed: u64 = 0 }
+
+// The runtimes recognize this prefix, so keep it in sync with native/jest-snapshots.js.
+const SNAPSHOT_SITE: str = "\0snapshot:"
+
+// The arguments of one call, as they stand in the source.
+struct SnapshotCall { at: u64, end: u64 = 0, args: Vec<SnapshotArg> = [] }
+@derive(Copy)
+struct SnapshotArg { start: u64, end: u64, literal: bool }
+
+priv fn snapshot_argument(source: str, tokens: Vec<Token>, from: u64, to: u64) -> SnapshotArg {
+    let start = tokens[from].start
+    let text = to == from + 1 && tokens[from].kind == "str"
+    // A template without substitutions expands to three tokens.
+    let template = to == from + 3 && tokens[from].template_op && source.byte(start) == '`'
+    SnapshotArg { start, end: tokens[to - 1].end, literal: text || template }
+}
+
+// Every .toMatchInlineSnapshot() and .toThrowErrorMatchingInlineSnapshot().
+priv fn snapshot_calls(source: str, path: str) -> Vec<SnapshotCall> fails { Issue } { calls_among(source, snapshot_tokens(source, path)?) }
+
+priv fn snapshot_tokens(source: str, path: str) -> Vec<Token> fails { Issue } {
+    let typed = ts_extension(path) || path.ends_with(".cts")
+    let config = JsxConfig {}
+    if jsx_source(path) || path.ends_with(".js") { tokenize_jsx(source, typed, mut config)? }
+    else { tokenize(source, if typed { LexMode.TypeScript } else { LexMode.JavaScript })? }
+}
+
+priv fn calls_among(source: str, tokens: Vec<Token>) -> Vec<SnapshotCall> {
+    let calls: Vec<SnapshotCall> = []
+    for i in 1..tokens.len() {
+        if tokens[i].kind != "id" || !(tokens[i].text is "toMatchInlineSnapshot" | "toThrowErrorMatchingInlineSnapshot") { continue }
+        if tokens[i - 1].kind != "op" || !(tokens[i - 1].text is "." | "?.") { continue }
+        let at = i + 1
+        if tokens[at].kind == "op" && tokens[at].text == "<" {
+            let level = 0u64
+            while at < tokens.len() {
+                if tokens[at].kind == "op" {
+                    if tokens[at].text == "<" { level += 1 }
+                    if tokens[at].text is ">" | ">>" | ">>>" { level -= std.num.min(level, tokens[at].text.len()) }
+                }
+                at += 1
+                if level == 0 { break }
+            }
+        }
+        if at >= tokens.len() || tokens[at].kind != "op" || tokens[at].text != "(" || tokens[at].template_op { continue }
+        let call = SnapshotCall { at: tokens[at].end }
+        let depth = 0u64
+        let first = at + 1
+        for j in first..tokens.len() {
+            if tokens[j].kind != "op" { continue }
+            let op = tokens[j].text
+            if op is "(" | "[" | "{" { depth += 1; continue }
+            if depth > 0 {
+                if op is ")" | "]" | "}" { depth -= 1 }
+                continue
+            }
+            if op != "," && op != ")" { continue }
+            if j > first { call.args.push(snapshot_argument(source, tokens, first, j)) }
+            first = j + 1
+            if op == ")" { call.end = tokens[j].start; break }
+        }
+        if call.end != 0 { calls.push(call) }
+    }
+    calls
+}
+
+priv fn source_digest(source: str) -> str { std.enc.hex_str(std.crypto.sha256(source))[0..16].clone() }
+
+// Tell each inline snapshot where it stands, in an extra first argument. This
+// survives every transform. Lines stay the same, and a map keeps the columns.
+pub fn mark_snapshots(source: str, path: str) -> str {
+    if !source.contains("InlineSnapshot") { return source.clone() }
+    let tokens = try { snapshot_tokens(source, path)? } catch { Issue { .. } => return source.clone() }
+    let calls = calls_among(source, tokens)
+    if calls.is_empty() { return source.clone() }
+    let digest = source_digest(source)
+    let out = ""
+    let from = 0u64
+    let edits: Vec<(u64, str)> = []
+    for call in calls {
+        out.push(source[from..call.at])
+        // JSON has no \0, and every other escape means the same in JavaScript.
+        edits.push((call.at, "${std.json.encode("$SNAPSHOT_SITE${call.at}:$digest:$path")},"))
+        out.push(edits[edits.len() - 1].1)
+        from = call.at
+    }
+    out.push(source[from..source.len()])
+    let starts: Vec<u64> = []
+    for token in tokens { starts.push(token.start) }
+    out.push(LINE_MAP)
+    out.push(edit_mappings(source, starts, edits, LineMap {}))
+    out
+}
+
+// The order of the runners, which both use the npm package natural-compare.
+priv fn natural_code(units: Vec<u32>, at: u64) -> u32 {
+    let c = if at < units.len() { units[at] } else { 0u32 }
+    if c < 45 || c > 127 { return c }
+    if c < 46 { 65 } else if c < 48 { c - 1 } else if c < 58 { c + 18 } else if c < 65 { c - 11 }
+    else if c < 91 { c + 11 } else if c < 97 { c - 37 } else if c < 123 { c + 5 } else { c - 63 }
+}
+
+// The number around a digit, and where it ends.
+priv fn natural_number(units: Vec<u32>, at: u64) -> (f64, u64) {
+    let end = at
+    while natural_code(units, end) > 65 && natural_code(units, end) < 76 { end += 1 }
+    let value: f64 = 0.0
+    for i in at - 1..end { value = value * 10.0 + (units[i] - 48).to_f64() }
+    (value, end)
+}
+
+priv fn js_units(text: str) -> Vec<u32> {
+    let units: Vec<u32> = []
+    let at = 0u64
+    while at < text.len() {
+        let (c, size) = js_character(text, at)
+        at += size
+        if c < 0x10000 { units.push(c); continue }
+        units.push(0xd800 + ((c - 0x10000) >> 10))
+        units.push(0xdc00 + ((c - 0x10000) & 0x3ff))
+    }
+    units
+}
+
+priv fn natural_cmp(a: Vec<u32>, b: Vec<u32>) -> i64 {
+    let i = 0u64
+    let j = 0u64
+    while true {
+        let x = natural_code(a, i).to_f64()
+        let y = natural_code(b, j).to_f64()
+        i += 1
+        j += 1
+        if x > 66.0 && x < 76.0 && y > 66.0 && y < 76.0 {
+            let (left, left_end) = natural_number(a, i)
+            let (right, right_end) = natural_number(b, j)
+            x = left
+            y = right
+            i = left_end
+            j = right_end
+        }
+        if x != y { return if x < y { -1 } else { 1 } }
+        if y == 0.0 { return 0 }
+    }
+    0
+}
+
+priv fn snapshot_literal(text: str) -> str {
+    "`${text.replace("\\", "\\\\").replace("`", "\\`").replace("$${", "\\$${")}`"
+}
+
+priv fn snapshot_file(path: str) -> str {
+    let start = try { path.rfind("/")? + 1 } catch { std.NotFound { .. } => 0u64 }
+    "${path[0..start]}__snapshots__/${path[start..path.len()]}.snap"
+}
+
+priv fn SnapshotState.print(state: SnapshotState, header: str) -> str {
+    let keys: Vec<(Vec<u32>, str)> = []
+    for key in state.entries.keys_view() { keys.push((js_units(key), key.clone())) }
+    keys.sort_by { a, b => natural_cmp(a.0, b.0).cmp(0) }
+    let out = "$header\n"
+    for key in keys {
+        out.push("\nexports[${snapshot_literal(key.1)}] = ${snapshot_literal(state.entries.get_cloned(key.1) ?? "")};\n")
+    }
+    out
+}
+
+priv fn update_problem(message: str) -> Issue { Issue { line: 0, message: message.clone() } }
+
+// The literal as Vitest indents it, and Jest with Prettier.
+priv fn inline_literal(value: str, source: str, at: u64) -> str fails { Issue } {
+    if !value.contains("\n") { return snapshot_literal(value) }
+    let start = try { source[0..at].rfind("\n")? + 1 } catch { std.NotFound { .. } => 0u64 }
+    let stop = start
+    while stop < source.len() && (source.byte(stop) is ' ' | '\t') { stop += 1 }
+    let indent = source[start..stop]
+    let next = if indent.contains("\t") { "$indent\t" } else { "$indent  " }
+    let lines = value.split("\n")
+    let out = ""
+    for i in 1..lines.len() - 1 {
+        out.push("\n")
+        if !lines[i].is_empty() { out.push("$next${lines[i]}") }
+    }
+    let text = "$out\n$indent"
+    // A first line with its own indentation would lose it again.
+    if "\n${unindent_snapshot(text)}\n" != value { fail update_problem("an inline snapshot cannot keep the indentation of this value") }
+    let literal = snapshot_literal(text)
+    // Keep the line endings of the file. A template reads both the same way.
+    if source.contains("\r\n") { literal.replace("\n", "\r\n") } else { literal }
+}
+
+priv fn line_of(source: str, at: u64) -> u64 {
+    let line = 1u64
+    for i in 0..at { if source.byte(i) == '\n' { line += 1 } }
+    line
+}
+
+priv fn edit_inline(source: str, path: str, uses: Vec<SnapshotUse>, mut counts: SnapshotCounts) -> str fails { Issue } {
+    let digest = source_digest(source)
+    let sites = Map.new<u64, SnapshotUse>()
+    for use_ in uses {
+        if !use_.key.is_empty() { continue }
+        let parts = use_.site.split(":")
+        let at = if parts.len() < 3 { std.u64.MAX } else { std.num.parse_u64(parts[0]) ?? std.u64.MAX }
+        let known = at != std.u64.MAX && use_.site == "$at:${parts[1]}:$path"
+        if !known {
+            if use_.same { continue }
+            fail update_problem("cannot locate the call of an inline snapshot. It has to stand in the test file itself")
+        }
+        if parts[1] != digest {
+            if use_.same { continue }
+            fail update_problem("the file has changed since its tests started")
+        }
+        if sites.get_cloned(at) is .Some(other) {
+            if (other.same && use_.same) || (!other.same && !use_.same && other.value == use_.value) { continue }
+            fail update_problem("line ${line_of(source, at)}: one inline snapshot has two different values")
+        }
+        sites.insert(at, use_.clone())
+    }
+    let calls = snapshot_calls(source, path)?
+    let out = ""
+    let from = 0u64
+    // The calls come in source order, except that one can stand inside another.
+    for call in calls {
+        let .Some(use_) = sites.get_cloned(call.at) else { continue }
+        if use_.same { continue }
+        let line = line_of(source, call.at)
+        let slot = if use_.props { 1u64 } else { 0u64 }
+        let fixed = call.args.len() < slot || call.args.len() > slot + 1 || (call.args.len() == slot + 1 && !call.args[slot].literal)
+        if fixed { fail update_problem("line $line: the inline snapshot is no plain string literal") }
+        let text = inline_literal(use_.value, source, call.at)?
+        let (start, end) = if call.args.len() > slot { (call.args[slot].start, call.args[slot].end) }
+            else if use_.props { text = ", $text"; (call.args[0].end, call.args[0].end) }
+            else { (call.end, call.end) }
+        if start < from { fail update_problem("line $line: inline snapshots inside each other") }
+        if call.args.len() > slot { counts.updated += 1 } else { counts.written += 1 }
+        out.push(source[from..start])
+        out.push(text)
+        from = end
+    }
+    out.push(source[from..source.len()])
+    out
+}
+
+priv fn save(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // This renames a temporary file too, and keeps the permissions of the old one.
+    if std.sys.Fs.exists(path)? {
+        let bytes: [u8] = text
+        std.sys.Fs.write(path, bytes.to_vec())?
+        return
+    }
+    // A new file would only get them for its owner.
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    let seed = std.sys.Fs.temp_seed(path)
+    let temporary = "$path.${seed.0}-${seed.1}.tmp"
+    let file = std.sys.Fs.open(temporary, .CreateNew)?
+    let result = try { std.sys.Fs.write_all(file, text)? }
+    std.sys.Fs.close(move file)?
+    try { result?; std.sys.Fs.rename(temporary, path)? } catch {
+        e => { std.sys.Fs.remove(temporary) ?? {}; fail e },
+    }
+}
+
+// Apply the results of one test file, or nothing at all. Returns the files it
+// changed. Only a complete run proves that a snapshot is obsolete.
+pub fn update_snapshots(path: str, found: SnapshotUses, complete: bool, mut counts: SnapshotCounts) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    try { .Ok(apply_snapshots(path, found, complete, mut counts)?) } catch {
+        Issue { message, .. } => .Err(message),
+        std.sys.IoError { path, .. } => .Err("cannot write $path"),
+    }
+}
+
+priv fn apply_snapshots(path: str, found: SnapshotUses, complete: bool, mut counts: SnapshotCounts) -> Vec<str> needs { std.sys.Fs } fails { Issue, std.sys.IoError } {
+    let total = SnapshotCounts {}
+    let file = snapshot_file(path)
+    let external = false
+    let inline = false
+    for use_ in found.uses { if use_.key.is_empty() { inline = inline || !use_.same } else { external = true } }
+    let old = if std.sys.Fs.exists(file)? { std.sys.Fs.read_text(file) ?? "" } else { "" }
+    let header = if found.jest { "// Jest Snapshot v1, https://jestjs.io/docs/snapshot-testing" } else { "// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html" }
+    let state = SnapshotState {}
+    if !old.is_empty() && (external || complete) {
+        let parsed: Option<SnapshotState> = try { .Some(parse_snapshots(old.replace("\r\n", "\n").replace("\r", "\n"), file)?) } catch { Issue { .. } => .None }
+        if parsed is .Some(known) {
+            state = known
+            header = old[0..old.find("\n") ?? old.len()].trim().clone()
+        } else if external { fail update_problem("invalid snapshot data in $file") }
+    }
+    let used = Map.new<str, str>()
+    // The projects of a file all compared with what is on the disk.
+    let stored = state.entries.clone()
+    for use_ in found.uses {
+        if use_.key.is_empty() { continue }
+        let known = stored.contains(use_.key)
+        let before = stored.get_cloned(use_.key) ?? ""
+        let value = if use_.same && known { before.clone() } else { use_.value.clone() }
+        if used.get_cloned(use_.key) is .Some(other) {
+            if other != value { fail update_problem("two different values for the snapshot ${use_.key}") }
+            continue
+        }
+        used.insert(use_.key.clone(), value.clone())
+        if !known { total.written += 1 } else if before != value { total.updated += 1 }
+        state.entries.insert(use_.key.clone(), value)
+    }
+    if complete {
+        let gone: Vec<str> = []
+        for key in state.entries.keys_view() { if !used.contains(key) { gone.push(key.clone()) } }
+        for key in gone { let _ = state.entries.remove(key) }
+        total.removed = gone.len()
+    }
+    let stale = total.written + total.updated + total.removed > 0
+    let changed: Vec<str> = []
+    // Everything that can fail without touching the disk comes first.
+    let source = if inline { std.sys.Fs.read_text(path) ?? fail update_problem("cannot read the test file") } else { "" }
+    let edited = if inline { edit_inline(source, path, found.uses, mut total)? } else { "" }
+    if edited != source {
+        save(std.sys.Fs.resolve(path)?, edited)?
+        changed.push(path.clone())
+    }
+    if stale {
+        let target = std.sys.Fs.resolve(file)?
+        try { if state.entries.is_empty() { std.sys.Fs.remove(target)? } else { save(target, state.print(header))? } } catch {
+            e => { if edited != source { save(std.sys.Fs.resolve(path)?, source)? }; fail e },
+        }
+        changed.push(file)
+    }
+    counts.written += total.written
+    counts.updated += total.updated
+    counts.removed += total.removed
+    changed
+}
+
+test "snapshot files keep the order and the escapes of the runners" {
+    let state = SnapshotState {}
+    for key in ["b 10", "b 2", "B 1", "a-b 1", "a b 1", "`$${x}\\ 1", "ä 1"] { state.entries.insert(key.clone(), "\n$key\n") }
+    let text = state.print("// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html")
+    let again = parse_snapshots(text, "f")?
+    assert again.entries.len() == 7 && again.entries.get_cloned("`$${x}\\ 1") == .Some("\n`$${x}\\ 1\n")
+    assert (text.find("b 2") ?? 0) < (text.find("b 10") ?? 0)
+}
+
+test "inline snapshots change only their own literal" {
+    let source = "\texpect(a) // toMatchInlineSnapshot()\n\t\t.toMatchInlineSnapshot<A<B>>(/* x */)\nexpect('.toMatchInlineSnapshot()').toMatchInlineSnapshot({ a: f(1, 2) }, 'old',)\n"
+    let calls = snapshot_calls(source, "a.test.ts")?
+    assert calls.len() == 2 && calls[0].args.is_empty() && calls[1].args.len() == 2 && calls[1].args[1].literal
+    let digest = source_digest(source)
+    let uses: Vec<SnapshotUse> = [
+        SnapshotUse { site: "${calls[0].at}:$digest:a.test.ts", value: "\n{\n\n  `\n}\n" },
+        SnapshotUse { site: "${calls[1].at}:$digest:a.test.ts", value: "1", props: true },
+    ]
+    let counts = SnapshotCounts {}
+    let edited = edit_inline(source, "a.test.ts", uses, mut counts)?
+    assert edited == "\texpect(a) // toMatchInlineSnapshot()\n\t\t.toMatchInlineSnapshot<A<B>>(/* x */`\n\t\t\t{\n\n\t\t\t  \\`\n\t\t\t}\n\t\t`)\nexpect('.toMatchInlineSnapshot()').toMatchInlineSnapshot({ a: f(1, 2) }, `1`,)\n"
+    assert counts.written == 1 && counts.updated == 1
+    uses.push(SnapshotUse { site: uses[1].site.clone(), value: "2", props: true })
+    assert try { let _ = edit_inline(source, "a.test.ts", uses, mut counts)?; false } catch { Issue { .. } => true }
+}

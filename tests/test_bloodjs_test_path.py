@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
@@ -163,7 +164,7 @@ class TestPath(unittest.TestCase):
     def test_matchers_keep_their_rules_and_failures(self):
         data = self.run_source(MATCHERS, 1)
         self.assertEqual((data["passed"], data["failed"]), (2, 19), data)
-        self.assertEqual([e.split(" > fails ", 1)[1] for e in data["errors"]], FAILURES)
+        self.assertEqual([re.split(r"\n(?:- Expected\n|    at )", e.split(" > fails ", 1)[1])[0] for e in data["errors"]], FAILURES)
 
     def test_an_extended_matcher_replaces_the_built_in_one(self):
         data = self.run_source(CUSTOM)
