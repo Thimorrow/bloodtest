@@ -907,7 +907,7 @@ func bt_bundle_script(entry *C.char, compiled *C.int, shared *C.uintptr_t, selec
 // JavaScript Error.stack untouched.
 //
 //export bt_locate
-func bt_locate(entry, text *C.char) *C.char {
+func bt_locate(entry, text *C.char, bun, async C.int) *C.char {
 	var b *bundle
 	if entry != nil {
 		if found, ok := bundles.Load(C.GoString(entry)); ok {
@@ -916,8 +916,9 @@ func bt_locate(entry, text *C.char) *C.char {
 			b = &script
 		}
 	}
-	return C.CString(locateFailures(b, C.GoString(text)))
+	return C.CString(locateFailures(b, C.GoString(text), bun != 0, async != 0))
 }
 
-// The code starts on this line of the function that JavaScriptCore reports.
+// JavaScriptCore counts this many lines before the code: two of its own
+// function header and one of the wrapper in jsc.c.
 const bundleLineOffset = 3

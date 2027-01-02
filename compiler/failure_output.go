@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 
 	"github.com/evanw/esbuild/pkg/api"
 )
@@ -155,16 +156,107 @@ func splitLocation(location string) (string, int, int) {
 	}
 	line, _ := strconv.Atoi(location[start+1 : end])
 	column, _ := strconv.Atoi(location[end+1:])
-	return location[:start], line - bundleLineOffset + 1, column
+	return location[:start], line - bundleLineOffset, column
+}
+
+// The module loader can reprint or reorder what esbuild mapped.
+type modulePosition struct {
+	*sourcePositions
+	ran, mapped string
+}
+
+// tokens drops what a printer may change and keeps the offset of every byte.
+func tokens(code string) (string, []int) {
+	out, at := make([]byte, 0, len(code)), make([]int, 0, len(code))
+	for i := 0; i < len(code); i++ {
+		if strings.IndexByte(" \t\r\n;", code[i]) < 0 {
+			out, at = append(out, code[i]), append(at, i)
+		}
+	}
+	return string(out), at
+}
+
+func utf16Len(s string) int { return len(utf16.Encode([]rune(s))) }
+
+// Find the statement that ran in the mapped code. An ambiguous or rewritten
+// one has no position, which is better than a wrong one.
+func (m *modulePosition) lookup(line, column int) string {
+	if m == nil {
+		return ""
+	}
+	start := 0
+	for ; line > 0; line-- { // The wrapper of jsc.c is line zero.
+		next := strings.IndexByte(m.ran[start:], '\n')
+		if next < 0 {
+			return ""
+		}
+		start += next + 1
+	}
+	text, _, _ := strings.Cut(m.ran[start:], "\n")
+	offset, units := 0, 1
+	for i, r := range text {
+		if offset = i; units >= column {
+			break
+		}
+		units += utf16.RuneLen(r)
+	}
+	statement, _ := tokens(text)
+	skipped := 0
+	// An arrow function without braces gains a return statement.
+	if rest, ok := strings.CutPrefix(statement, "return"); ok {
+		statement, skipped = rest, len("return")
+	}
+	before, _ := tokens(text[:offset])
+	target := len(before) - skipped
+	ran, _ := tokens(m.ran)
+	mapped, at := tokens(m.mapped)
+	if statement == "" || target < 0 || strings.Count(ran, statement) != strings.Count(mapped, statement) {
+		return ""
+	}
+	head, _ := tokens(m.ran[:start])
+	from := 0
+	for n := strings.Count(ran[:len(head)+skipped], statement); ; n-- {
+		next := strings.Index(mapped[from:], statement)
+		if next < 0 {
+			return ""
+		}
+		from += next
+		if n == 0 {
+			break
+		}
+		from += len(statement)
+	}
+	if from+target >= len(at) {
+		return ""
+	}
+	code := m.mapped[:at[from+target]]
+	return m.sourcePositions.lookup(strings.Count(code, "\n")+1, utf16Len(code[strings.LastIndexByte(code, '\n')+1:])+1)
+}
+
+// The code that ran, in the wrapper of jsc.c and after its two later passes.
+func executedModule(code string, bun, async bool) string {
+	code = "return function(module,exports,require){\n" + code + "\n}"
+	if bun {
+		if out := bunFactories.get("", code); out.code != "" {
+			code = out.code
+		}
+	}
+	if async && strings.Contains(code, "async") {
+		if out := asyncFactories.get("", code); out.ok {
+			code = out.code
+		}
+	}
+	return code
 }
 
 // Use the compiler's own input, never open a path supplied by Error.stack.
-func modulePositions(path string) *sourcePositions {
+func modulePositions(path string, bun, async bool) *modulePosition {
 	compiled.mu.Lock()
 	var src string
-	for key := range compiled.values {
+	var built func() result
+	for key, value := range compiled.values {
 		if key.path == path {
-			src = key.input
+			src, built = key.input, value
 			break
 		}
 	}
@@ -196,10 +288,10 @@ func modulePositions(path string) *sourcePositions {
 	if strings.HasPrefix(out.code, strictPrologue) {
 		m.prologue = len(strictPrologue)
 	}
-	return m
+	return &modulePosition{m, executedModule(built().code, bun, async), out.code[:at]}
 }
 
-func locateFailures(b *bundle, report string) string {
+func locateFailures(b *bundle, report string, bun, async bool) string {
 	type row map[string]json.RawMessage
 	var rows []row
 	group := strings.HasPrefix(report, "[")
@@ -213,7 +305,7 @@ func locateFailures(b *bundle, report string) string {
 			return report
 		}
 	}
-	modules := map[string]*sourcePositions{}
+	modules := map[string]*modulePosition{}
 	for _, r := range rows {
 		var errors, stacks []string
 		if json.Unmarshal(r["errors"], &errors) != nil || json.Unmarshal(r["stacks"], &stacks) != nil {
@@ -239,7 +331,7 @@ func locateFailures(b *bundle, report string) string {
 				} else {
 					path, line, column := splitLocation(location)
 					if _, ok := modules[path]; !ok {
-						modules[path] = modulePositions(path)
+						modules[path] = modulePositions(path, bun, async)
 					}
 					original = modules[path].lookup(line, column)
 				}

@@ -1153,9 +1153,10 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   const rstestSettings = links.rstest;
   const settings = links.vitest;
   const testIds = links.testIds;
+  const coverage = links.coverage;
   const host = links.host;
   const update = links.update;
-  if (settings || selectedFramework || testIds || update) links = links.links;
+  if (settings || selectedFramework || testIds || update || coverage) links = links.links;
   // Only the module loader prefixes the entry with a virtual setup module.
   const setupPrefix = "bloodtest:setup:";
   let testPath = (settings || jestSettings || rstestSettings) && entryPath.startsWith(setupPrefix)
@@ -1201,6 +1202,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       new WeakMap(), (error) => error, [], !jest,
     )).match(method, match.x, args, "", { currentTestName: activeName });
   });
+  if (coverage) report.counts = globalThis.__bloodtest_coverage__ = [];
   let pending;
   let acceptingAssertions = false;
   function expect(x) {

@@ -72,13 +72,21 @@ test("async", async () => await later());
                 frames = sync.split("\n    at ")[1:]
                 self.assertTrue(frames[0].startswith(f"boom ({lib}:7:"), sync)
                 self.assertIn(f"{self.path}:6:", frames[1])
-                self.assertIn(f"    at later ({lib}:11:", later)
+                self.assertIn(f"    at later ({lib}:12:", later)
                 self.assertIn("Error: after await", later)
                 self.assertIn("> 7 |   throw new Error(message);", terminal)
                 self.assertIn("  5 | export function boom", terminal)
-                self.assertIn("  9 | export async function later", terminal)
-                self.assertIn('> 11 |   throw new Error("after await");', terminal)
+                self.assertIn("  10 | export async function later", terminal)
+                self.assertIn('> 12 |   throw new Error("after await");', terminal)
                 self.assertIn("^", terminal)
+
+        # Counters must not move a position.
+        for engine in ENGINES:
+            with self.subTest(engine=engine, coverage=True):
+                sync, later = json.loads(self.cli(engine, "--coverage", "--json").stdout)["errors"]
+                self.assertIn(f"    at boom ({lib}:7:", sync)
+                self.assertIn(f"{self.path}:6:", sync)
+                self.assertIn(f"    at later ({lib}:12:", later)
 
         # A dynamic import takes the separate module loader, not the bundle.
         self.path.write_text("""import { test } from "bun:test";
@@ -90,6 +98,34 @@ test("dynamic", async () => {
         (error,), _ = self.failures("--native", 1)
         self.assertIn(f"    at boom ({lib}:7:", error)
         self.assertIn(f"{self.path}:4:", error)
+
+    def test_rewritten_modules_keep_exact_positions(self):
+        (self.root / "lib.ts").write_text("export const value: number = 1;\n")
+        body = """
+type Row = {
+  id: number;
+};
+const load = () => import("./lib");
+const same = (row: Row) => { expect(row.id).toBe(0); };
+test("first", async () => {
+  await load(); const ä = "ä"; expect(ä + 1).toBe(2);
+});
+test("second", () => expect(
+  3).toBe(4));
+test("third", () => same({ id: 5 }));
+const before = 1;
+"""
+        # A mock is hoisted, an import() reprints the module.
+        mock = 'vi.mock("./lib", () => ({ value: 2 }));\n'
+        for source in ('import { test, expect } from "bun:test";\n' + body,
+                       'import { test, expect, vi } from "vitest";\n' + body + mock):
+            self.path.write_text(source)
+            with self.subTest(source=source):
+                first, second, third = self.failures("--native", 3)[0]
+                self.assertRegex(first, rf"at {self.path}:9:\d+$")
+                self.assertRegex(second, rf"at {self.path}:1[12]:\d+$")
+                self.assertIn(f"at same ({self.path}:7:", third)
+                self.assertRegex(third, rf"at {self.path}:13:\d+$")
 
     def test_comparisons_and_limits(self):
         self.path.write_text("""import { test, expect } from "bun:test";

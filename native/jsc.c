@@ -1764,7 +1764,7 @@ static int64_t settle(File *f) {
     f->starting = start_task(release, f);
   }
   if (result > 0 && f->text && !strstr(f->text, "\"failed\":0")) {
-    char *url = f->bundled ? path_of(f) : NULL, *text = bt_locate(url, f->text);
+    char *url = f->bundled ? path_of(f) : NULL, *text = bt_locate(url, f->text, f->bun_modules, f->async_hooks);
     free(url);
     free(f->text);
     f->text = text;

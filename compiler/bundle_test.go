@@ -120,8 +120,8 @@ func TestUncachedBundleSources(t *testing.T) {
 		if !ok {
 			t.Fatal("missing throw")
 		}
-		report := fmt.Sprintf("%s:%d:8", name, strings.Count(before, "\n")+bundleLineOffset)
-		if location := got.locate(name, report); !strings.HasPrefix(location, lib+":") || location != want.locate(name, report) {
+		report := fmt.Sprintf("%s:%d:8", name, strings.Count(before, "\n")+1+bundleLineOffset)
+		if location := got.locate(name, report); !strings.HasPrefix(location, lib+":1:26") || location != want.locate(name, report) {
 			t.Errorf("entry %d: wrong location %q", i, location)
 		}
 	}
