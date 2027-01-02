@@ -186,6 +186,14 @@ Every file runs if a configuration file, package manifest or lockfile changed, i
 
 `bloodtest --update` (`-u`) writes missing and changed Jest and Vitest snapshots, in `.snap` files and inline, with `--native`, `--blood` and `--hybrid`. It removes obsolete entries only from files whose tests all ran and passed. Values an engine cannot print exactly are refused. Without the flag, a missing snapshot fails. See the limits for [Vitest](docs/vitest.md) and [Jest](docs/jest.md).
 
+### Read a failure
+
+A failed comparison prints a diff of the expected and received value, then the stack with positions in the original TypeScript or JavaScript files and a source excerpt. The report of `--json` has the same diff and stack without the excerpt. A frame without a certain original position is left out. `error.stack` itself stays as the engine wrote it. Set `NO_COLOR=1` to turn colors off.
+
+### Measure coverage
+
+`bloodtest --coverage` prints line coverage per source file and writes `coverage/lcov.info`, with `--native`, `--blood` and `--hybrid`. All three count the same lines: those where a statement starts. Other tools count differently, so their percentages are not comparable. Files that no test loads are not listed, and there is no branch or function coverage yet. Coverage slows a run down. It needs isolated files and does not combine with `--watch` or `--project`.
+
 ### Diagnose a project
 
 Run `bloodtest doctor [path]` (or add `--json` for `"schema_version": 1` output) to inspect a project's configuration, discovered test files and predicted engine selection without running any tests. As in a real run, a Vitest configuration is executed if it cannot be read statically. Global setups are not. Output separates observed facts (config files, syntax errors, test commands) from predictions (supported options, incompatible setup, unknowns and recommended command). Malformed configurations exit nonzero.

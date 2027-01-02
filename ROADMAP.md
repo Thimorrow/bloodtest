@@ -70,9 +70,11 @@ separate [failure controls](benchmarks/public/real/controls.jsonl) and
 
 ## P2 · Improve daily use
 
-- [ ] Start with readable assertion diffs, source-mapped TypeScript stacks and interactive watch controls. Verify terminal output, non-interactive logs and JSON on the same failures.
+- [x] Show readable assertion diffs and source-mapped TypeScript stacks in the terminal, in logs and in JSON.
+- [ ] Add interactive watch controls.
 - [x] Add explicit updates for inline and file snapshots.
-- [ ] Add coverage with LCOV and HTML output. Compare changes and covered lines against reference fixtures. Keep coverage overhead out of ordinary timings.
+- [x] Add line coverage with LCOV output.
+- [ ] Add HTML output, branch and function coverage, thresholds and files that no test loads.
 - [x] Reuse JSON reports for GitHub annotations and VS Code / Cursor test discovery and reruns.
 - [ ] Give `--project` runs structured `failures`. Publish the editor extension. Detect flaky outcomes through explicit repeated runs while preserving the original failure.
 
