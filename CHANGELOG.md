@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- On Linux, a watch run of BloodJS no longer takes an edit made right before its start for one made during the run.
+
 ## 0.4.0
 
 - BloodJS translates functions that are called again or contain loops to register instructions instead of walking their syntax tree. Calls of frequent built-in functions find their implementation with one lookup, and loops that build or scan long texts no longer copy them. With `--blood` on macOS ARM64 (Apple M5, a new process per run, isolated files), javascript-algorithms takes 366 instead of 888 ms and Zod 3.23.8 41 instead of 64 ms. The retired instructions fell by 60% and 51%, and the peak memory from 295 to 73 MB and from 155 to 105 MB. Test outcomes stayed the same.

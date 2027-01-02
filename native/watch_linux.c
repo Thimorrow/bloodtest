@@ -249,11 +249,15 @@ static uint64_t last_tick(void) {
 }
 
 // A time that no earlier write to a file has reached and every later one has.
-// Linux gives files the time of the last clock tick, so wait for the next one.
+// Linux gives most files the time of the last clock tick, but the exact time if
+// somebody looked at them before. So wait for a tick after the exact time.
 // Ticks are at most 10 ms apart.
 uint64_t bt_file_clock(void) {
-  uint64_t start = last_tick(), now;
-  while ((now = last_tick()) == start) {
+  struct timespec exact;
+  clock_gettime(CLOCK_REALTIME, &exact);
+  uint64_t start = (uint64_t)exact.tv_sec * 1000000000 + (uint64_t)exact.tv_nsec;
+  uint64_t now;
+  while ((now = last_tick()) <= start) {
     struct timespec delay = {0, 200000};
     nanosleep(&delay, NULL);
   }
