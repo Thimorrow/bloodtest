@@ -8,6 +8,7 @@ pub struct LineCounts { file: str, lines: Vec<u64>, hits: Vec<u64> }
 struct Probes {
     enabled: bool = false,
     lines: Vec<u64> = [],
+    places: Vec<u64> = [],
     edits: Vec<(u64, str)> = [],
     starts: Vec<u64> = [],
 }
@@ -15,13 +16,15 @@ struct Probes {
 fn Probes.begin(mut probes: Probes, token: Token, prefix: str = "", suffix: str = ";") {
     let slot = probes.lines.len()
     probes.lines.push(token.line)
-    probes.edits.push((token.start, "${prefix}__bloodtest_hits__()[$slot]++$suffix"))
+    probes.places.push(token.start)
+    // The text of a function can run in another realm, without the counters.
+    probes.edits.push((token.start, "${prefix}typeof __bloodtest_hits__==\"function\"&&__bloodtest_hits__()[$slot]++$suffix"))
 }
 
 // Instrument before lowering TS or JSX. A probe never adds a line, and no
 // text inside a comment, string or template is rewritten. Unsupported syntax
 // still goes to the usual compiler for evaluation or diagnostics.
-pub fn instrument(path: str, move source: str, native: bool = false) -> str needs { std.sys.Fs } {
+pub fn instrument(path: str, move source: str) -> str needs { std.sys.Fs } {
     let typed = ts_extension(path) || path.ends_with(".cts")
     if !typed && !jsx_source(path) && !path.ends_with(".js") && !path.ends_with(".mjs") && !path.ends_with(".cjs") { return source }
     let root = std.sys.Fs.resolve(".") ?? return source
@@ -34,8 +37,21 @@ pub fn instrument(path: str, move source: str, native: bool = false) -> str need
     for marker in [".test.", ".spec.", "_test.", "_spec.", ".snap.", ".generated.", ".gen.", ".min.", ".d."] {
         if name.contains(marker) { return source }
     }
-    let edits = try { coverage_edits(path, source, typed)? } catch { Issue { .. } => return source }
+    let (body, inner) = split_map(source)
+    let edits = try { coverage_edits(path, body, typed)? } catch { Issue { .. } => return source }
     if edits.lines.is_empty() { return source }
+    if !inner.lines.is_empty() {
+        // Count the lines of the file, not of what Babel made of it.
+        let at = 0u64
+        let line = 1u64
+        let col = 0u64
+        for i in 0..edits.lines.len() {
+            if edits.places[i] < at { return source }
+            advance_line_col(body, at, edits.places[i], body.len(), mut line, mut col)
+            at = edits.places[i]
+            edits.lines[i] = if inner.find(line, col) is .Some(place) { place.line } else { 0 }
+        }
+    }
     let id = "__bloodtest_hits__"
     while source.contains(id) { id.push("_") }
     let zeros = Vec.filled<u64>(edits.lines.len(), 0)
@@ -47,22 +63,16 @@ pub fn instrument(path: str, move source: str, native: bool = false) -> str need
     let out = ""
     let pos = 0u64
     for edit in mut edits.edits {
-        if edit.0 < pos || edit.0 > source.len() { return source }
-        out.push(source[pos..edit.0])
+        if edit.0 < pos || edit.0 > body.len() { return source }
+        out.push(body[pos..edit.0])
         if edit.1.is_empty() { edit.1 = header.clone() }
         else if id != "__bloodtest_hits__" { edit.1 = edit.1.replace("__bloodtest_hits__", id) }
         out.push(edit.1)
         pos = edit.0
     }
-    out.push(source[pos..source.len()])
-    let mappings = coverage_mappings(source, edits.starts, edits.edits)
-    if native {
-        let map = "{\"version\":3,\"sources\":[${std.json.encode(path)}],\"names\":[],\"mappings\":\"$mappings\"}"
-        out.push("\n//# sourceMappingURL=data:application/json;base64,${std.enc.base64_str(map, .Standard)}")
-    } else {
-        out.push(LINE_MAP)
-        out.push(mappings)
-    }
+    out.push(body[pos..body.len()])
+    out.push(LINE_MAP)
+    out.push(edit_mappings(body, edits.starts, edits.edits, inner))
     out
 }
 
@@ -92,15 +102,17 @@ fn Parser.cover_statement(mut p: Parser, start: u64) {
     p.probes.begin(p.tokens[start])
 }
 
-// Map original token starts, including those after an inline counter. Use
+// Map original token starts, including those after an inserted text. Use
 // UTF-16 columns, matching both esbuild and the interpreter's place_calls.
-priv fn coverage_mappings(source: str, starts: Vec<u64>, edits: Vec<(u64, str)>) -> str {
+// The source can itself have a map to the file.
+fn edit_mappings(source: str, starts: Vec<u64>, edits: Vec<(u64, str)>, inner: LineMap) -> str {
     let out = ""
     let pos = if source.starts_with("\u{feff}") { 3u64 } else { 0u64 }
     let line = 1u64
     let col = 0u64
     let last_line = 1u64
-    let last_col = 0u64
+    let from_line = 1u64
+    let from_col = 1u64
     let generated = 0u64
     let offset = 0u64
     let edit = 0u64
@@ -118,18 +130,21 @@ priv fn coverage_mappings(source: str, starts: Vec<u64>, edits: Vec<(u64, str)>)
         let before = line
         advance_line_col(source, pos, start, source.len(), mut line, mut col)
         if line != before { offset = 0 }
+        pos = start
+        let place = Segment { from: 0, line, column: col + 1 }
+        if !inner.lines.is_empty() { place = inner.find(line, col) ?? continue }
         if line != last_line {
             out.push(std.text.repeat(";", line - last_line))
             generated = 0
         } else if !out.is_empty() { out.push(",") }
         vlq(mut out, (col + offset - generated).to_i64())
         out.push("A")
-        vlq(mut out, (line - last_line).to_i64())
-        vlq(mut out, col.to_i64() - last_col.to_i64())
+        vlq(mut out, place.line.to_i64() - from_line.to_i64())
+        vlq(mut out, place.column.to_i64() - from_col.to_i64())
         generated = col + offset
-        last_col = col
         last_line = line
-        pos = start
+        from_line = place.line
+        from_col = place.column
     }
     out
 }

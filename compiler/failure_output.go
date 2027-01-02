@@ -133,6 +133,10 @@ func (b *bundle) sourceMap() positions {
 			if _, ok := b.Probes[path]; !ok && !slices.Contains(b.sources, strings.TrimPrefix(path, "/")) {
 				path = ""
 			}
+			// A new empty line moves positions, but compiles to the same code.
+			if now := readStamp(path); b.start.IsZero() && now.text != b.Probes[path] || !b.start.IsZero() && now.changed.After(b.start) {
+				path = ""
+			}
 			m.Sources[i] = path
 		}
 		if code, strict := bytes.CutPrefix(b.code, []byte(strictPrologue)); bytes.Equal(anyEntry(code), anyEntry(mapped)) {

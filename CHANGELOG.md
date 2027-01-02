@@ -7,7 +7,7 @@
 - Failed comparisons print a diff of the expected and received value. Stacks point to the original TypeScript and JavaScript positions with `--native`, `--blood` and `--hybrid`, and the terminal shows the lines around the first one. Long diffs are cut.
 - `--coverage` prints line coverage and writes `coverage/lcov.info` with `--native`, `--blood` and `--hybrid`. The report has the totals and the uncovered lines under `coverage`.
 - In GitHub Actions, failures appear as annotations at their line. Set `BLOODTEST_ANNOTATIONS=0` to turn this off.
-- A [VS Code and Cursor extension](editors/vscode/README.md) lists tests in the editor, runs all, one or only the affected ones, and shows failures at their line. Install it from source.
+- A [VS Code and Cursor extension](editors/vscode/README.md) lists tests in the editor, runs all, one or only the affected ones, and shows failures at their line. It is in the Visual Studio Marketplace. For Cursor, install it from source.
 
 ## 0.4.0
 

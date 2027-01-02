@@ -199,6 +199,19 @@ class SnapshotUpdate(unittest.TestCase):
             self.check(engine, "-u", passed=1)
             self.assertEqual(self.text(SNAP), baseline("vitest", [("a 1", "1")]))
 
+    def test_updates_keep_the_columns_of_a_failure(self):
+        line = "{ expect('ä').toMatchInlineSnapshot(`\"ä\"`); throw Error('x'); }"
+        self.write("check.ts", "import { expect } from 'vitest';\nexport const check = () => " + line + ";\n")
+        self.write("case.test.ts", IMPORTS["vitest"] + "import { check } from './check';\n"
+                   "test('a', () => " + line + ");\ntest('b', () => check());\n")
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                plain = self.check(engine, passed=0, failed=2)
+                self.assertIn("case.test.ts:3:", plain[0])
+                self.assertIn("check.ts:2:", plain[1])
+                self.assertEqual(self.check(engine, "-u", passed=0, failed=2), plain)
+                self.assertEqual(self.check(engine, "-u", "--coverage", passed=0, failed=2), plain)
+
     def test_updates_read_back_what_they_wrote(self):
         self.write("text.txt", "obj.toMatchInlineSnapshot()\n")
         body = ("import text from './text.txt' with { type: 'text' };\n"

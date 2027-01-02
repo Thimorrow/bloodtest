@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Files built together share their module checks. Each must still get the code,
@@ -130,7 +131,8 @@ func TestUncachedBundleSources(t *testing.T) {
 	stale := buildBundles(entries[:1])[entry]
 	before, _, _ := strings.Cut(string(stale.code), "throw new Error")
 	report := fmt.Sprintf("%s:%d:8", entry, strings.Count(before, "\n")+1+bundleLineOffset)
-	for _, source := range []string{"console.log('new');\nexport function fail() { throw new Error('marker') }", "export function fail() {}"} {
+	time.Sleep(20 * time.Millisecond) // Linux timestamps can lag by a clock tick.
+	for _, source := range []string{"\nexport function fail() { throw new Error('marker') }", "console.log('new');\nexport function fail() { throw new Error('marker') }", "export function fail() {}"} {
 		writeFixture(t, lib, source)
 		stale.positions = nil
 		if location := stale.locate(entry, report); location != "" {

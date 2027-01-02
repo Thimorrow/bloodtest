@@ -182,11 +182,12 @@ class JsonReport(unittest.TestCase):
             for mode in ("--native", "--blood"):
                 with self.subTest(name=name, mode=mode):
                     report = self.report(mode, *framework, "--test-ids", path)
-                    failure = report["failures"][0]
-                    self.assertEqual(failure["titles"], titles, report)
-                    self.assertEqual(failure["id"], f"{path} > " + " > ".join(titles))
-                    self.assertIn(failure["id"], [t["id"] for t in report["tests"] if t["status"] == "failed"])
-                    self.assertFalse(failure["message"].startswith("a > b"), failure)
+                    self.assertEqual(len(report["failures"]), 2 if name == "ava hook" else 1, report)
+                    for failure in report["failures"]:
+                        self.assertEqual(failure["titles"], titles, report)
+                        self.assertEqual(failure["id"], f"{path} > " + " > ".join(titles))
+                        self.assertIn(failure["id"], [t["id"] for t in report["tests"] if t["status"] == "failed"])
+                        self.assertFalse(failure["message"].startswith("a > b"), failure)
 
     def test_hooks_of_a_suite_or_file_have_no_test(self):
         boom = '() => { throw new Error("no"); }'

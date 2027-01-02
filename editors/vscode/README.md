@@ -6,15 +6,17 @@ a suite or a single test. **Bloodtest: Run Affected Tests** runs
 Git HEAD. Failures show the CLI message, including any expected/received diff,
 at the reported location or the test declaration.
 
-## Install from source
+## Install
 
-From the repository root, with Node.js and npm installed, run
+In VS Code, search for Bloodtest in the Extensions view or run
+`code --install-extension thimorrow.bloodtest`.
+
+Cursor uses another registry, so build the extension there. From the repository
+root, with Node.js and npm installed, run
 
 ```sh
 cd editors/vscode
 npx @vscode/vsce package
-code --install-extension bloodtest-0.1.0.vsix
-# Or, for Cursor
 cursor --install-extension bloodtest-0.1.0.vsix
 ```
 

@@ -177,6 +177,35 @@ test("cycle", () => expect([sum, own]).toEqual([22, 7]));
                 self.assertEqual([(f["file"], f["lines_found"], f["uncovered"]) for f in result["coverage"]["files"]],
                                  [("a.js", 2, []), ("b.js", 1, []), ("own.js", 3, [])])
 
+    def test_serialized_functions_run_without_counters(self):
+        self.write("twice.js", "// __bloodtest_hits__\nexport function twice(x) {\n  return [x].map(n => n * 2)[0];\n}\n")
+        self.write("twice.test.js", """import {test, expect} from 'bun:test';
+import {twice} from './twice.js';
+test("twice", () => expect([twice(1), new Function("return " + twice)()(2)]).toEqual([2, 4]));
+""")
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                result = json.loads(self.cli(engine, "--coverage", "--json", "twice.test.js").stdout)
+                self.assertEqual(result["coverage"]["files"], [{"file": "twice.js", "lines_found": 1, "lines_hit": 1, "uncovered": []}])
+
+    def test_lines_before_babel(self):
+        # A stand-in for @babel/core that adds two lines and maps the others.
+        self.write("node_modules/@babel/core/package.json", '{"name": "@babel/core", "main": "index.js"}')
+        self.write("node_modules/@babel/core/index.js", """
+exports.loadPartialConfigSync = options => ({ options: { ...options, presets: [],
+  plugins: [{ value: 0, file: { resolved: options.root + "/plugin.js" } }] } });
+exports.transformSync = code => ({ code: "void 0;\\n\\n" + code,
+  map: { mappings: ";;AAAA" + ";AACA".repeat(code.split("\\n").length - 1) } });
+""")
+        self.write("babel.config.js", "module.exports = { plugins: ['./plugin.js'] };")
+        self.write("package.json", '{"scripts": {"test": "jest"}, "jest": {"testMatch": ["**/lib.test.js"]}}')
+        self.write("lib.js", "exports.value = x => {\n  if (x) return 1;\n  return 2;\n};\nexports.boom = () => { throw Error('x'); };\n")
+        self.write("lib.test.js", "test('a', () => { expect(require('./lib').value(0)).toBe(2); });\ntest('b', () => require('./lib').boom());\n")
+        result = json.loads(self.cli("--project", "--coverage", "--json", status=1).stdout)
+        self.assertEqual(result["coverage"]["files"], [{"file": "lib.js", "lines_found": 4, "lines_hit": 4, "uncovered": []}], result)
+        self.assertIn("DA:1,2\nDA:2,1\nDA:3,1\nDA:5,2\n", self.lcov.read_text())
+        self.assertIn(f"{self.root}/lib.js:5:", result["errors"][0])
+
     def test_blood_computed_import(self):
         self.write("late.mjs", "export const number = 9;")
         self.write("late.test.mjs", """import {test, expect} from 'vitest';

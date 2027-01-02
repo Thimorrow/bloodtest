@@ -10,7 +10,7 @@
 | 256 small files | 10 / 20 | 123 / 35 | 23 / 23 |
 | Zod 3.23.8 | 63 / 63 | 220 / 57 | 82 / 50 |
 
-JavaScript Algorithms is left out, because one of its files failed under BloodJS: loading `pngjs` required an extra option. Zod used more memory under BloodJS. Other load on the VM affected the results. Zod's 95th percentile reached 131 ms under BloodJS and 118 ms under default Bun. In six separate compute workloads BloodJS took roughly 1.5 to 13 times as long as Bun.
+JavaScript Algorithms is left out, because one of its files failed under BloodJS: loading `pngjs` required an extra option. Zod used more memory under BloodJS. Other load on the VM affected the results. Zod's 95th percentile reached 131 ms under BloodJS and 118 ms under default Bun. BloodJS is an interpreter, so tests that mostly compute can take longer than under Bun.
 
 ## Existing projects
 
