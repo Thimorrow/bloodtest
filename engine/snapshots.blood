@@ -1,8 +1,9 @@
 namespace bloodjs
 
 // Compare Vitest and Jest snapshots that already exist. A .snap file is data:
-// accept only the literal assignments the runners write, never evaluate it,
-// and never write one. Unsupported values fail instead of printing a guess.
+// accept only the literal assignments the runners write, and never evaluate it.
+// Unsupported values fail instead of printing a guess. With --update, collect
+// what snapshot_update.blood writes after the file.
 struct SnapshotState {
     // The running test, with its suites joined by " > ".
     title: str = "",
@@ -11,6 +12,10 @@ struct SnapshotState {
     jest: bool = false,
     entries: Map<str, str> = Map.new(),
     counts: Map<str, u64> = Map.new(),
+    update: bool = false,
+    // A title contains the separator, so keys for Jest are ambiguous.
+    split: bool = false,
+    found: SnapshotUses = SnapshotUses {},
 }
 
 fn snapshot_matcher(name: str) -> bool {
@@ -91,11 +96,16 @@ priv fn Machine.load_snapshots(mut vm: Machine, p: Program, line: u64) needs { s
         else if !vm.snapshots.entry.is_empty() { vm.snapshots.entry.clone() }
         else { vm.with_program(p, 0) { root => root.entry_path.clone() } }
     if entry_path.is_empty() { fail Issue { line, message: "Snapshots require a test file" } }
-    let end = entry_path.rfind("/") ?? std.u64.MAX
-    let start = if end == std.u64.MAX { 0u64 } else { end + 1 }
-    let file = "${entry_path[0..start]}__snapshots__/${entry_path[start..entry_path.len()]}.snap"
+    let file = snapshot_file(entry_path)
     let missing = try { let _ = std.sys.Fs.stat(file)?; false } catch { std.sys.IoError { .. } => true }
-    if missing { fail Issue { line, message: "Missing snapshot file $file. BloodJS compares snapshots and never writes them", thrown: true } }
+    if missing && vm.snapshots.update {
+        if !vm.vitest && !vm.jest_runner(p) { fail unknown_runner(line) }
+        vm.snapshots.entry = entry_path
+        vm.snapshots.file = file
+        vm.snapshots.jest = !vm.vitest
+        return
+    }
+    if missing { fail Issue { line, message: "Missing snapshot file $file. Run with --update to write it", thrown: true } }
     let text = try { std.sys.Fs.read_regular_bounded(file, 8388608)?.to_str()? } catch {
         _ => fail Issue { line, message: "Cannot read snapshot file $file" },
     }
@@ -105,7 +115,19 @@ priv fn Machine.load_snapshots(mut vm: Machine, p: Program, line: u64) needs { s
     state.title = vm.snapshots.title.clone()
     state.entry = entry_path
     state.counts = std.mem.take(mut vm.snapshots.counts)
+    state.update = vm.snapshots.update
+    state.split = vm.snapshots.split
+    state.found = std.mem.take(mut vm.snapshots.found)
     vm.snapshots = state
+}
+
+priv fn Machine.jest_runner(vm: Machine, p: Program) -> bool {
+    vm.with_program(p, 0) { root => root.jest_globals || root.modules.any({ m => m.imports.any({ imp => imp.source == "@jest/globals" }) }) }
+}
+
+// Jest and Vitest disagree on files and errors, and plain globals name neither.
+priv fn unknown_runner(line: u64) -> Issue {
+    Issue { line, message: "--update cannot tell whether this snapshot belongs to Vitest or Jest. Import expect from vitest or @jest/globals, or select --framework", thrown: true }
 }
 
 priv fn unsupported_snapshot(what: str, line: u64) -> Issue {
@@ -127,7 +149,7 @@ priv fn escape_snapshot_pattern(text: str) -> str {
 
 // pretty-format as Vitest and Jest configure it for snapshots. Before version
 // 29 Jest also printed Object and Array prefixes and escaped quotes.
-priv struct SnapshotPrinter { legacy: bool = false, min: bool = false, parents: Vec<(Kind, u64)> = [] }
+priv struct SnapshotPrinter { legacy: bool = false, min: bool = false, exact: bool = false, parents: Vec<(Kind, u64)> = [] }
 
 priv fn Machine.snapshot_block(mut vm: Machine, w: SnapshotPrinter, open: str, close: str, rows: Vec<str>, indent: str, line: u64) -> str fails { Issue } {
     if rows.is_empty() || w.min { return "$open${std.text.join(rows, ", ")}$close" }
@@ -265,6 +287,8 @@ priv fn Machine.snapshot_text(mut vm: Machine, p: Program, mut w: SnapshotPrinte
     let next = "$indent  "
     let rows: Vec<str> = []
     if value.typed_array() {
+        // The runners call toJSON, which only a Buffer has.
+        if w.exact && value.is_buffer() { fail unsupported_snapshot("Buffer", line) }
         let count = vm.typed_length(value)
         for i in 0..count {
             vm.tick(line)?
@@ -361,17 +385,21 @@ priv fn Machine.next_snapshot(mut vm: Machine, name: str, line: u64) -> u64 fail
     count
 }
 
-// Vitest prints the thrown value itself, Jest only an error's message.
-priv fn Machine.render_snapshot(mut vm: Machine, p: Program, value: Value, message: bool, legacy: bool, line: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+// Vitest prints the thrown value itself, Jest only an error's message. Only a
+// snapshot to write keeps the outer whitespace, and the line breaks around it.
+priv fn Machine.render_snapshot(mut vm: Machine, p: Program, value: Value, message: bool, legacy: bool, line: u64, exact: bool = false) -> str needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let subject = value.clone()
     if message {
         let text = if vm.snapshot_error(p, value, line)? { vm.read_member(p, value, "message", line)? } else { Value {} }
         if text.kind != Kind.String { fail Issue { line, message: "Expected an error for a Jest snapshot", thrown: true } }
         subject = text
+        // Jest 30 adds the causes, and earlier versions do not.
+        if exact && vm.read_member(p, value, "cause", line)?.kind != Kind.Undefined { fail unsupported_snapshot("error with a cause", line) }
     }
-    let writer = SnapshotPrinter { legacy }
-    let text = vm.snapshot_text(p, mut writer, subject, "", line)?
-    text.replace("\r\n", "\n").replace("\r", "\n").trim().clone()
+    let writer = SnapshotPrinter { legacy, exact }
+    let text = vm.snapshot_text(p, mut writer, subject, "", line)?.replace("\r\n", "\n").replace("\r", "\n")
+    if !exact { return text.trim().clone() }
+    if text.contains("\n") { "\n$text\n" } else { text }
 }
 
 // The counter has already moved here, so only the comparison may run again.
@@ -474,6 +502,13 @@ fn Machine.serializer_child(mut vm: Machine, p: Program, target: Value, args: Ve
 fn Machine.snapshot_assertion(mut vm: Machine, p: Program, target: Value, actual: Value, args: Vec<Value>, line: u64) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
     let name = target.text
     let inline = name.ends_with("InlineSnapshot")
+    let update = vm.snapshots.update
+    let site = ""
+    let args = args.clone()
+    if inline && !args.is_empty() && args[0].kind == Kind.String && args[0].text.starts_with(SNAPSHOT_SITE) {
+        site = args[0].text[SNAPSHOT_SITE.len()..args[0].text.len()].clone()
+        args = args[1..args.len()].to_vec()
+    }
     let throwing = name.starts_with("toThrow")
     let negated = target.number == 1.0
     // The runners reject every negation. Only the inline error form has an
@@ -482,7 +517,7 @@ fn Machine.snapshot_assertion(mut vm: Machine, p: Program, target: Value, actual
     let props = !throwing && !args.is_empty() && args[0].object_like()
     let at = if props { 1u64 } else { 0u64 }
     let text = args.get_cloned(at) ?? Value {}
-    if args.len() > at + 1 || !(text.kind is .String | .Undefined) || (inline && text.kind != Kind.String) {
+    if args.len() > at + 1 || !(text.kind is .String | .Undefined) || (inline && !update && text.kind != Kind.String) {
         fail Issue { line, message: if inline { "$name expects an existing inline snapshot string" } else { "$name expects an optional string hint" } }
     }
     let value = if throwing { vm.snapshot_thrown(p, target, actual, line)? } else { actual.clone() }
@@ -494,6 +529,7 @@ fn Machine.snapshot_assertion(mut vm: Machine, p: Program, target: Value, actual
     let count = vm.next_snapshot(if hint.is_empty() { title } else { "$title > $hint" }, line)?
     if jest { title = title.replace(" > ", " ") }
     let key = if hint.is_empty() { "$title $count" } else if jest { "$title: $hint $count" } else { "$title > $hint $count" }
+    if jest { key = key.replace("\r", "\\r").replace("\n", "\\n") }
     if props {
         if !vm.snapshot_subset(p, value, args[0], line)? {
             fail Issue { line, message: "Snapshot properties do not match: $key\nExpected: ${vm.render(args[0])}\nReceived: ${vm.render(value)}", thrown: true }
@@ -502,15 +538,33 @@ fn Machine.snapshot_assertion(mut vm: Machine, p: Program, target: Value, actual
     }
     let expected = if inline { unindent_snapshot(text.text.replace("\r\n", "\n").replace("\r", "\n")) }
         else if vm.snapshots.entries.get_cloned(key) is .Some(found) { found }
-        else { vm.spaced_snapshot(key, line)? }
+        else { vm.spaced_snapshot(mut key, line)? }
     vm.charge(expected.len(), line)?
     expected = expected.trim().clone()
-    let received = vm.render_snapshot(p, value, throwing && (jest || (inline && !vm.vitest)), false, line)?
+    let message = throwing && (jest || (inline && !vm.vitest))
+    let received = vm.render_snapshot(p, value, message, false, line)?
     let same = received == expected
     // Plain globals do not say which runner wrote an inline error snapshot.
     if !same && inline && throwing && !vm.vitest { same = vm.render_snapshot(p, value, false, false, line)? == expected }
     let old = vm.with_program(p, 0) { root => root.old_snapshots }
     if !same && (jest || (inline && old)) { same = vm.render_snapshot(p, value, throwing, true, line)? == expected }
+    if update && !negated {
+        if jest && vm.snapshots.split && vm.snapshots.title.contains(" > ") && !vm.snapshots.entries.contains(key) {
+            fail unsupported_snapshot("Jest title with ' > '", line)
+        }
+        let text = ""
+        if !same {
+            if inline && throwing && !vm.vitest && !vm.jest_runner(p) {
+                if expected.is_empty() { fail unknown_runner(line) }
+                message = !expected.starts_with("[")
+            }
+            text = vm.render_snapshot(p, value, message, old && (jest || (inline && !vm.vitest)), line, true)?
+        }
+        vm.charge(64 + text.len() + key.len() + site.len(), line)?
+        vm.snapshots.found.jest = vm.snapshots.found.jest || jest
+        vm.snapshots.found.uses.push(SnapshotUse { key: if inline { "" } else { key }, site, value: text, same, props })
+        return
+    }
     if same != negated { return }
     let label = if inline { "Inline snapshot" } else { "Snapshot" }
     if negated { fail Issue { line, message: "$label unexpectedly matched: $key\nReceived: $received", thrown: true } }
@@ -518,13 +572,14 @@ fn Machine.snapshot_assertion(mut vm: Machine, p: Program, target: Value, actual
 }
 
 // A Jest title can itself contain " > ", which its key keeps.
-priv fn Machine.spaced_snapshot(mut vm: Machine, key: str, line: u64) -> str fails { Issue } {
+priv fn Machine.spaced_snapshot(mut vm: Machine, mut key: str, line: u64) -> str fails { Issue } {
     if vm.snapshots.jest {
         vm.spend_steps(vm.snapshots.entries.len() * 4, line)?
         for name in vm.snapshots.entries.keys_view() {
-            if name.contains(" > ") && name.replace(" > ", " ") == key && vm.snapshots.entries.get_cloned(name) is .Some(found) { return found }
+            if name.contains(" > ") && name.replace(" > ", " ") == key && vm.snapshots.entries.get_cloned(name) is .Some(found) { key = name.clone(); return found }
         }
     }
+    if vm.snapshots.update { return "" }
     fail Issue { line, message: "Missing snapshot: $key in ${vm.snapshots.file}", thrown: true }
 }
 

@@ -988,6 +988,7 @@ class Match {
     this.check(matches(this.x, x), "to match", x);
   }
   toMatchInlineSnapshot(snapshot) {
+    if (updateInline) return updateInline("toMatchInlineSnapshot", this, [...arguments]);
     if (this.neg || arguments.length !== 1 || typeof snapshot !== "string")
       throw TypeError(
         "Expected a single inline snapshot string without negation",
@@ -995,6 +996,7 @@ class Match {
     checkInlineSnapshot(this.x, snapshot);
   }
   toThrowErrorMatchingInlineSnapshot(...args) {
+    if (updateInline) return updateInline("toThrowErrorMatchingInlineSnapshot", this, args);
     const fn = this.x;
     if (typeof fn !== "function")
       throw TypeError("Expected a throwing function");
@@ -1058,6 +1060,8 @@ class AssertionPromise extends Promise {
     return super.then(ok, fail);
   }
 }
+// Replaces the inline snapshot checks of plain globals for --update.
+let updateInline;
 const mocks = createMockApi(Match, equal, UnsupportedComparison);
 // Snapshot the built-in matcher names before tests can change the prototype.
 // Install their promise wrappers once per VM, on the first resolves or rejects.
@@ -1133,7 +1137,8 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
   const settings = links.vitest;
   const testIds = links.testIds;
   const host = links.host;
-  if (settings || selectedFramework || testIds) links = links.links;
+  const update = links.update;
+  if (settings || selectedFramework || testIds || update) links = links.links;
   // Only the module loader prefixes the entry with a virtual setup module.
   const setupPrefix = "bloodtest:setup:";
   let testPath = (settings || jestSettings || rstestSettings) && entryPath.startsWith(setupPrefix)
@@ -1153,6 +1158,32 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
     reads: [],
   });
   let report = emptyReport();
+  const snapshotUse = update && ((jest, item) => {
+    const found = (report.snapshots ??= { jest, uses: [] });
+    found.jest = jest;
+    found.uses.push(item);
+  });
+  function forgetSnapshots(name) {
+    if (report.snapshots) report.snapshots.uses = report.snapshots.uses.filter((item) => item.test !== name);
+  }
+  let plainSnapshots;
+  updateInline = update && ((method, match, args) => {
+    if (match.neg) throw Error("Snapshot matchers cannot be used with not");
+    if (bun || rstest) throw Error("--update does not support the snapshots of this test runner");
+    const text = args.at(-1);
+    // Vitest prints a thrown value, Jest its message. Plain globals name neither.
+    if (method.startsWith("toThrow")) {
+      if (args.length < 2 || typeof text !== "string")
+        throw Error("--update cannot tell whether this snapshot belongs to Vitest or Jest. " +
+          "Import expect from vitest or @jest/globals, or select --framework");
+    }
+    const jest = method.startsWith("toThrow") && !text.trim().startsWith("[");
+    plainSnapshots ??= {};
+    (plainSnapshots[jest] ??= createJestSnapshots(
+      { equal, Asymmetric, getFS: () => framework("node:fs"), getPath: () => testPath, snapshotUse, checkInline: jest ? undefined : checkInlineSnapshot, RealError },
+      new WeakMap(), (error) => error, [], !jest,
+    )).match(method, match.x, args, "", { currentTestName: activeName });
+  });
   let pending;
   let acceptingAssertions = false;
   function expect(x) {
@@ -1748,7 +1779,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
       if (!jestAdapter) {
         jestAdapter = createJest(api, {
           createJestExpect, createJestMocks, validateCallback, hostTime, begin: beginCallback, warn: console.warn,
-          createJestSnapshots, getFS: () => framework("node:fs"), RealError,
+          createJestSnapshots, snapshotUse, getFS: () => framework("node:fs"), RealError,
           settings: jestSettings, snapshotFormat: jestSettings?.snapshotFormat,
           registry: jestRegistry,
           mocks, equal, Asymmetric, show, track, getPath: () => testPath, matcherUtils, checkSerializer,
@@ -1775,7 +1806,7 @@ function execute(filter, factories, links, selector, trackContext, entryPath, bu
             checkCallback(fn, 1);
             (current[key] ??= []).push(fn);
           },
-          Asymmetric, matcherUtils, checkSerializer, createJestSnapshots, RealError,
+          Asymmetric, matcherUtils, checkSerializer, createJestSnapshots, snapshotUse, forgetSnapshots, checkInline: checkInlineSnapshot, RealError,
           getFS: () => framework("node:fs"), getPath: () => testPath,
         });
       defaultMode = "vitest";

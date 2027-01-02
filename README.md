@@ -112,7 +112,7 @@ Use `./bloodtest --hybrid --json tests/` to bypass project runners and request t
 
 Use `./bloodtest --native path/to/tests` to run JavaScriptCore directly. Blood schedules files, tracks imports, and invalidates changed modules. A statically linked esbuild bridge transforms TypeScript. JavaScriptCore runs the JavaScript. Type checking is a separate step.
 
-BloodJS can turn loops and repeated calls into register instructions inside the same VM. For supported Vitest projects, `test.typecheck` runs the project's `tsc` or `vue-tsc`. BloodJS compares existing Jest and Vitest snapshots without writing them. See [how a run works](CONTEXT.md#inside-bloodjs).
+BloodJS can turn loops and repeated calls into register instructions inside the same VM. For supported Vitest projects, `test.typecheck` runs the project's `tsc` or `vue-tsc`. BloodJS compares existing Jest and Vitest snapshots. See [how a run works](CONTEXT.md#inside-bloodjs).
 
 The native module loader supports literal `import("./file")` calls and CommonJS `require`. Dynamic imports share a live namespace for each resolved module. A missing optional dependency raises an error when the call executes. Static imports still fail during linking. The loader can compile dependencies ahead of time. It can also expand some relative CommonJS patterns such as `require("./versions/" + version + "/index.js")`. Watch mode tracks matching files and package manifests. Arbitrary computed paths remain unsupported.
 
@@ -182,6 +182,10 @@ These flags work for single runs with `--native`, `--blood`, `--hybrid`, `--fram
 
 Every file runs if a configuration file, package manifest or lockfile changed, if configured plugins can read any file, or if no test is known to use a changed file. The reason is printed to stderr. Tests that import `fs` or load computed module names in project code always run, because their dependencies are only known at run time. Selection cannot see files ignored by Git, or project files that only an installed package reads. Run the full suite before relying on the result.
 
+### Update snapshots
+
+`bloodtest --update` (`-u`) writes missing and changed Jest and Vitest snapshots, in `.snap` files and inline, with `--native`, `--blood` and `--hybrid`. It removes obsolete entries only from files whose tests all ran and passed. Values an engine cannot print exactly are refused. Without the flag, a missing snapshot fails. See the limits for [Vitest](docs/vitest.md) and [Jest](docs/jest.md).
+
 ### Diagnose a project
 
 Run `bloodtest doctor [path]` (or add `--json` for `"schema_version": 1` output) to inspect a project's configuration, discovered test files and predicted engine selection without running any tests. As in a real run, a Vitest configuration is executed if it cannot be read statically. Global setups are not. Output separates observed facts (config files, syntax errors, test commands) from predictions (supported options, incompatible setup, unknowns and recommended command). Malformed configurations exit nonzero.
@@ -227,7 +231,7 @@ BloodJS reads only static data. It skips unselected projects before checking the
 
 In native `--watch` and `--stdin` sessions, Bloodtest prepares up to four clean JavaScriptCore environments while it waits for the next run. Each selected file still gets its own fresh globals and runs its test bodies again. If the next request arrives early, it waits for them to be ready. Only `--hot` keeps a file's globals between runs.
 
-Only run trusted projects. Loading a test file, an installed compiler or a framework configuration can execute arbitrary code. The native runtime can read files accessible to the current user. Use the project's runner for browser automation, snapshot updates and coverage.
+Only run trusted projects. Loading a test file, an installed compiler or a framework configuration can execute arbitrary code. The native runtime can read files accessible to the current user. Use the project's runner for browser automation.
 
 Relative Vite asset imports work with `--native`, `--blood` and `--hybrid`. Use `import text from "./message.po?raw"` for UTF-8 data and `import url from "./image.png?url"` for a URL rooted at the working directory. URL imports must stay under that root. Assets are tracked separately from ordinary imports of the same file.
 

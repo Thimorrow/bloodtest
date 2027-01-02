@@ -24,6 +24,7 @@ type options struct {
 	omittedStages                                              []string
 	unitEnv                                                    []string
 	TestIDs                                                    bool `json:"test_ids"`
+	Update                                                     bool
 	Roots                                                      []string
 	Filter, Config                                             string
 	Hot, Shared, Watch, Stdin, Serial, JSON, Project, Parallel bool
@@ -399,6 +400,9 @@ func customProject(dir, manager string, o options) (*project, error) {
 	if !o.Project {
 		return nil, fmt.Errorf("custom test script: use --project for the full package script, or --native for direct test files")
 	}
+	if o.Update {
+		return nil, fmt.Errorf("--update cannot be passed to a custom test script. Run the update command of its test runner")
+	}
 	if o.JSON || o.Stdin || o.Watch || o.Filter != "" || o.Parallel || o.Serial || o.Hot || o.Shared || len(o.Roots) != 1 {
 		return nil, fmt.Errorf("custom scripts only support --project with a package directory")
 	}
@@ -604,7 +608,7 @@ func directProject(dir, manager string, words, explicit []string, o options) (*p
 		}
 		args = append(args, arg)
 	}
-	if tool == "ava" {
+	if tool == "ava" && !o.Update {
 		extra, err := avaArgs(o, explicit)
 		if err != nil {
 			return nil, err
@@ -613,6 +617,13 @@ func directProject(dir, manager string, words, explicit []string, o options) (*p
 	}
 	if o.Watch && (tool == "bun" || tool == "jest" || tool == "mocha" || tool == "deno") {
 		args = append(args, "--watch")
+	}
+	if o.Update {
+		flag := map[string]string{"vitest": "--update", "jest": "--updateSnapshot", "bun": "--update-snapshots"}[tool]
+		if flag == "" {
+			return nil, fmt.Errorf("--update with --project requires Vitest, Jest or Bun")
+		}
+		args = append(args, flag)
 	}
 	if o.Serial && tool == "vitest" {
 		args = append(args, "--no-file-parallelism")

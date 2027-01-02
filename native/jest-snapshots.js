@@ -1,7 +1,9 @@
 // Compare Jest and Vitest v1 snapshots in memory. A .snap file is data: only
 // accept the literal assignments they write, never evaluate JS from disk.
+// With --update, host.snapshotUse receives every checked snapshot instead.
+// Blood writes them after the file, see engine/snapshot_update.blood.
 function createJestSnapshots(
-  { equal, Asymmetric, getFS, getPath, snapshotFormat, RealError },
+  { equal, Asymmetric, getFS, getPath, snapshotFormat, snapshotUse, checkInline, RealError },
   samples,
   mismatch,
   serializers = [],
@@ -241,6 +243,12 @@ function createJestSnapshots(
       return !config.escapeRegex
         ? String(value)
         : String(value).replace(/[$()*+.?[\\\]^{|}]/g, "\\$&");
+    // The runners print these differently. Comparing them only fails.
+    if (snapshotUse && (
+      "$$typeof" in value || "@@__IMMUTABLE_ITERABLE__@@" in value || "@@__IMMUTABLE_RECORD__@@" in value ||
+      typeof value.toJSON === "function" || Object.prototype.toString.call(value) === "[object Arguments]" ||
+      (Array.isArray(value) ? value.constructor !== Array : Object.hasOwn(value, "constructor"))
+    )) unsupported();
     if (parents.has(value)) return "[Circular]";
     parents.add(value);
     try {
@@ -420,13 +428,18 @@ function createJestSnapshots(
   function match(method, value, args, promise, state) {
     const inline = method.endsWith("InlineSnapshot");
     const error = method.startsWith("toThrow");
+    let site = "";
+    if (inline && typeof args[0] === "string" && args[0].startsWith("\0snapshot:")) {
+      site = args[0].slice(10);
+      args = args.slice(1);
+    }
     if (error) value = thrown(value, promise);
     const props = !error && typeof args[0] === "object" && args[0] !== null;
     const text = args[props ? 1 : 0];
     if (
       args.length > (props ? 2 : 1) ||
       (text !== undefined && typeof text !== "string") ||
-      (inline && text === undefined)
+      (inline && text === undefined && !snapshotUse)
     )
       throw TypeError(
         "Expected a supplied " + label + " snapshot or a string hint",
@@ -454,8 +467,8 @@ function createJestSnapshots(
         );
       value = merge(value, args[0]);
     }
-    let expected = inline ? unindent(text) : read().get(key);
-    if (expected === undefined)
+    let expected = inline ? text && unindent(text) : read().get(key);
+    if (expected === undefined && !snapshotUse)
       throw Error("Missing " + label + " snapshot: " + key);
     if (!inline) {
       snapshots.delete(key);
@@ -463,6 +476,20 @@ function createJestSnapshots(
     }
     let actual = print(value).replace(/\r\n?/g, "\n");
     if (actual.includes("\n")) actual = "\n" + actual + "\n";
+    if (snapshotUse) {
+      const same = expected !== undefined && (vitest ? actual.trim() === expected.trim() : actual === expected);
+      // JavaScriptCore words its own errors differently than Node.
+      if (!same && (!actual.isWellFormed() || (actual.includes("(evaluating '") && value instanceof Object) ||
+          (error && actual.includes("(evaluating '"))))
+        unsupported();
+      // Without serializers a smaller check reads inline snapshots later. Only
+      // write what it accepts.
+      if (inline && checkInline && !serializers.length && !globalThis.__bloodtest_dom__) {
+        if (props) unsupported();
+        checkInline(value, actual);
+      }
+      return snapshotUse(!vitest, { test: state.currentTestName, key: inline ? "" : key, site, value: actual, same, props });
+    }
     if (vitest) [actual, expected] = [actual.trim(), expected.trim()];
     if (actual !== expected)
       throw mismatch(
@@ -491,6 +518,7 @@ function createJestSnapshots(
       used = used.filter(([test]) => test !== name);
     },
     verify() {
+      if (snapshotUse) return;
       const entries = read();
       if (entries.size)
         throw Error(

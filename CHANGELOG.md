@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `--json` reports have `"schema_version": 1` and list `failures` with file, titles, message, location and stack. Tests listed by `--test-ids` have an `id`. The [report format](docs/json-report.md) has a JSON Schema. `--project` runs only add the version.
+- `--update` (`-u`) writes missing and changed Jest and Vitest snapshots, in `.snap` files and inline, with `--native`, `--blood` and `--hybrid`. It removes obsolete entries only from files whose tests all ran and passed, and refuses values an engine cannot print exactly. Without the flag a missing snapshot still fails. `--project` passes it on to Vitest, Jest and Bun. The report counts the changes under `snapshots`.
 - In GitHub Actions, failures appear as annotations at their line. Set `BLOODTEST_ANNOTATIONS=0` to turn this off.
 - A [VS Code and Cursor extension](editors/vscode/README.md) lists tests in the editor, runs all, one or only the affected ones, and shows failures at their line. Install it from source.
 

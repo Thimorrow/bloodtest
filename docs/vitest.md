@@ -161,6 +161,12 @@ with plain objects for `toEqual`. Use `toStrictEqual` when prototypes matter.
 Inline snapshots support ordinary functions, simple errors and maps. Mocks,
 aggregate errors and errors with a cause are outside this subset.
 
+`--update` (`-u`) writes missing and changed snapshots in `.snap` files and in
+the test source, and removes unused entries of a file whose tests all ran and
+passed. A value that the engine cannot print exactly fails its test and is not
+written. Inline snapshots have to stand in the test file itself, and one call
+cannot hold two different values. `toMatchFileSnapshot` only compares.
+
 Set `vi.setConfig({ testTimeout: 10000 })` before registering tests to override
 the file's default timeout. Explicit test and suite timeouts take precedence.
 `vi.resetConfig()` restores the default for later registrations. It also accepts
@@ -211,4 +217,4 @@ accepts `expect(value).instanceOf(Constructor)`.
 
 ## Boundaries
 
-Check stderr for configuration options that affect presentation or retries. Use the project's own runner for real browsers, networked integration setups, arbitrary Vite plugins, custom preprocessors, coverage and snapshot updates. The native runner rejects unsupported behavior that could change test results. `--project` is an explicit choice and may run package-manager scripts.
+Check stderr for configuration options that affect presentation or retries. Use the project's own runner for real browsers, networked integration setups, arbitrary Vite plugins, custom preprocessors and coverage. The native runner rejects unsupported behavior that could change test results. `--project` is an explicit choice and may run package-manager scripts.

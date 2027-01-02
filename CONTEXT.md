@@ -10,7 +10,7 @@ Each worker calls `try_file` before starting JavaScriptCore. The loader can decl
 
 - [Register instructions](engine/compiled.blood) speed up eligible loops and repeated calls within the interpreter. They share the file's VM and count as BloodJS in reports.
 - [Project configuration](engine/project_config.blood) follows supported Vitest and Jest package commands in a separate BloodJS VM. Explicit config readers have narrower rules. Vitest [type checks](engine/typecheck.blood) use the project's `tsc` or `vue-tsc` and associate diagnostics with test callbacks without executing the type tests.
-- [Snapshot comparison](engine/snapshots.blood) reads existing Jest and Vitest snapshots as literal data. It never evaluates or rewrites a snapshot file.
+- [Snapshot comparison](engine/snapshots.blood) reads existing Jest and Vitest snapshots as literal data. It never evaluates a snapshot file. With `--update`, [snapshot updates](engine/snapshot_update.blood) writes the results of both engines once the tests of a file have ended.
 
 ## JavaScriptCore and project runners
 
