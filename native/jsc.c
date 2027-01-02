@@ -1276,6 +1276,31 @@ static int64_t drain_timers(File *f, JSObjectRef state) {
   }
 }
 
+static JSStringRef factory_source(const File *f, const Module *m) {
+  if (f->async_hooks && m->lowered)
+    return m->lowered;
+  return f->bun_modules && m->bun_linked ? m->bun_linked : m->source;
+}
+
+// Failed reports map positions in this text. The caller frees it.
+char *bt_executed_source(uintptr_t file, const char *path) {
+  const File *f = (const File *)file;
+  char *text = NULL;
+  JSStringRef url = JSStringCreateWithUTF8CString(path);
+  for (size_t i = 0; i < f->count && !text; i++) {
+    const Module *m = &f->modules[i];
+    if (!m->source || !m->url || !JSStringIsEqual(m->url, url))
+      continue;
+    JSStringRef code = factory_source(f, m);
+    size_t cap = JSStringGetMaximumUTF8CStringSize(code);
+    text = malloc(cap);
+    if (!text || !JSStringGetUTF8CString(code, text, cap))
+      abort();
+  }
+  JSStringRelease(url);
+  return text;
+}
+
 // Factories live only in their file's realm. A module that is never imported
 // at run time (a lazy import or a mock) needs no JavaScriptCore compilation.
 // The compiler thread still validates source and owns all Go calls.
@@ -1288,9 +1313,7 @@ static JSObjectRef make_factory(File *f, size_t index, JSValueRef *err) {
     *err = JSObjectMakeError(f->ctx, 1, &reason, NULL);
     return NULL;
   }
-  JSStringRef code = f->bun_modules && m->bun_linked ? m->bun_linked : m->source;
-  if (f->async_hooks && m->lowered)
-    code = m->lowered;
+  JSStringRef code = factory_source(f, m);
   JSObjectRef fn =
       JSObjectMakeFunction(f->ctx, NULL, 2, s_factory_args, code, m->url, 1, err);
   if (!fn || *err)
@@ -1764,7 +1787,7 @@ static int64_t settle(File *f) {
     f->starting = start_task(release, f);
   }
   if (result > 0 && f->text && !strstr(f->text, "\"failed\":0")) {
-    char *url = f->bundled ? path_of(f) : NULL, *text = bt_locate(url, f->text, f->bun_modules, f->async_hooks);
+    char *url = f->bundled ? path_of(f) : NULL, *text = bt_locate(url, f->text, (uintptr_t)f);
     free(url);
     free(f->text);
     f->text = text;

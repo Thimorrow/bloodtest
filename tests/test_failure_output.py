@@ -117,14 +117,15 @@ const before = 1;
 """
         # A mock is hoisted, an import() reprints the module.
         mock = 'vi.mock("./lib", () => ({ value: 2 }));\n'
-        for source in ('import { test, expect } from "bun:test";\n' + body,
-                       'import { test, expect, vi } from "vitest";\n' + body + mock):
+        for options, source in (((), 'import { test, expect } from "bun:test";\n' + body),
+                                (("--framework", "vitest"), 'import { test, expect } from "bun:test";\n' + body),
+                                ((), 'import { test, expect, vi } from "vitest";\n' + body + mock)):
             self.path.write_text(source)
-            with self.subTest(source=source):
-                first, second, third = self.failures("--native", 3)[0]
+            with self.subTest(options=options, source=source):
+                first, second, third = json.loads(self.cli("--native", *options, "--json").stdout)["errors"]
                 self.assertRegex(first, rf"at {self.path}:9:\d+$")
                 self.assertRegex(second, rf"at {self.path}:1[12]:\d+$")
-                self.assertIn(f"at same ({self.path}:7:", third)
+                self.assertIn(f"at {self.path}:7:", third)
                 self.assertRegex(third, rf"at {self.path}:13:\d+$")
 
     def test_comparisons_and_limits(self):

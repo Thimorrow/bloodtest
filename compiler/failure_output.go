@@ -233,35 +233,18 @@ func (m *modulePosition) lookup(line, column int) string {
 	return m.sourcePositions.lookup(strings.Count(code, "\n")+1, utf16Len(code[strings.LastIndexByte(code, '\n')+1:])+1)
 }
 
-// The code that ran, in the wrapper of jsc.c and after its two later passes.
-func executedModule(code string, bun, async bool) string {
-	code = "return function(module,exports,require){\n" + code + "\n}"
-	if bun {
-		if out := bunFactories.get("", code); out.code != "" {
-			code = out.code
-		}
-	}
-	if async && strings.Contains(code, "async") {
-		if out := asyncFactories.get("", code); out.ok {
-			code = out.code
-		}
-	}
-	return code
-}
-
 // Use the compiler's own input, never open a path supplied by Error.stack.
-func modulePositions(path string, bun, async bool) *modulePosition {
+func modulePositions(path, ran string) *modulePosition {
 	compiled.mu.Lock()
 	var src string
-	var built func() result
-	for key, value := range compiled.values {
+	for key := range compiled.values {
 		if key.path == path {
-			src, built = key.input, value
+			src = key.input
 			break
 		}
 	}
 	compiled.mu.Unlock()
-	if src == "" || usesSvelte(path) {
+	if src == "" || ran == "" || usesSvelte(path) {
 		return nil
 	}
 	if c := vitest.Load(); c != nil && c.hooks != nil {
@@ -288,10 +271,11 @@ func modulePositions(path string, bun, async bool) *modulePosition {
 	if strings.HasPrefix(out.code, strictPrologue) {
 		m.prologue = len(strictPrologue)
 	}
-	return &modulePosition{m, executedModule(built().code, bun, async), out.code[:at]}
+	return &modulePosition{m, ran, out.code[:at]}
 }
 
-func locateFailures(b *bundle, report string, bun, async bool) string {
+// executed returns the source of a module as the VM compiled it.
+func locateFailures(b *bundle, report string, executed func(path string) string) string {
 	type row map[string]json.RawMessage
 	var rows []row
 	group := strings.HasPrefix(report, "[")
@@ -331,7 +315,7 @@ func locateFailures(b *bundle, report string, bun, async bool) string {
 				} else {
 					path, line, column := splitLocation(location)
 					if _, ok := modules[path]; !ok {
-						modules[path] = modulePositions(path, bun, async)
+						modules[path] = modulePositions(path, executed(path))
 					}
 					original = modules[path].lookup(line, column)
 				}

@@ -14,6 +14,9 @@ __attribute__((weak)) uintptr_t bt_share_source(const char *code) {
 }
 __attribute__((weak)) void bt_drop_source(uintptr_t source) {}
 __attribute__((weak)) void bt_forget(void) {}
+__attribute__((weak)) char *bt_executed_source(uintptr_t file, const char *path) {
+	return NULL;
+}
 */
 import "C"
 

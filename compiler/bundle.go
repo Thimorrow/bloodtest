@@ -3,6 +3,8 @@ package main
 /*
 #include <stdint.h>
 #include <stdlib.h>
+
+char *bt_executed_source(uintptr_t file, const char *path);
 */
 import "C"
 import (
@@ -19,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/evanw/esbuild/pkg/api"
 	"golang.org/x/sys/unix"
@@ -907,7 +910,7 @@ func bt_bundle_script(entry *C.char, compiled *C.int, shared *C.uintptr_t, selec
 // JavaScript Error.stack untouched.
 //
 //export bt_locate
-func bt_locate(entry, text *C.char, bun, async C.int) *C.char {
+func bt_locate(entry, text *C.char, file C.uintptr_t) *C.char {
 	var b *bundle
 	if entry != nil {
 		if found, ok := bundles.Load(C.GoString(entry)); ok {
@@ -916,7 +919,13 @@ func bt_locate(entry, text *C.char, bun, async C.int) *C.char {
 			b = &script
 		}
 	}
-	return C.CString(locateFailures(b, C.GoString(text), bun != 0, async != 0))
+	return C.CString(locateFailures(b, C.GoString(text), func(path string) string {
+		name := C.CString(path)
+		defer C.free(unsafe.Pointer(name))
+		source := C.bt_executed_source(file, name)
+		defer C.free(unsafe.Pointer(source))
+		return C.GoString(source)
+	}))
 }
 
 // JavaScriptCore counts this many lines before the code: two of its own
