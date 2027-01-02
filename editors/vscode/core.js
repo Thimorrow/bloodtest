@@ -48,7 +48,7 @@ function scan(source) {
 function args(extra, { file, titles, changed } = {}) {
   const result = [...extra];
   if (!extra.some(arg => ["--native", "--blood", "--hybrid", "--project"].includes(arg))) {
-    result.push("--native");
+    result.push("--hybrid");
   }
   if (changed) result.push("--changed");
   result.push("--json", "--test-ids");

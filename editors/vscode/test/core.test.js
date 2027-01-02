@@ -24,11 +24,11 @@ test("scan nests by braces, ignores comments, strings and dynamic titles", () =>
 });
 
 test("CLI arguments keep titles and paths literal and select an explicit engine", () => {
-  assert.deepEqual(args([]), ["--native", "--json", "--test-ids"]);
+  assert.deepEqual(args([]), ["--hybrid", "--json", "--test-ids"]);
   assert.deepEqual(args(["--serial"], { changed: true }),
-    ["--serial", "--native", "--changed", "--json", "--test-ids"]);
-  assert.deepEqual(args(["--hybrid"], { file: "a.test.ts" }),
-    ["--hybrid", "--json", "--test-ids", "--", "a.test.ts"]);
+    ["--serial", "--hybrid", "--changed", "--json", "--test-ids"]);
+  assert.deepEqual(args(["--native"], { file: "a.test.ts" }),
+    ["--native", "--json", "--test-ids", "--", "a.test.ts"]);
   const titles = ["suite", "a $(b) | .*"];
   assert.deepEqual(args(["--blood"], { file: "-a b.ts", titles }),
     ["--blood", "--json", "--test-ids", "-t", "suite > a $(b) | .*", "--", "-a b.ts"]);

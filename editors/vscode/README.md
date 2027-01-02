@@ -27,8 +27,8 @@ Both settings can be set per workspace folder.
 
 - `bloodtest.path` accepts an absolute executable path or one relative to the
   folder. By default the extension tries `node_modules/.bin/bloodtest`, then PATH.
-- `bloodtest.args` accepts extra arguments, for example `["--hybrid", "--serial"]`.
-  The default engine is `--native`. Supply a single-run engine compatible with
+- `bloodtest.args` accepts extra arguments, for example `["--native", "--serial"]`.
+  The default engine is `--hybrid`, BloodJS first and JavaScriptCore as the fallback. Supply a single-run engine compatible with
   `--json --test-ids`. The affected command also requires support for `--changed`.
 
 Discovery scans saved `.test.` and `.spec.` files with JS, JSX, TS, TSX, MJS,
