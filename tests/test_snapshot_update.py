@@ -180,6 +180,15 @@ class SnapshotUpdate(unittest.TestCase):
                 self.check(engine, passed=3)
                 self.assertEqual(before, ((self.root / SNAP).stat().st_mtime_ns, test.stat().st_mtime_ns))
 
+    def test_commonjs_entries(self):
+        source = "const { test, expect } = require('vitest');\ntest('a', () => { expect(1).toMatchInlineSnapshot(%s); });\n"
+        for engine in ENGINES:
+            for old, counts in (("", (1, 0, 0)), ("`0`", (0, 1, 0))):
+                with self.subTest(engine=engine, old=old):
+                    self.write("case.test.cjs", source % old)
+                    self.check(engine, "-u", passed=1, counts=counts)
+                    self.assertEqual(self.text("case.test.cjs"), source % "`1`")
+
     def test_missing_snapshots_still_fail_without_the_flag(self):
         source = IMPORTS["vitest"] + "test('a', () => expect(1).toMatchSnapshot());\ntest('b', () => expect(1).toMatchInlineSnapshot());\n"
         self.write("case.test.ts", source)

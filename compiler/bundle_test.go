@@ -125,6 +125,15 @@ func TestUncachedBundleSources(t *testing.T) {
 			t.Errorf("entry %d: wrong location %q", i, location)
 		}
 	}
+
+	// The code that ran no longer matches the files.
+	stale := buildBundles(entries[:1])[entry]
+	before, _, _ := strings.Cut(string(stale.code), "throw new Error")
+	report := fmt.Sprintf("%s:%d:8", entry, strings.Count(before, "\n")+1+bundleLineOffset)
+	writeFixture(t, lib, "console.log('new');\nexport function fail() { throw new Error('marker') }")
+	if location := stale.locate(entry, report); location != "" {
+		t.Errorf("mapped old code to a changed file: %q", location)
+	}
 }
 
 func TestUncachedBatchKeepsSupportedPeers(t *testing.T) {

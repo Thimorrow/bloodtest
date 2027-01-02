@@ -33,7 +33,7 @@ import (
 // returns nil here and takes that path too, with its complete diagnostics.
 type bundle struct {
 	entry      string // The whole group key for a shared script, including cache hits.
-	positions  *sourcePositions
+	positions  positions
 	asyncHooks bool
 	selector   int // One-based lazy entry for an isolated file, or zero.
 	source     func() uintptr

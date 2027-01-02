@@ -26,6 +26,9 @@ type sourcePositions struct {
 	prologue int
 }
 
+// positions finds the original place of a generated line and column.
+type positions interface{ lookup(line, column int) string }
+
 // Only the generated column resets at each semicolon. A one-field segment
 // ends the previous mapping, e.g. at a generated helper.
 func decodePositions(data []byte) *sourcePositions {
@@ -96,7 +99,8 @@ func (m *sourcePositions) lookup(line, column int) string {
 
 // Re-link the same entry (including all selectors of an isolated group)
 // only after a failure. A cache hit and a fresh build follow the same path.
-func (b *bundle) sourceMap() *sourcePositions {
+func (b *bundle) sourceMap() positions {
+	var none *sourcePositions // Remembered, so a failed build is not repeated.
 	features := jscFeatures
 	if b.asyncHooks {
 		features = asyncFeatures
@@ -106,15 +110,22 @@ func (b *bundle) sourceMap() *sourcePositions {
 	options.SourcesContent = api.SourcesContentExclude
 	out := api.Build(options)
 	if len(out.Errors) != 0 {
-		return nil
+		return none
 	}
+	var mapped []byte
+	for _, file := range out.OutputFiles {
+		if !strings.HasSuffix(file.Path, ".map") {
+			mapped = file.Contents
+		}
+	}
+	prepareModule(mapped)
 	for _, file := range out.OutputFiles {
 		if !strings.HasSuffix(file.Path, ".map") {
 			continue
 		}
 		m := decodePositions(file.Contents)
 		if m == nil {
-			return nil
+			return none
 		}
 		for i, source := range m.Sources {
 			path := setupSource(filepath.Join(options.Outdir, source))
@@ -123,12 +134,35 @@ func (b *bundle) sourceMap() *sourcePositions {
 			}
 			m.Sources[i] = path
 		}
-		if bytes.HasPrefix(b.code, []byte(strictPrologue)) {
-			m.prologue = len(strictPrologue)
+		if code, strict := bytes.CutPrefix(b.code, []byte(strictPrologue)); bytes.Equal(code, mapped) {
+			if strict {
+				m.prologue = len(strictPrologue)
+			}
+			return m
 		}
-		return m
+		if !rewrittenFrom(b.code, mapped) {
+			return none
+		}
+		// Line zero is the wrapper of jsc.c.
+		return &modulePosition{m, "\n" + string(b.code), string(mapped)}
 	}
-	return nil
+	return none
+}
+
+// strictBundle and resetForAwait move or edit lines of a bundle. Any other
+// difference means that a source changed after the code was compiled.
+func rewrittenFrom(code, mapped []byte) bool {
+	plain := func(code []byte) []byte { return bytes.ReplaceAll(code, []byte(strictPrologue), nil) }
+	known := map[string]bool{"": true, `"use strict";`: true}
+	for line := range bytes.Lines(plain(code)) {
+		known[string(bytes.TrimSpace(line))] = true
+	}
+	for line := range bytes.Lines(plain(resetForAwait(mapped))) {
+		if !known[string(bytes.TrimSpace(line))] {
+			return false
+		}
+	}
+	return true
 }
 
 func (b *bundle) locate(entry, location string) string {
@@ -202,9 +236,11 @@ func (m *modulePosition) lookup(line, column int) string {
 	}
 	statement, _ := tokens(text)
 	skipped := 0
-	// An arrow function without braces gains a return statement.
-	if rest, ok := strings.CutPrefix(statement, "return"); ok {
-		statement, skipped = rest, len("return")
+	// A module can gain a directive, an arrow function without braces a return.
+	for _, added := range []string{`"usestrict"`, "return"} {
+		if rest, ok := strings.CutPrefix(statement, added); ok {
+			statement, skipped = rest, skipped+len(added)
+		}
 	}
 	before, _ := tokens(text[:offset])
 	target := len(before) - skipped

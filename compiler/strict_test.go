@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -32,6 +33,16 @@ func TestStrictBundleKeepsCommonJSApart(t *testing.T) {
 	}
 	if !strings.Contains(inner, "function esm") || !strings.Contains(outer, strictPrologue+`    module2.exports = "typed"`) {
 		t.Errorf("a module is not strict\n%s", b.code)
+	}
+	for text, want := range map[string]string{
+		`return this`: "lib.js:1:", `console.log(esm`: "lib.js:2:", `console.log("plain")`: "plain.js:1:", `module2.exports = "typed"`: "typed.ts:1:",
+	} {
+		before, _, _ := strings.Cut(string(b.code), text)
+		line := strings.Count(before, "\n")
+		report := fmt.Sprintf("%s:%d:%d", entry, line+1+bundleLineOffset, len(before)-strings.LastIndexByte(before, '\n'))
+		if got := b.locate(entry, report); !strings.HasPrefix(got, filepath.Join(dir, want)) {
+			t.Errorf("%s: wrong location %q, want %s", text, got, want)
+		}
 	}
 
 	writeFixture(t, common, "require('./lib.js')")
