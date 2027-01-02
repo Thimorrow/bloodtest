@@ -2,7 +2,7 @@ const vscode = require("vscode");
 const { spawn } = require("node:child_process");
 const { existsSync } = require("node:fs");
 const path = require("node:path");
-const { args, readReport, scan } = require("./core");
+const { args, readReport, scan, usesDeno } = require("./core");
 
 const pattern = "**/*.{test,spec}.{ts,tsx,js,jsx,mts,mjs,cts,cjs}";
 const workspace = vscode.workspace;
@@ -119,7 +119,7 @@ function activate(context) {
       };
       file.error = undefined;
       // A step of Deno cannot run without its test.
-      info.get(file).steps = /\bDeno\.test\b/.test(source);
+      info.get(file).steps = usesDeno(source);
       const seen = new Set();
       const counts = new Map();
       for (const test of scan(source)) {

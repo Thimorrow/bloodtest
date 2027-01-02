@@ -4,7 +4,7 @@ const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
-const { args, readReport, scan } = require("../core");
+const { args, readReport, scan, usesDeno } = require("../core");
 
 test("scan nests by braces, ignores comments, strings and dynamic titles", () => {
   const source = [
@@ -28,6 +28,11 @@ test("scan skips regular expressions", () => {
   assert.deepEqual(titles("describe('s', () => { const re = /}/; test('a', () => {}); });"), [["s", "a"]]);
   assert.deepEqual(titles("const re = /[\"'/]/g; test('a', () => x.replace(/'/, '')); test('b', fn);"), [["a"], ["b"]]);
   assert.deepEqual(titles("const n = a / b; test('a', fn); const m = (c) / 2; test('b', fn);"), [["a"], ["b"]]);
+});
+
+test("finds Deno tests outside comments and strings", () => {
+  assert.equal(usesDeno("// Deno.test docs\nconst s = 'Deno.test';"), false);
+  assert.equal(usesDeno("Deno.test('a', fn);"), true);
 });
 
 test("CLI arguments keep titles and paths literal and select an explicit engine", () => {
@@ -78,6 +83,19 @@ test("v1 matches failures without IDs and preserves load failures", () => {
   ], errors: [file + ": load error", file + " > math > adds: one: " + diff] });
   assert.equal(report.tests[0].failure.message, diff);
   assert.deepEqual(report.problems.map(p => p.message), ["load error"]);
+});
+
+test("v1 never guesses which test an ambiguous failure belongs to", () => {
+  const test = { ...failed, id: "a" };
+  const suite = { file, titles, message: "suite setup" };
+  let report = read({ schema_version: 1, tests: [test], failures: [suite, { ...suite, id: "a", message: "test body" }] });
+  assert.equal(report.tests[0].failure.message, "test body");
+  assert.deepEqual(report.problems.map(p => p.message), ["suite setup"]);
+  const failures = [suite, { ...suite, message: "other" }];
+  report = read({ schema_version: 1, tests: [test, { ...test, id: "a #2" }], failures,
+    errors: failures.map(f => file + " > math > adds: one: " + f.message) });
+  assert.deepEqual(report.tests.map(t => t.failure.message), Array(2).fill("Bloodtest reported a failure."));
+  assert.deepEqual(report.problems.map(p => p.message), ["suite setup", "other"]);
 });
 
 test("rejects newer and unrelated reports", () => {

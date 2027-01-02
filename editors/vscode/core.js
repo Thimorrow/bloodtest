@@ -13,9 +13,17 @@ function literal(token) {
 
 // Keep offsets in UTF-16 for VS Code. Treat templates and regular expressions
 // as opaque. A slash only starts one where no value can end.
-function scan(source) {
+function tokenize(source) {
   const lexer = /\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|(?<=(?:^|[=(,:;!&|?{[+*%~^-]|=>|\b(?:return|typeof|case|void|in|of))\s*)\/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\[\n])+\/\w*|"(?:\\[\s\S]|[^"\\])*"?|'(?:\\[\s\S]|[^'\\])*'?|\x60(?:\\[\s\S]|[^\x60\\])*\x60?|[\w$]+|[^\s]/g;
-  const tokens = Array.from(source.matchAll(lexer)).filter(([s]) => !/^\/[/*]/.test(s));
+  return Array.from(source.matchAll(lexer)).filter(([s]) => !/^\/[/*]/.test(s));
+}
+
+function usesDeno(source) {
+  return tokenize(source).some(([name], i, all) => name === "Deno" && all[i + 1]?.[0] === "." && all[i + 2]?.[0] === "test");
+}
+
+function scan(source) {
+  const tokens = tokenize(source);
   const at = i => tokens[i]?.[0];
   const suites = [];
   const tests = [];
@@ -82,6 +90,8 @@ function readReport(stdout, cwd) {
   const failures = [...(data.failures ?? [])];
   const errors = [...(data.errors ?? [])];
   const occurrences = new Map();
+  const named = (entry, test) => entry.file && path.resolve(cwd, entry.file) === path.resolve(cwd, test.file) &&
+    entry.project === test.project && JSON.stringify(entry.titles) === JSON.stringify(test.titles);
   const tests = (data.tests ?? []).map(test => {
     const file = path.resolve(cwd, test.file);
     const key = JSON.stringify([file, test.titles]);
@@ -90,14 +100,18 @@ function readReport(stdout, cwd) {
     const result = { ...test, file, occurrence };
     if (test.status !== "failed") return result;
 
-    const index = failures.findIndex(f => f.id && test.id ? f.id === test.id :
-      f.file && path.resolve(cwd, f.file) === file && f.project === test.project &&
-      JSON.stringify(f.titles) === JSON.stringify(test.titles));
+    // A failure without an ID can belong to a suite or to a test of the same name.
+    let index = test.id ? failures.findIndex(f => f.id === test.id) : -1;
+    if (index < 0 && [data.failures ?? [], data.tests.filter(t => t.status === "failed")]
+      .every(list => list.filter(entry => named(entry, test)).length === 1)) {
+      index = failures.findIndex(f => !(f.id && test.id) && named(f, test));
+    }
+    const failure = index < 0 ? {} : failures.splice(index, 1)[0];
     const suffix = " > " + test.titles.join(" > ") + ": ";
     const prefixes = [test.file, file, path.relative(cwd, file)].map(name => name + suffix);
-    const legacy = errors.findIndex(error => prefixes.some(prefix => error.startsWith(prefix)));
+    const legacy = data.failures && index < 0 ? -1 : errors.findIndex(error =>
+      prefixes.some(prefix => error.startsWith(prefix)) && error.includes(failure.message ?? ""));
     const error = legacy < 0 ? undefined : errors.splice(legacy, 1)[0];
-    const failure = index < 0 ? {} : failures.splice(index, 1)[0];
     // Some reports keep the formatted diff and stack only in errors.
     const message = failure.message ?? error ?? "Bloodtest reported a failure.";
     result.failure = diagnostic({ ...failure, message }, cwd);
@@ -117,4 +131,4 @@ function readReport(stdout, cwd) {
   return { tests, problems };
 }
 
-module.exports = { scan, args, readReport };
+module.exports = { scan, usesDeno, args, readReport };
