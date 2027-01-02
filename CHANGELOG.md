@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `--json` reports have `"schema_version": 1` and list `failures` with file, titles, message, location and stack. Tests listed by `--test-ids` have an `id`. The [report format](docs/json-report.md) has a JSON Schema. `--project` runs only add the version.
+- In GitHub Actions, failures appear as annotations at their line. Set `BLOODTEST_ANNOTATIONS=0` to turn this off.
+- A [VS Code and Cursor extension](editors/vscode/README.md) lists tests in the editor, runs all, one or only the affected ones, and shows failures at their line. Install it from source.
+
 ## 0.4.0
 
 - BloodJS translates functions that are called again or contain loops to register instructions instead of walking their syntax tree. Calls of frequent built-in functions find their implementation with one lookup, and loops that build or scan long texts no longer copy them. With `--blood` on macOS ARM64 (Apple M5, a new process per run, isolated files), javascript-algorithms takes 366 instead of 888 ms and Zod 3.23.8 41 instead of 64 ms. The retired instructions fell by 60% and 51%, and the peak memory from 295 to 73 MB and from 155 to 105 MB. Test outcomes stayed the same.

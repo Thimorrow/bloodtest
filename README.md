@@ -17,6 +17,19 @@ npx bloodtest
 
 Use `--blood` to require BloodJS throughout, `--native` for JavaScriptCore or `--project` for the installed project runner. `npx bloodtest doctor` shows the choice and the reason without running tests. The npm package contains the `bloodtest` command only. [Build from source](#run-the-examples) for the standalone tools.
 
+## Use it from a coding agent
+
+After each edit, run the affected tests, then only the files that failed:
+
+```sh
+npx bloodtest --hybrid --changed --json
+npx bloodtest --hybrid --last-failed --json
+```
+
+Read `failures` in the report. Each entry has the `file`, the `titles` and a `message`, and a `location` and `stack` where the engine knows them. Use the same engine and configuration for both commands, because failures are stored separately for each. Once nothing is recorded as failed, the second command runs everything. If `incomplete` is true, `not_run_files` files have no result yet. Run the full suite before you finish, since [selection has limits](#run-only-the-affected-or-failed-files).
+
+The [report format](docs/json-report.md) is versioned and has a [JSON Schema](docs/json-report.schema.json). In GitHub Actions, runs without `--json` mark each failure at its line. The [VS Code and Cursor extension](editors/vscode/README.md) reads the same report.
+
 ## Install from PyPI
 
 Use Python 3.9+ on macOS 15+ (Apple Silicon) or Linux x86-64 (glibc 2.38+).
@@ -127,6 +140,7 @@ Run `./bloodtest --native --json --test-ids path/to/tests` (or replace
 `--native` with `--blood` or `--hybrid`) to include a `tests` array. Each entry
 has a `file`, a `titles` array from outer suite to leaf, and a `status` of
 `passed`, `failed` or `skipped`. Named Vitest projects also report `project`.
+An `id` identifies each test within the report, except with `--project`.
 Repeated titles appear once per registration. Keep their occurrence order when
 comparing results. A load or suite failure may have no corresponding test, so
 always check the exit code and errors.
