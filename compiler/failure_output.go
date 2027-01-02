@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -134,7 +135,7 @@ func (b *bundle) sourceMap() positions {
 			}
 			m.Sources[i] = path
 		}
-		if code, strict := bytes.CutPrefix(b.code, []byte(strictPrologue)); bytes.Equal(code, mapped) {
+		if code, strict := bytes.CutPrefix(b.code, []byte(strictPrologue)); bytes.Equal(anyEntry(code), anyEntry(mapped)) {
 			if strict {
 				m.prologue = len(strictPrologue)
 			}
@@ -149,10 +150,15 @@ func (b *bundle) sourceMap() positions {
 	return none
 }
 
+// The name of a generated entry has its number in the original build.
+var sharedEntryName = regexp.MustCompile(`bloodtest[-_]shared[:_]\d+`)
+
+func anyEntry(code []byte) []byte { return sharedEntryName.ReplaceAll(code, []byte("entry")) }
+
 // strictBundle and resetForAwait move or edit lines of a bundle. Any other
 // difference means that a source changed after the code was compiled.
 func rewrittenFrom(code, mapped []byte) bool {
-	plain := func(code []byte) []byte { return bytes.ReplaceAll(code, []byte(strictPrologue), nil) }
+	plain := func(code []byte) []byte { return bytes.ReplaceAll(anyEntry(code), []byte(strictPrologue), nil) }
 	known := map[string]bool{"": true, `"use strict";`: true}
 	for line := range bytes.Lines(plain(code)) {
 		known[string(bytes.TrimSpace(line))] = true
@@ -235,17 +241,20 @@ func (m *modulePosition) lookup(line, column int) string {
 		units += utf16.RuneLen(r)
 	}
 	statement, _ := tokens(text)
-	skipped := 0
+	before, _ := tokens(text[:offset])
+	target, skipped := len(before), 0
+	ran, _ := tokens(m.ran)
+	mapped, at := tokens(m.mapped)
 	// A module can gain a directive, an arrow function without braces a return.
 	for _, added := range []string{`"usestrict"`, "return"} {
+		if strings.Count(ran, statement) == strings.Count(mapped, statement) {
+			break
+		}
 		if rest, ok := strings.CutPrefix(statement, added); ok {
 			statement, skipped = rest, skipped+len(added)
 		}
 	}
-	before, _ := tokens(text[:offset])
-	target := len(before) - skipped
-	ran, _ := tokens(m.ran)
-	mapped, at := tokens(m.mapped)
+	target -= skipped
 	if statement == "" || target < 0 || strings.Count(ran, statement) != strings.Count(mapped, statement) {
 		return ""
 	}
