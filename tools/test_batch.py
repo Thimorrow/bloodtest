@@ -74,7 +74,9 @@ def run(name):
     except OSError as error:
         code, output = 127, str(error).encode()
     status = "passed" if code == 0 else "failed"
-    if name not in CHECKS and code == 5:
+    # Before Python 3.12 unittest exits successfully even for empty discovery.
+    empty_summary = code == 0 and re.search(rb"^Ran 0 tests in [^\r\n]+\r?\n\r?\nOK\r?\n?\Z", output, re.M)
+    if name not in CHECKS and (code == 5 or empty_summary):
         status = "empty"
     return name, dict(status=status, code=code, seconds=round(time.monotonic()-start, 3)), output
 

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 TOOL = Path(__file__).resolve().parents[1] / "tools/test_batch.py"
 
@@ -38,6 +39,18 @@ class TestBatch(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(set(json.loads(self.report.read_text())), {names[0], names[2]})
         self.assertNotEqual(self.invoke("failed").returncode, 0)
+
+    def test_legacy_empty_summary_is_specific_to_successful_discovery(self):
+        run = runpy.run_path(str(TOOL))["run"]
+        empty = b"---\r\nRan 0 tests in 0.000s\r\n\r\nOK\r\n"
+        with patch("subprocess.run") as invoke:
+            invoke.return_value = subprocess.CompletedProcess([], 0, stdout=empty)
+            self.assertEqual(run("tests/test_empty.py")[1]["status"], "empty")
+            self.assertEqual(run("go")[1]["status"], "passed")
+            invoke.return_value = subprocess.CompletedProcess([], 1, stdout=empty)
+            self.assertEqual(run("tests/test_bad.py")[1]["status"], "failed")
+            invoke.return_value = subprocess.CompletedProcess([], 0, stdout=empty + b"Ran 1 test in 0.1s\n\nOK\n")
+            self.assertEqual(run("tests/test_real.py")[1]["status"], "passed")
 
     def test_missing_selection_cannot_pass(self):
         (self.root / "tests/test_real.py").touch()
